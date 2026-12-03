@@ -12,14 +12,19 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
-use super::agent::{paint_strip, AgentButton, Strip, StripTab};
+use super::agent::{most_urgent, paint_strip, AgentButton, Signal, Strip, StripTab};
+use crate::agent_status::{self, AgentState, StatusFiles};
 use super::bottom_panel::TabSet;
 use super::*;
 use crate::focus::Focus;
 use crate::terminal_view::{Look, TerminalView};
 
-/// How long an agent must print nothing to stop being "active".
+/// How long an agent must print nothing to stop being "running", where the output is all there is.
 pub(super) const IDLE: Duration = Duration::from_millis(1500);
+
+/// How long after the user interrupted a running agent, with no hook and no output, it counts
+/// as idle (Claude Code runs no Stop hook then).
+pub(super) const INTERRUPTED: Duration = Duration::from_secs(2);
 
 /// An agent "+" can start: the default tool (`[agent] command`) first, then `[agent.commands]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,10 +46,19 @@ pub(super) fn tools(default: &[String], commands: &BTreeMap<String, Vec<String>>
     out
 }
 
-/// The command a start runs: the tool's, and `extra` arguments for this start only (`--resume`;
-/// the tab keeps the plain tool, so its restart doesn't).
-pub(super) fn start_argv(tool: &Tool, extra: &[String]) -> Vec<String> {
+/// Whether the tool is Claude Code, which reports its state through hooks.
+pub(super) fn has_hooks(tool: &Tool) -> bool {
+    tool.cmd.first().is_some_and(|p| agent_status::is_claude(p))
+}
+
+/// The command a start runs: the tool's, with Claude Code's hooks (`--settings`, right after the
+/// program) when given, and `extra` arguments for this start only (`--resume`; the tab keeps
+/// the plain tool, so its restart doesn't).
+pub(super) fn start_argv(tool: &Tool, extra: &[String], settings: Option<&std::path::Path>) -> Vec<String> {
     let mut argv = tool.cmd.clone();
+    if let (Some(file), true) = (settings, has_hooks(tool)) {
+        argv.splice(1..1, ["--settings".to_owned(), file.to_string_lossy().into_owned()]);
+    }
     argv.extend(extra.iter().cloned());
     argv
 }
@@ -87,47 +101,121 @@ pub(super) fn tab_label(raw: &str, tool: &Tool) -> Option<String> {
     (!not_a_title).then(|| text.to_owned())
 }
 
-/// An agent's activity: active while output arrives, "unseen" once it went quiet while not
-/// shown (done, or waiting for an answer), until it is shown.
+/// What the terminal and the hooks showed of an agent, as of one look.
+#[derive(Default)]
+pub(super) struct Seen {
+    /// The terminal's output counter.
+    pub output: u64,
+    /// Its counters of what the user typed, and of the interrupts among it.
+    pub typed: u64,
+    pub interrupts: u64,
+    /// The agent's status file: when it was written and what it said.
+    pub hook: Option<(std::time::SystemTime, AgentState)>,
+}
+
+/// An agent's state, and "unseen" once a run the hooks reported ended while the tab was not
+/// shown, until it is shown. Only a new reported run can set it again: output never does (a
+/// redraw from switching tabs, resizing or focus looks like activity, then quiet), so agents
+/// on the output rule, and interrupted ones, never get it.
+///
+/// Once the agent has reported through its hooks, those are what count. Before that, and for
+/// agents without hooks, it is running while output arrives and idle after `IDLE` of none
+/// (which can't say waiting).
 #[derive(Debug, Default)]
 pub(super) struct Activity {
-    pub active: bool,
+    pub state: AgentState,
     pub unseen: bool,
     output: u64,
     last: Option<Instant>,
+    typed: u64,
+    interrupts: u64,
+    /// When the last report was written: set once the hooks speak.
+    report: Option<std::time::SystemTime>,
+    /// The user interrupted a running agent (Esc, ⌃C) at this time.
+    interrupted: Option<Instant>,
+    /// The hooks reported a run (running or waiting) that has not ended yet.
+    ran: bool,
 }
 
 impl Activity {
-    /// Look at the terminal's output counter at `now`. Returns whether `active` or `unseen`
-    /// changed.
-    pub fn update(&mut self, output: u64, now: Instant, shown: bool) -> bool {
-        let before = (self.active, self.unseen);
-        if output != self.output {
-            self.output = output;
+    /// Look at what `seen` shows at `now`. Returns whether `state` or `unseen` changed.
+    pub fn update(&mut self, seen: &Seen, now: Instant, shown: bool) -> bool {
+        let before = (self.state, self.unseen);
+        if seen.output != self.output {
+            self.output = seen.output;
             self.last = Some(now);
-            self.active = true;
-        }
-        if self.active && self.last.is_some_and(|t| now.saturating_duration_since(t) > IDLE) {
-            self.active = false;
-            if !shown {
-                self.unseen = true;
+            if self.report.is_none() {
+                self.state = AgentState::Running;
             }
+        }
+        // The user's keys end Waiting: the next hook is the tool's PostToolUse, after it ran.
+        // Watched like an interrupt: an answer of "no" ends the turn with no Stop hook, and
+        // then it goes quiet; a "yes" keeps the (focused) spinner printing until the hook.
+        if seen.typed != self.typed {
+            self.typed = seen.typed;
+            if self.state == AgentState::Waiting {
+                self.state = AgentState::Running;
+                if self.report.is_some() {
+                    self.interrupted = Some(now);
+                }
+            }
+        }
+        if seen.interrupts != self.interrupts {
+            self.interrupts = seen.interrupts;
+            if self.report.is_some() && self.state == AgentState::Running {
+                self.interrupted = Some(now);
+            }
+        }
+        if let Some((stamp, state)) = seen.hook {
+            if self.report != Some(stamp) {
+                self.report = Some(stamp);
+                self.state = state;
+                self.interrupted = None;
+                if state == AgentState::Idle {
+                    self.unseen |= self.ran && !shown;
+                    self.ran = false;
+                } else {
+                    self.ran = true;
+                }
+            }
+        }
+        if self.state == AgentState::Running && self.quiet_for(now).is_some_and(|(quiet, limit)| quiet > limit) {
+            // Quiet by the output rule, or after an interrupt: nothing to see; the user was there.
+            self.state = AgentState::Idle;
+            self.ran = false;
         }
         if shown {
             self.unseen = false;
         }
-        (self.active, self.unseen) != before
+        (self.state, self.unseen) != before
+    }
+
+    /// How long a running agent has been quiet, and how long it may be: output for one that has
+    /// no hooks; for one that has, only after an interrupt (no hook comes then).
+    fn quiet_for(&self, now: Instant) -> Option<(Duration, Duration)> {
+        let since = |t: Instant| now.saturating_duration_since(t);
+        match (self.report, self.interrupted, self.last) {
+            (None, _, Some(last)) => Some((since(last), IDLE)),
+            (Some(_), Some(at), last) => Some((since(last.map_or(at, |l| l.max(at))), INTERRUPTED)),
+            _ => None,
+        }
     }
 
     /// The agent stopped (exited): it isn't working any more.
     pub fn stop(&mut self) {
-        self.active = false;
+        self.state = AgentState::Idle;
+        self.interrupted = None;
+        self.ran = false;
     }
 
-    /// How long until an active agent counts as quiet.
+    pub fn running(&self) -> bool {
+        self.state == AgentState::Running
+    }
+
+    /// How long until a running agent counts as quiet.
     pub fn quiet_in(&self, now: Instant) -> Option<Duration> {
-        let last = self.last.filter(|_| self.active)?;
-        Some((IDLE + Duration::from_millis(20)).saturating_sub(now.saturating_duration_since(last)))
+        let (quiet, limit) = self.quiet_for(now).filter(|_| self.running())?;
+        Some((limit + Duration::from_millis(20)).saturating_sub(quiet))
     }
 }
 
@@ -157,6 +245,16 @@ pub(super) struct AgentTab {
     pub cwd: PathBuf,
     pub exited: bool,
     pub activity: Activity,
+    /// Where its hooks report (`ESHVI_AGENT_STATUS`); removed with the tab.
+    status: Option<PathBuf>,
+}
+
+impl Drop for AgentTab {
+    fn drop(&mut self) {
+        if let Some(file) = &self.status {
+            let _ = std::fs::remove_file(file);
+        }
+    }
 }
 
 impl AgentTab {
@@ -209,6 +307,8 @@ pub(super) struct NativeAgents {
     /// A press began in the panel: its release is the panel's too.
     pub pressed: bool,
     chooser: Option<Chooser>,
+    /// The folder of Claude Code's status files, once one was started.
+    status: Option<StatusFiles>,
     /// The shown agent's process and folder as `ide.lua` was last told.
     told: Option<Option<(u32, String)>>,
 }
@@ -229,8 +329,14 @@ impl NativeAgents {
             buttons: Vec::new(),
             pressed: false,
             chooser: None,
+            status: None,
             told: None,
         }
+    }
+
+    /// What the title bar's agent toggle shows while the panel is hidden: the most urgent state.
+    pub fn signal(&self) -> Option<Signal> {
+        most_urgent(self.data.values().map(|t| (t.activity.state, t.activity.unseen)))
     }
 
     /// The strip's button under `pos` (a tab's "×" before the tab).
@@ -397,7 +503,18 @@ impl VimApp {
         // (PATH from .bashrc, as in a terminal they'd start it from), not only Eshvi's own
         // environment.
         let shell = term::shell_argv(self.config.terminal.shell.as_deref(), &self.config.terminal.shell_args);
-        let argv = term::in_shell(shell, &start_argv(tool, extra));
+        // Claude Code reports its state through hooks (`agent_status`): its settings, and the
+        // file it writes to for this agent. The others keep the output rule.
+        if has_hooks(tool) && self.agents.status.is_none() {
+            let wake = ctx.clone();
+            self.agents.status = StatusFiles::new(move || wake.request_repaint());
+        }
+        let status = self.agents.status.as_mut().filter(|_| has_hooks(tool)).map(|f| (f.settings().to_path_buf(), f.new_file()));
+        let argv = term::in_shell(shell, &start_argv(tool, extra, status.as_ref().map(|(settings, _)| settings.as_path())));
+        let mut env = self.agents.env.clone();
+        if let Some((_, file)) = &status {
+            env.push((agent_status::ENV.to_owned(), file.to_string_lossy().into_owned()));
+        }
         let cwd = self.explorer.root().map(std::path::Path::to_path_buf).or_else(|| std::env::current_dir().ok());
         // The size it will have, roughly: it is set again at the first frame.
         let (cols, rows) = match self.agents.rect {
@@ -405,7 +522,7 @@ impl VimApp {
             None => (self.config.agent.width.clamp(20, 400) as u16, 40),
         };
         let size = term::Size { cols, rows, cell_w: 8, cell_h: 16 };
-        match self.spawn_terminal(ctx, argv.clone(), cwd.clone(), self.agents.env.clone(), size) {
+        match self.spawn_terminal(ctx, argv.clone(), cwd.clone(), env, size) {
             Ok(t) => {
                 let view = TerminalView::new(t);
                 let id = view.id();
@@ -419,6 +536,7 @@ impl VimApp {
                     cwd: cwd.unwrap_or_default(),
                     exited: false,
                     activity: Activity::default(),
+                    status: status.map(|(_, file)| file),
                 };
                 Some((id, tab))
             }
@@ -492,6 +610,8 @@ impl VimApp {
         let current = self.agents.shown.then_some(self.agents.tabs.current).flatten();
         let mut done = Vec::new();
         let mut next: Option<Duration> = None;
+        // The hooks wrote something: their files are read again.
+        let reports = self.agents.status.as_mut().is_some_and(StatusFiles::changed);
         for (&id, view) in &self.agents.views {
             let Some(tab) = self.agents.data.get_mut(&id) else { continue };
             let term = view.terminal();
@@ -507,7 +627,9 @@ impl VimApp {
                 }
             }
             if !tab.exited {
-                tab.activity.update(term.output_count(), now, current == Some(id));
+                let hook = tab.status.as_deref().filter(|_| reports).and_then(agent_status::read);
+                let seen = Seen { output: term.output_count(), typed: term.typed_count(), interrupts: term.interrupt_count(), hook };
+                tab.activity.update(&seen, now, current == Some(id));
                 next = [next, tab.activity.quiet_in(now)].into_iter().flatten().min();
             }
             // (A shown view empties its own events as it draws.)
@@ -534,7 +656,7 @@ impl VimApp {
             .iter()
             .filter_map(|t| {
                 let d = self.agents.data.get(&t.id)?;
-                Some(crate::changes::AgentInfo { id: t.id, cwd: d.cwd.to_string_lossy().into_owned(), active: d.activity.active })
+                Some(crate::changes::AgentInfo { id: t.id, cwd: d.cwd.to_string_lossy().into_owned(), active: d.activity.running() })
             })
             .collect()
     }
@@ -600,7 +722,7 @@ impl VimApp {
                         title: d.shown_title().to_owned(),
                         current: self.agents.tabs.current == Some(t.id),
                         exited: d.exited,
-                        active: d.activity.active,
+                        state: d.activity.state,
                         unseen: d.activity.unseen,
                     })
                 })
@@ -613,6 +735,7 @@ impl VimApp {
                 content_bg: chrome.panel,
                 resume: self.agents.can_resume(),
                 changes: self.changes_chip(),
+                warning: crate::decorations::DecoColors::from_editor(&self.editor).warning,
             };
             let out = paint_strip(&painter, strip, &model, &chrome, &font, &mut self.icons);
             self.agents.buttons = out.buttons;
@@ -900,6 +1023,7 @@ mod tests {
             cwd: PathBuf::new(),
             exited: false,
             activity: Activity::default(),
+            status: None,
         };
         assert_eq!(tab.shown_title(), "Claude 2");
         tab.follow_title(Some("◐ Fix the bug".into()));
@@ -937,10 +1061,10 @@ mod tests {
         let tool = app_tools.tools[0].clone();
         // The argv of a resume: the command and `--resume`, for this start only; of a start,
         // a restart, or "+" with an argument-taking tool: as configured.
-        assert_eq!(start_argv(&tool, &["--resume".to_owned()]), ["claude", "--resume"]);
-        assert_eq!(start_argv(&tool, &[]), ["claude"]);
+        assert_eq!(start_argv(&tool, &["--resume".to_owned()], None), ["claude", "--resume"]);
+        assert_eq!(start_argv(&tool, &[], None), ["claude"]);
         let continued = Tool { name: "claude".into(), cmd: vec!["claude".into(), "--continue".into()] };
-        assert_eq!(start_argv(&continued, &["--resume".to_owned()]), ["claude", "--continue", "--resume"]);
+        assert_eq!(start_argv(&continued, &["--resume".to_owned()], None), ["claude", "--continue", "--resume"]);
         // The tab keeps the plain tool, so its restart is `claude`.
         assert_eq!(tool.cmd, ["claude"]);
         // Titles count per tool and go on after one is closed.
@@ -950,56 +1074,255 @@ mod tests {
         assert!(!NativeAgents::new(tools(&["codex".to_owned()], &BTreeMap::new())).can_resume());
     }
 
-    #[test]
-    fn an_agent_is_active_while_output_arrives_and_quiet_after_a_second_and_a_half() {
-        let t0 = Instant::now();
-        let at = |ms: u64| t0 + Duration::from_millis(ms);
-        let mut a = Activity::default();
-        // Nothing printed: nothing.
-        assert!(!a.update(0, at(0), true));
-        // Output: active, at once.
-        assert!(a.update(3, at(100), true));
-        assert!(a.active && !a.unseen);
-        // More output keeps it so, and moves the quiet moment.
-        assert!(!a.update(4, at(1200), true));
-        assert!(!a.update(4, at(2600), true));
-        assert!(a.active);
-        // Quiet for more than 1.5 s since the last output: no longer active, and nothing to see.
-        assert!(a.update(4, at(2800), true));
-        assert!(!a.active && !a.unseen);
+    fn at(t0: Instant, ms: u64) -> Instant {
+        t0 + Duration::from_millis(ms)
+    }
+
+    fn output(n: u64) -> Seen {
+        Seen { output: n, ..Seen::default() }
+    }
+
+    /// A hook's report written at `ms`.
+    fn hook(ms: u64, state: AgentState) -> Option<(std::time::SystemTime, AgentState)> {
+        Some((std::time::UNIX_EPOCH + Duration::from_millis(ms), state))
     }
 
     #[test]
-    fn an_agent_that_goes_quiet_out_of_sight_is_unseen_until_shown() {
+    fn an_agent_is_running_while_output_arrives_and_idle_after_a_second_and_a_half() {
         let t0 = Instant::now();
-        let at = |ms: u64| t0 + Duration::from_millis(ms);
         let mut a = Activity::default();
-        assert!(a.update(1, at(0), false));
-        assert!(a.active);
-        assert_eq!(a.quiet_in(at(1000)), Some(Duration::from_millis(520)));
-        assert!(!a.update(1, at(1500), false), "1.5 s exactly is not yet quiet");
-        assert!(a.update(1, at(1501), false));
-        assert!(!a.active && a.unseen);
-        assert_eq!(a.quiet_in(at(1600)), None);
-        // Still unseen while it stays out of sight, also with more output.
-        assert!(!a.update(1, at(5000), false));
-        assert!(a.unseen);
-        // Shown: seen.
-        assert!(a.update(1, at(5100), true));
+        // Nothing printed: nothing.
+        assert!(!a.update(&output(0), at(t0, 0), true));
+        // Output: running, at once.
+        assert!(a.update(&output(3), at(t0, 100), true));
+        assert!(a.running() && !a.unseen);
+        // More output keeps it so, and moves the quiet moment.
+        assert!(!a.update(&output(4), at(t0, 1200), true));
+        assert!(!a.update(&output(4), at(t0, 2600), true));
+        assert!(a.running());
+        // Quiet for more than 1.5 s since the last output: idle, and nothing to see.
+        assert!(a.update(&output(4), at(t0, 2800), true));
+        assert_eq!(a.state, AgentState::Idle);
         assert!(!a.unseen);
-        // Active while shown, then quiet while shown: not unseen.
-        a.update(2, at(6000), true);
-        a.update(2, at(8000), true);
-        assert!(!a.active && !a.unseen);
-        // Hidden while it works, and quiet there: unseen.
-        a.update(3, at(9000), true);
-        a.update(3, at(9100), false);
-        assert!(a.update(3, at(10_700), false));
-        assert!(a.unseen);
+    }
+
+    #[test]
+    fn the_output_rule_never_sets_unseen() {
+        let t0 = Instant::now();
+        let mut a = Activity::default();
+        assert!(a.update(&output(1), at(t0, 0), false));
+        assert!(a.running());
+        assert_eq!(a.quiet_in(at(t0, 1000)), Some(Duration::from_millis(520)));
+        assert!(!a.update(&output(1), at(t0, 1500), false), "1.5 s exactly is not yet quiet");
+        // Quiet out of sight: idle, with nothing to see.
+        assert!(a.update(&output(1), at(t0, 1501), false));
+        assert_eq!(a.state, AgentState::Idle);
+        assert!(!a.unseen);
+        assert_eq!(a.quiet_in(at(t0, 1600)), None);
+        // Again, hidden while it works and quiet there.
+        a.update(&output(2), at(t0, 9000), true);
+        a.update(&output(2), at(t0, 9100), false);
+        a.update(&output(2), at(t0, 10_700), false);
+        assert!(!a.unseen && !a.running());
         // An exited agent stops working at once.
-        a.update(4, at(11_000), true);
+        a.update(&output(4), at(t0, 11_000), true);
         a.stop();
-        assert!(!a.active);
+        assert_eq!(a.state, AgentState::Idle);
+    }
+
+    #[test]
+    fn a_finished_run_is_unseen_until_shown_and_redraws_do_not_bring_it_back() {
+        let t0 = Instant::now();
+        let mut a = Activity::default();
+        let report = |ms, state| Seen { hook: hook(ms, state), ..Seen::default() };
+        // The first idle report (a session start) is nothing to see.
+        a.update(&report(1, AgentState::Idle), at(t0, 0), false);
+        assert!(!a.unseen);
+        // A run, out of sight, then its Stop: unseen.
+        a.update(&report(2, AgentState::Running), at(t0, 10), false);
+        assert!(!a.unseen);
+        assert!(a.update(&report(3, AgentState::Idle), at(t0, 20), false));
+        assert!(a.unseen);
+        // Still unseen while out of sight, also with output.
+        a.update(&Seen { output: 5, hook: hook(3, AgentState::Idle), ..Seen::default() }, at(t0, 30), false);
+        assert!(a.unseen);
+        // Selected: cleared at once.
+        assert!(a.update(&Seen { output: 5, ..Seen::default() }, at(t0, 40), true));
+        assert!(!a.unseen);
+        // Switching away and back redraws it (output, then quiet): no dot, ever.
+        for (i, shown) in [false, false, true, true, false, true].into_iter().enumerate() {
+            let ms = 100 + i as u64 * 3000;
+            a.update(&Seen { output: 6 + i as u64, ..Seen::default() }, at(t0, ms), shown);
+            a.update(&Seen { output: 6 + i as u64, ..Seen::default() }, at(t0, ms + 2500), shown);
+            assert!(!a.unseen && a.state == AgentState::Idle);
+        }
+        // Only a new reported run, ended out of sight, sets it again.
+        a.update(&report(4, AgentState::Running), at(t0, 30_000), false);
+        a.update(&report(5, AgentState::Idle), at(t0, 30_100), false);
+        assert!(a.unseen);
+        // A run that ended while shown, or that the user interrupted, is not unseen.
+        a.update(&Seen::default(), at(t0, 30_200), true);
+        a.update(&report(6, AgentState::Running), at(t0, 31_000), true);
+        a.update(&report(7, AgentState::Idle), at(t0, 31_100), true);
+        a.update(&report(8, AgentState::Running), at(t0, 32_000), true);
+        a.update(&Seen { interrupts: 1, ..Seen::default() }, at(t0, 32_100), false);
+        a.update(&Seen { interrupts: 1, ..Seen::default() }, at(t0, 35_000), false);
+        assert_eq!(a.state, AgentState::Idle);
+        assert!(!a.unseen);
+    }
+
+    #[test]
+    fn each_report_of_the_hooks_is_the_agents_state() {
+        let t0 = Instant::now();
+        let mut a = Activity::default();
+        for (ms, state) in [(1, AgentState::Idle), (2, AgentState::Running), (3, AgentState::Waiting), (4, AgentState::Running), (5, AgentState::Idle)] {
+            a.update(&Seen { hook: hook(ms, state), ..Seen::default() }, at(t0, ms), true);
+            assert_eq!(a.state, state);
+        }
+        // The same report seen again changes nothing; a new report of the same state is one too.
+        let s = Seen { hook: hook(6, AgentState::Waiting), ..Seen::default() };
+        assert!(a.update(&s, at(t0, 6), true));
+        assert!(!a.update(&s, at(t0, 7), true));
+        // (Kept Waiting through all the quiet there is.)
+        assert!(!a.update(&s, at(t0, 60_000), true));
+        assert_eq!(a.state, AgentState::Waiting);
+    }
+
+    #[test]
+    fn the_hooks_win_over_the_output_once_they_have_spoken() {
+        let t0 = Instant::now();
+        let mut a = Activity::default();
+        // Before any report: the output rule.
+        a.update(&output(1), at(t0, 0), true);
+        assert!(a.running());
+        // The first report is idle, and output (an unfocused spinner's, a keystroke's echo)
+        // doesn't make it running again.
+        a.update(&Seen { output: 1, hook: hook(1, AgentState::Idle), ..Seen::default() }, at(t0, 100), true);
+        assert_eq!(a.state, AgentState::Idle);
+        a.update(&Seen { output: 9, hook: hook(1, AgentState::Idle), ..Seen::default() }, at(t0, 200), true);
+        assert_eq!(a.state, AgentState::Idle);
+        // Running by the hook stays so with no output at all: the spinner of an unfocused
+        // terminal doesn't move, and subagents print little.
+        a.update(&Seen { output: 9, hook: hook(2, AgentState::Running), ..Seen::default() }, at(t0, 300), true);
+        a.update(&Seen { output: 9, ..Seen::default() }, at(t0, 600_000), true);
+        assert_eq!(a.state, AgentState::Running);
+        assert_eq!(a.quiet_in(at(t0, 600_000)), None);
+    }
+
+    #[test]
+    fn a_key_ends_waiting_but_only_waiting() {
+        let t0 = Instant::now();
+        let mut a = Activity::default();
+        a.update(&Seen { hook: hook(1, AgentState::Waiting), ..Seen::default() }, at(t0, 0), true);
+        assert_eq!(a.state, AgentState::Waiting);
+        // Output doesn't end it; the user's keys do (the next hook is a tool's PostToolUse).
+        a.update(&Seen { output: 5, hook: None, ..Seen::default() }, at(t0, 100), true);
+        assert_eq!(a.state, AgentState::Waiting);
+        assert!(a.update(&Seen { output: 5, typed: 1, ..Seen::default() }, at(t0, 200), true));
+        assert_eq!(a.state, AgentState::Running);
+        // Typing into an idle agent doesn't make it run.
+        a.update(&Seen { hook: hook(2, AgentState::Idle), typed: 1, ..Seen::default() }, at(t0, 300), true);
+        a.update(&Seen { typed: 9, ..Seen::default() }, at(t0, 400), true);
+        assert_eq!(a.state, AgentState::Idle);
+        // A new Waiting report afterwards is Waiting again (the old key was an old key).
+        a.update(&Seen { typed: 9, hook: hook(3, AgentState::Waiting), ..Seen::default() }, at(t0, 500), true);
+        assert_eq!(a.state, AgentState::Waiting);
+    }
+
+    #[test]
+    fn an_answer_that_ends_the_turn_is_idle_once_quiet_and_one_that_goes_on_stays_running() {
+        let t0 = Instant::now();
+        // "No": the turn ends with no Stop hook, nothing more is printed: Idle after 2 s.
+        let mut a = Activity::default();
+        a.update(&Seen { hook: hook(1, AgentState::Waiting), ..Seen::default() }, at(t0, 0), true);
+        a.update(&Seen { typed: 1, ..Seen::default() }, at(t0, 100), true);
+        assert_eq!(a.state, AgentState::Running);
+        a.update(&Seen { typed: 1, ..Seen::default() }, at(t0, 2000), true);
+        assert_eq!(a.state, AgentState::Running);
+        a.update(&Seen { typed: 1, ..Seen::default() }, at(t0, 2200), true);
+        assert_eq!(a.state, AgentState::Idle);
+        assert!(!a.unseen);
+        // "Yes": the spinner prints until the tool's hook, which then counts again.
+        let mut a = Activity::default();
+        a.update(&Seen { hook: hook(1, AgentState::Waiting), ..Seen::default() }, at(t0, 0), true);
+        a.update(&Seen { typed: 1, ..Seen::default() }, at(t0, 100), true);
+        a.update(&Seen { typed: 1, output: 1, ..Seen::default() }, at(t0, 1500), true);
+        a.update(&Seen { typed: 1, output: 2, ..Seen::default() }, at(t0, 3000), true);
+        assert_eq!(a.state, AgentState::Running);
+        a.update(&Seen { typed: 1, output: 2, hook: hook(2, AgentState::Running), ..Seen::default() }, at(t0, 3100), false);
+        a.update(&Seen { typed: 1, output: 2, ..Seen::default() }, at(t0, 60_000), false);
+        assert_eq!(a.state, AgentState::Running, "after a hook, quiet is no reason to stop");
+    }
+
+    #[test]
+    fn an_interrupted_agent_with_no_hook_and_no_output_is_idle_after_two_seconds() {
+        let t0 = Instant::now();
+        let mut a = Activity::default();
+        a.update(&Seen { hook: hook(1, AgentState::Running), ..Seen::default() }, at(t0, 0), true);
+        // Esc: no Stop hook will come.
+        assert!(!a.update(&Seen { interrupts: 1, typed: 1, hook: None, output: 0 }, at(t0, 1000), true));
+        assert_eq!(a.quiet_in(at(t0, 1000)), Some(Duration::from_millis(2020)));
+        assert!(!a.update(&Seen { interrupts: 1, typed: 1, ..Seen::default() }, at(t0, 3000), true), "2 s exactly is not yet");
+        // Output after it moves the moment.
+        a.update(&Seen { interrupts: 1, typed: 1, output: 3, ..Seen::default() }, at(t0, 3500), true);
+        assert!(!a.update(&Seen { interrupts: 1, typed: 1, output: 3, ..Seen::default() }, at(t0, 5400), true));
+        assert!(a.update(&Seen { interrupts: 1, typed: 1, output: 3, ..Seen::default() }, at(t0, 5501), true));
+        assert_eq!(a.state, AgentState::Idle);
+        // A hook after the interrupt means it carried on: no idle.
+        a.update(&Seen { hook: hook(2, AgentState::Running), interrupts: 1, typed: 1, output: 3 }, at(t0, 6000), true);
+        a.update(&Seen { interrupts: 2, typed: 2, output: 3, ..Seen::default() }, at(t0, 7000), true);
+        a.update(&Seen { hook: hook(3, AgentState::Running), interrupts: 2, typed: 2, output: 3 }, at(t0, 7500), true);
+        a.update(&Seen { interrupts: 2, typed: 2, output: 3, ..Seen::default() }, at(t0, 60_000), true);
+        assert_eq!(a.state, AgentState::Running);
+        // An interrupt of an agent that isn't running does nothing; nor for one with no hooks.
+        let mut b = Activity::default();
+        b.update(&Seen { interrupts: 1, ..Seen::default() }, at(t0, 0), true);
+        assert_eq!(b.state, AgentState::Idle);
+        b.update(&Seen { output: 1, interrupts: 2, ..Seen::default() }, at(t0, 100), true);
+        assert!(b.update(&Seen { output: 1, interrupts: 2, ..Seen::default() }, at(t0, 1700), true));
+        assert_eq!(b.state, AgentState::Idle, "the output rule, 1.5 s");
+    }
+
+    #[test]
+    fn waiting_needs_no_unseen_and_going_idle_out_of_sight_does() {
+        let t0 = Instant::now();
+        let mut a = Activity::default();
+        a.update(&Seen { hook: hook(1, AgentState::Running), ..Seen::default() }, at(t0, 0), false);
+        a.update(&Seen { hook: hook(2, AgentState::Waiting), ..Seen::default() }, at(t0, 10), false);
+        assert!(!a.unseen);
+        a.update(&Seen { hook: hook(3, AgentState::Running), ..Seen::default() }, at(t0, 20), false);
+        assert!(a.update(&Seen { hook: hook(4, AgentState::Idle), ..Seen::default() }, at(t0, 30), false));
+        assert!(a.unseen);
+        // Shown: seen. Idle while shown: not unseen.
+        a.update(&Seen::default(), at(t0, 40), true);
+        assert!(!a.unseen);
+        a.update(&Seen { hook: hook(5, AgentState::Running), ..Seen::default() }, at(t0, 50), true);
+        a.update(&Seen { hook: hook(6, AgentState::Idle), ..Seen::default() }, at(t0, 60), true);
+        assert!(!a.unseen);
+        // An exit is not unseen either.
+        a.update(&Seen { hook: hook(7, AgentState::Running), ..Seen::default() }, at(t0, 70), false);
+        a.stop();
+        assert!(!a.unseen);
+    }
+
+    #[test]
+    fn only_claude_gets_the_hooks_settings_and_extra_arguments_still_come_last() {
+        let settings = std::path::Path::new("/c/eshvi/agent/claude-hooks.json");
+        let claude = Tool { name: "claude".into(), cmd: vec!["claude".into(), "--continue".into()] };
+        let resume = ["--resume".to_owned()];
+        assert_eq!(start_argv(&claude, &[], Some(settings)), ["claude", "--settings", "/c/eshvi/agent/claude-hooks.json", "--continue"]);
+        assert_eq!(start_argv(&claude, &resume, Some(settings)), ["claude", "--settings", "/c/eshvi/agent/claude-hooks.json", "--continue", "--resume"]);
+        // A full path is still Claude; without the file, no settings.
+        let full = Tool { name: "claude".into(), cmd: vec!["/opt/bin/claude".into()] };
+        assert!(has_hooks(&full));
+        assert_eq!(start_argv(&full, &[], None), ["/opt/bin/claude"]);
+        // Other agents get nothing, whatever they are given.
+        let codex = Tool { name: "codex".into(), cmd: vec!["codex".into(), "--full-auto".into()] };
+        assert!(!has_hooks(&codex));
+        assert_eq!(start_argv(&codex, &resume, Some(settings)), ["codex", "--full-auto", "--resume"]);
+        // And through the shell, the path is one quoted word.
+        let argv = term::in_shell(vec!["/bin/sh".into()], &start_argv(&claude, &[], Some(std::path::Path::new("/a b/c.json"))));
+        assert!(argv.last().unwrap().contains("'--settings' '/a b/c.json'"));
     }
 
     #[test]

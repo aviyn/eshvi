@@ -505,7 +505,7 @@ pub(super) fn show_strip_tooltip(ctx: &egui::Context, button: Rect, text: &str) 
     }
     let id = egui::Id::unique(("eshvi-strip-tip", button.min.x as i32));
     egui::Tooltip::always_open(ctx.clone(), egui::LayerId::background(), id, egui::PopupAnchor::Position(button.center_bottom()))
-        .show(|ui| ui.label(text));
+        .show(|ui| ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Extend)));
 }
 
 /// The Problems filter field's egui id (it keeps keyboard focus).

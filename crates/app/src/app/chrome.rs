@@ -273,6 +273,19 @@ impl VimApp {
         .filter(|(_, enabled, _)| *enabled)
         .map(|(t, _, on)| (t, on))
         .collect();
+        // While the panel is hidden, its toggle carries a dot for the most urgent state of the
+        // agents: waiting (the warning color), running (pulsing), or one idle and unseen.
+        let agent_dot = (!self.agent_shown()).then(|| self.agents.signal()).flatten().map(|signal| {
+            let accent = chrome.accent;
+            match signal {
+                super::agent::Signal::Waiting => (crate::decorations::DecoColors::from_editor(&self.editor).warning, false),
+                super::agent::Signal::Running => (accent.gamma_multiply(0.55 + 0.45 * (ui.ctx().input(|i| i.time) as f32 * 4.0).sin()), true),
+                super::agent::Signal::Unseen => (accent, false),
+            }
+        });
+        if agent_dot.is_some_and(|(_, pulsing)| pulsing) {
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        }
         let mut clicked = None;
         let mut tab_command = None;
         let mut icons = Vec::new();
@@ -325,6 +338,13 @@ impl VimApp {
                     style::paint_button_fill(ui.painter(), r, &chrome, panel, resp.hovered(), false);
                     let color = chrome.text(on || resp.hovered());
                     paint_layout_toggle(ui.painter(), toggle, r.center(), (height * 0.5).round(), on, color);
+                    if let (LayoutToggle::Agent, Some((dot, _))) = (toggle, agent_dot) {
+                        // At the icon's top right corner, ringed in the bar's color to stand off it.
+                        let s = (height * 0.5).round();
+                        let at = r.center() + Vec2::new(s * 0.575, -s * 0.5);
+                        ui.painter().circle_filled(at, 4.0, panel);
+                        ui.painter().circle_filled(at, 3.0, dot);
+                    }
                     if resp.clicked() {
                         clicked = Some(toggle);
                     }

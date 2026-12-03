@@ -1,6 +1,7 @@
 // Release builds on Windows are GUI apps: no console window beside them.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod agent_status;
 mod app;
 mod bookmarks;
 mod changes;

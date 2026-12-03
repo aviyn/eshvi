@@ -4,6 +4,7 @@
 use egui::{Color32, FontId};
 
 use super::*;
+use crate::agent_status::AgentState;
 
 impl VimApp {
     /// What the agents changed, as the chip at the strip's right end shows it.
@@ -23,10 +24,35 @@ pub(super) struct StripTab {
     pub title: String,
     pub current: bool,
     pub exited: bool,
-    /// Output is arriving: a pulsing dot.
-    pub active: bool,
-    /// It went quiet while not shown: a solid dot.
+    /// What it is doing: running is a pulsing dot, waiting a solid warning-colored one.
+    pub state: AgentState,
+    /// It went idle while not shown: a solid dot.
     pub unseen: bool,
+}
+
+/// The most urgent thing the agents have to say, for the dot on the title bar's agent toggle
+/// while the panel is hidden.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Signal {
+    /// One waits for the user.
+    Waiting,
+    /// One works.
+    Running,
+    /// One went idle while not shown.
+    Unseen,
+}
+
+/// The most urgent of the agents' states (`unseen` is each one's flag): waiting, then running,
+/// then unseen idle; none when there is nothing to report.
+pub(super) fn most_urgent(agents: impl IntoIterator<Item = (AgentState, bool)>) -> Option<Signal> {
+    agents
+        .into_iter()
+        .filter_map(|(state, unseen)| match state {
+            AgentState::Waiting => Some(Signal::Waiting),
+            AgentState::Running => Some(Signal::Running),
+            AgentState::Idle => unseen.then_some(Signal::Unseen),
+        })
+        .min_by_key(|s| *s as u8)
 }
 
 /// What the agents changed, for the chip.
@@ -51,6 +77,8 @@ pub(super) struct Strip<'a> {
     /// Show the history button (the default tool is Claude).
     pub resume: bool,
     pub changes: Option<ChangesChip>,
+    /// The dot of a tab that waits for the user: the theme's warning color.
+    pub warning: Color32,
 }
 
 /// Where the strip's buttons were drawn, and whether something pulses.
@@ -61,7 +89,8 @@ pub(super) struct StripOut {
 }
 
 /// Draw the agent panel's tab strip into `strip`: a tab per agent (a pulsing dot while it
-/// works, a dot when it went quiet unseen, dimmed once it exited, "×" on hover), the
+/// works, a warning one while it waits for the user, an accent one when it went idle unseen,
+/// dimmed once it exited, "×" on hover, and its state as the tooltip), the
 /// history button when asked, "+" for a new agent, the Changes chip and "×" at the end to
 /// hide the panel.
 pub(super) fn paint_strip(painter: &egui::Painter, strip: Rect, model: &Strip, chrome: &Chrome, font: &FontId, icons: &mut IconTextures) -> StripOut {
@@ -108,12 +137,15 @@ pub(super) fn paint_strip(painter: &egui::Painter, strip: Rect, model: &Strip, c
         let title = super::tabs::cut_title(&painter, &tab.title, font, color, title_max);
         let rect = Rect::from_min_size(Pos2::new(x, strip.min.y), Vec2::new(super::tabs::tab_width(icon_w, title.size().x, dot_w), strip.height()));
         x = rect.max.x;
-        // Status in the "×" slot: a pulsing dot while it works, a solid one when it went quiet unseen.
-        let dot = if tab.active {
-            out.animating = true;
-            Some(accent.gamma_multiply(0.55 + 0.45 * (time as f32 * 4.0).sin()))
-        } else {
-            tab.unseen.then_some(accent)
+        // Status in the "×" slot: a pulsing dot while it works, a solid warning one while it
+        // waits for the user, an accent one when it went idle unseen.
+        let dot = match tab.state {
+            AgentState::Running => {
+                out.animating = true;
+                Some(accent.gamma_multiply(0.55 + 0.45 * (time as f32 * 4.0).sin()))
+            }
+            AgentState::Waiting => Some(model.warning),
+            AgentState::Idle => tab.unseen.then_some(accent),
         };
         // Like the editor's file tabs: the current one in the panel's color, joined to it,
         // with an accent on top while focused (`paint_tab`).
@@ -130,6 +162,7 @@ pub(super) fn paint_strip(painter: &egui::Painter, strip: Rect, model: &Strip, c
         });
         if hit.hovered {
             out.buttons.push((hit.slot, AgentButton::CloseTab(tab.id)));
+            super::tabs::show_strip_tooltip(&ctx, rect, if tab.exited { "Exited" } else { tab.state.label() });
         }
         out.buttons.push((rect, AgentButton::Tab(tab.id)));
     }
@@ -194,25 +227,27 @@ mod tests {
     use super::*;
 
     fn tab(id: i64, title: &str, current: bool) -> StripTab {
-        StripTab { id, title: title.into(), current, exited: false, active: false, unseen: false }
+        StripTab { id, title: title.into(), current, exited: false, state: AgentState::Idle, unseen: false }
     }
 
     /// A strip with an agent at work, the current one, one that went quiet unseen and an exited one.
     fn some_tabs() -> Vec<StripTab> {
         vec![
-            StripTab { active: true, ..tab(1, "Fix the bug in the parser", false) },
+            StripTab { state: AgentState::Running, ..tab(1, "Fix the bug in the parser", false) },
             tab(2, "Claude 2", true),
             StripTab { unseen: true, ..tab(3, "Codex 1", false) },
             StripTab { exited: true, ..tab(4, "Claude 4", false) },
         ]
     }
 
+    const WARNING: Color32 = Color32::from_rgb(0xcc, 0xa7, 0x00);
+
     fn chip() -> ChangesChip {
         ChangesChip { added: 8, removed: 3, unseen: false, open: false, colors: (Color32::from_rgb(0x58, 0xa6, 0x4a), Color32::from_rgb(0xe0, 0x5d, 0x5d)) }
     }
 
     fn model(tabs: &[StripTab], focused: bool, resume: bool, changes: Option<ChangesChip>) -> Strip<'_> {
-        Strip { tabs, focused, content_bg: Color32::TRANSPARENT, resume, changes }
+        Strip { tabs, focused, content_bg: Color32::TRANSPARENT, resume, changes, warning: WARNING }
     }
 
     /// The strip, dark and light: tabs with their dots, the history button, "+", the
@@ -242,6 +277,43 @@ mod tests {
             }
         }
         results.unwrap();
+    }
+
+    /// Every state in one strip: running, waiting (the current tab too), idle, idle and unseen.
+    #[test]
+    fn the_strip_shows_running_waiting_idle_and_unseen() {
+        use egui_kittest::Harness;
+        let mut results = egui_kittest::SnapshotResults::new();
+        for (theme, chrome, _) in crate::style::tests::themes() {
+            for (name, current) in [("waiting_current", 2), ("running_current", 1)] {
+                let mut harness = Harness::builder().with_size(Vec2::new(560.0, 28.0)).with_pixels_per_point(2.0).with_render_cursor(false).wgpu().build_ui(move |ui| {
+                    let screen = ui.ctx().content_rect();
+                    ui.painter().rect_filled(screen, 0.0, chrome.bg);
+                    let tabs = vec![
+                        StripTab { state: AgentState::Running, current: current == 1, ..tab(1, "Fix the parser", false) },
+                        StripTab { state: AgentState::Waiting, current: current == 2, ..tab(2, "Review the diff", false) },
+                        tab(3, "Claude 3", false),
+                        StripTab { unseen: true, ..tab(4, "Codex 1", false) },
+                    ];
+                    let m = model(&tabs, true, true, None);
+                    paint_strip(ui.painter(), screen, &m, &chrome, &FontId::proportional(12.0), &mut IconTextures::default());
+                });
+                harness.run();
+                harness.snapshot(format!("agent_strip_states_{name}_{theme}"));
+                results.extend_harness(&mut harness);
+            }
+        }
+        results.unwrap();
+    }
+
+    #[test]
+    fn the_toggle_shows_the_most_urgent_state_and_nothing_when_there_is_none() {
+        use AgentState::*;
+        assert_eq!(most_urgent([]), None);
+        assert_eq!(most_urgent([(Idle, false), (Idle, false)]), None);
+        assert_eq!(most_urgent([(Idle, false), (Idle, true)]), Some(Signal::Unseen));
+        assert_eq!(most_urgent([(Idle, true), (Running, false)]), Some(Signal::Running));
+        assert_eq!(most_urgent([(Running, false), (Waiting, false), (Idle, true)]), Some(Signal::Waiting));
     }
 
     #[test]

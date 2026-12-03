@@ -193,6 +193,10 @@ struct Shared {
     /// Times output was read and parsed (alacritty's wakeups): a counter that moves while the
     /// program prints.
     output: AtomicU64,
+    /// Keys, typed text and pastes sent to the program, and how many of those were an interrupt
+    /// (Esc alone, ⌃C): counters, so a UI can tell that the user answered.
+    typed: AtomicU64,
+    interrupts: AtomicU64,
     /// Set once the event loop exists: how the terminal answers the program.
     sender: OnceLock<EventLoopSender>,
     wake: Option<Wake>,
@@ -354,6 +358,8 @@ impl Terminal {
             exit: Mutex::new(None),
             bells: AtomicU32::new(0),
             output: AtomicU64::new(0),
+            typed: AtomicU64::new(0),
+            interrupts: AtomicU64::new(0),
             sender: OnceLock::new(),
             wake: opts.wake,
         });
@@ -400,6 +406,8 @@ impl Terminal {
             exit: Mutex::new(None),
             bells: AtomicU32::new(0),
             output: AtomicU64::new(0),
+            typed: AtomicU64::new(0),
+            interrupts: AtomicU64::new(0),
             sender: OnceLock::new(),
             wake,
         });
@@ -479,6 +487,17 @@ impl Terminal {
         self.shared.output.load(Ordering::Relaxed)
     }
 
+    /// Keys, text and pastes the user sent to the program so far (not the mouse, focus reports
+    /// or releases): a counter that moves when the user types.
+    pub fn typed_count(&self) -> u64 {
+        self.shared.typed.load(Ordering::Relaxed)
+    }
+
+    /// How many of those were an interrupt: Esc on its own, or ⌃C.
+    pub fn interrupt_count(&self) -> u64 {
+        self.shared.interrupts.load(Ordering::Relaxed)
+    }
+
     /// The name of the process in the PTY's foreground (`zsh` at its prompt,
     /// `vim` in an editor), from its foreground process group.
     pub fn foreground_process(&self) -> Option<String> {
@@ -521,6 +540,7 @@ impl Terminal {
 
     /// Text to the program (what a key types, an IME's commit).
     pub fn write_text(&self, text: &str) {
+        self.shared.typed.fetch_add(1, Ordering::Relaxed);
         self.write(text.as_bytes().to_vec());
     }
 
@@ -539,6 +559,13 @@ impl Terminal {
         let opts = *self.keys.lock().unwrap();
         match keys::encode_key(ev, mode, opts) {
             Some(bytes) => {
+                if ev.kind != keys::KeyKind::Release {
+                    self.shared.typed.fetch_add(1, Ordering::Relaxed);
+                    // Esc on its own, plain or as the kitty protocol sends it, and ⌃C.
+                    if matches!(&bytes[..], b"\x1b" | b"\x03" | b"\x1b[27u" | b"\x1b[99;5u") {
+                        self.shared.interrupts.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 self.write(bytes);
                 true
             }
@@ -548,6 +575,7 @@ impl Terminal {
 
     /// Pasted text, in brackets if the program asked for them.
     pub fn paste(&self, text: &str) {
+        self.shared.typed.fetch_add(1, Ordering::Relaxed);
         self.write(keys::encode_paste(text, self.mode()));
     }
 
