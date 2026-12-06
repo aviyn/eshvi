@@ -762,6 +762,10 @@ impl VimApp {
             child.set_clip_rect(content.intersect(ui.clip_rect()));
             view.bar_drag = self.scrollbars.dragging();
             view.covered.clone_from(&self.popup_rects);
+            // The panel's resize handle reaches into the terminal: a press there resizes,
+            // it doesn't start a selection.
+            let grab = ctx.global_style().interaction.resize_grab_radius_side;
+            view.covered.push(Rect::from_min_max(Pos2::new(rect.min.x - grab, rect.min.y), Pos2::new(rect.min.x + grab, rect.max.y)));
             let o = view.show(&mut child, &look, self.focus == Focus::Agent(id));
             let dir = view.link_dir();
             self.term_bars.extend(view.scrollbar_target(&look));
