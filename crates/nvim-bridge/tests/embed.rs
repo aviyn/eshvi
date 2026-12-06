@@ -8890,6 +8890,27 @@ fn terminal_colors_follow_the_colorscheme() {
     bridge.send(UiCommand::Command("qa!".into()));
 }
 
+/// Neovim's built-in colors change with 'background' without a ColorScheme event; Eshvi
+/// fires one, so the syntax colors (the previews' code) follow.
+#[test]
+fn syntax_colors_follow_background_with_the_builtin_colors() {
+    use nvim_bridge::gui::GuiEvent;
+    if !nvim_available() {
+        return;
+    }
+    let bridge = spawn(&["--clean", "-n"], 40, 10);
+    let mut ed = Editor::new();
+    let Some(GuiEvent::Syntax(dark)) = wait_gui(&bridge, &mut ed, |g| matches!(g, GuiEvent::Syntax(_))) else {
+        panic!("no gui_syntax")
+    };
+    bridge.send(UiCommand::Command("set background=light".into()));
+    let Some(GuiEvent::Syntax(light)) = wait_gui(&bridge, &mut ed, |g| matches!(g, GuiEvent::Syntax(_))) else {
+        panic!("no gui_syntax after 'background' changed")
+    };
+    assert_ne!(dark, light, "the light colors are not the dark ones");
+    bridge.send(UiCommand::Command("qa!".into()));
+}
+
 /// `:EshviTermDebug` only tells the GUI, with its action (toggling by default).
 #[test]
 fn the_terminal_debug_command_tells_the_gui() {

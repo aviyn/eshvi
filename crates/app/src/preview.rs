@@ -387,8 +387,9 @@ pub struct Previews {
     /// The source line at the top of a preview the user scrolled (with the wheel
     /// or the scroll bar, not the cursor moving it), and its buffer, until read.
     scrolled_top: Option<(i64, usize)>,
-    /// The size the code in `docs` was laid out at (it is again when that changes).
-    code_size: f32,
+    /// The size, text color and syntax theme the code in `docs` was laid out with (it is
+    /// again when one changes: a zoom, a new colorscheme or 'background').
+    code_key: (f32, Color32, usize),
     /// The shapes each window's blocks were last drawn as (in its layer).
     drawn: HashMap<i64, Vec<Range<usize>>>,
 }
@@ -455,8 +456,9 @@ impl Previews {
     #[allow(clippy::too_many_arguments)]
     pub fn show(&mut self, ui: &mut Ui, win: i64, theme: Option<&Arc<Theme>>, fonts: &GridFonts, fg: Color32, scrolls: bool, chrome: &Chrome, icons: &mut IconTextures) {
         let Some(p) = self.win(win).cloned() else { return };
-        if self.code_size != fonts.size {
-            self.code_size = fonts.size;
+        let key = (fonts.size, fg, theme.map_or(0, |t| Arc::as_ptr(t) as usize));
+        if self.code_key != key {
+            self.code_key = key;
             for doc in self.docs.values_mut() {
                 doc.code.iter_mut().for_each(|c| *c = None);
             }
@@ -485,6 +487,10 @@ impl Previews {
         let mut drawn = Vec::with_capacity(doc.blocks.len());
         let viewer = || CommonMarkViewer::new().default_implicit_uri_scheme(base.clone());
         let shown = area.show(ui, |ui| {
+            // Code blocks keep their fill; inline code is only the monospace font, on the
+            // page's own background.
+            let code_fill = ui.visuals().code_bg_color;
+            ui.visuals_mut().code_bg_color = Color32::TRANSPARENT;
             egui::Frame::new().inner_margin(egui::Margin::symmetric(MARGIN, 0)).show(ui, |ui| {
                 ui.add_space(12.0);
                 ui.spacing_mut().item_spacing.y = 8.0;
@@ -495,7 +501,7 @@ impl Previews {
                             let job = doc.code[i]
                                 .get_or_insert_with(|| crate::markdown::highlight(text, lang, theme.map(|t| &**t), fonts, fg))
                                 .clone();
-                            let fill = ui.visuals().code_bg_color;
+                            let fill = code_fill;
                             let rect = egui::Frame::new()
                                 .fill(fill)
                                 .corner_radius(crate::style::RADIUS)

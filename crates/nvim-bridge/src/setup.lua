@@ -350,6 +350,18 @@ if opts.global_statusline or opts.winbar then
   end
 end
 
+-- Neovim's built-in colors change with 'background' but fire no ColorScheme (a named
+-- scheme is loaded again, and does): fire it then, so everything that follows the
+-- colors (Eshvi's reports here and elsewhere, and plugins) sees the change.
+vim.api.nvim_create_autocmd('OptionSet', {
+  pattern = 'background',
+  callback = function()
+    if vim.g.colors_name == nil then
+      vim.api.nvim_exec_autocmds('ColorScheme', { pattern = 'default', modeline = false })
+    end
+  end,
+})
+
 -- The colorscheme's ANSI colors for the GUI's terminals: g:terminal_color_0..15
 -- (-1 where a scheme sets none), at start and on every ColorScheme.
 local function report_term_colors()
