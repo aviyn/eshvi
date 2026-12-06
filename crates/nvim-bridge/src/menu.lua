@@ -107,6 +107,9 @@ local actions = {
   open_folder = function()
     gui('open_folder')
   end,
+  new_window = function()
+    gui('new_window')
+  end,
   save = function()
     in_editor(function()
       if vim.api.nvim_buf_get_name(0) == '' then
@@ -265,6 +268,7 @@ local menus = {
     { 'New File', '⌘N', 'new_file' },
     { 'Open…', '⌘O', 'open_file' },
     { 'Open Folder…', '', 'open_folder' },
+    { 'New Window…', '⇧⌘N', 'new_window' },
     '-',
     { 'Save', '⌘S', 'save' },
     { 'Save As…', '⇧⌘S', 'save_as' },

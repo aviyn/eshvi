@@ -75,7 +75,8 @@ The app isn't notarized yet:
 the first time, open it from Finder with right-click › Open, or allow it in System
 Settings › Privacy & Security.
 
-You can also run it straight from the build: `target/release/eshvi [file…]`.
+You can also run it straight from the build: `target/release/eshvi [folder | file…]`. A folder starts Eshvi rooted there; so does
+`open -n -a Eshvi --args <folder>`.
 
 ## Your Neovim config
 

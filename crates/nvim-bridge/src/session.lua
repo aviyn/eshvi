@@ -61,7 +61,8 @@ end
 -- Writing aside, then renaming over the real file.
 local function write_atomic(path, text)
   vim.fn.mkdir(vim.fs.dirname(path), 'p')
-  local tmp = path .. '.tmp'
+  -- (named by pid: two Eshvis on one folder don't share the file aside)
+  local tmp = path .. '.' .. vim.uv.os_getpid() .. '.tmp'
   local f, err = io.open(tmp, 'wb')
   if not f then
     return nil, err

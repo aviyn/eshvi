@@ -143,7 +143,7 @@ pub enum GuiEvent {
     /// are done.
     Progress(Option<Progress>),
     /// Something only the GUI can do, asked for by a menu item:
-    /// "open_file", "open_folder", "save_as", "zoom_in", "zoom_out",
+    /// "open_file", "open_folder", "new_window", "save_as", "zoom_in", "zoom_out",
     /// "zoom_reset".
     Action(String),
     /// Open the picker (`picker.lua`).

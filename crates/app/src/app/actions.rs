@@ -379,6 +379,19 @@ impl VimApp {
                 }
             }
             "open_folder" => self.explorer_action(ctx, explorer_view::Action::PickRoot),
+            "new_window" => {
+                let mut dialog = rfd::FileDialog::new().set_title("New Window");
+                if let Some(parent) = self.explorer.root().and_then(|r| r.parent()) {
+                    dialog = dialog.set_directory(parent);
+                }
+                if let Some(path) = dialog.pick_folder() {
+                    // Offset from this window, so it doesn't land exactly on top.
+                    let pos = ctx.input(|i| i.viewport().outer_rect).map(|r| [r.min.x + 40.0, r.min.y + 40.0]);
+                    if let Err(e) = crate::new_window::spawn(&path, &self.cli_nvim, self.cli_font_size, pos) {
+                        self.editor.push_message("emsg", &e);
+                    }
+                }
+            }
             "save_as" => {
                 let mut dialog = rfd::FileDialog::new().set_title("Save As");
                 if let Some(dir) = &dir {

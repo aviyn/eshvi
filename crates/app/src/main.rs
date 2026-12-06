@@ -26,6 +26,7 @@ mod lsp_popups;
 mod markdown;
 mod menu;
 mod messages;
+mod new_window;
 mod picker;
 mod popup;
 mod popupmenu;
@@ -42,11 +43,12 @@ mod tree_view;
 mod tty;
 
 fn usage() -> ! {
-    eprintln!("usage: eshvi [--nvim PATH] [--font-size N] [--geometry WxH] [--] [nvim args...]");
+    eprintln!("usage: eshvi [--nvim PATH] [--font-size N] [--geometry WxH] [--] [folder | nvim args...]");
     std::process::exit(2);
 }
 
 fn main() -> anyhow::Result<()> {
+    let (launch_pos, activate) = new_window::take_launch_env();
     env_logger::init();
     login_path::adopt();
 
@@ -71,9 +73,19 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
+    // `eshvi <folder>`: start there, as if run from there.
+    if let Some(folder) = new_window::folder_arg(&opts.nvim_args) {
+        if std::env::set_current_dir(&folder).is_ok() {
+            opts.nvim_args.clear();
+        }
+    }
+
     let mut viewport = egui::ViewportBuilder::default().with_title("Eshvi").with_inner_size(size);
     if let Some(icon) = icon() {
         viewport = viewport.with_icon(icon);
+    }
+    if let Some(pos) = launch_pos {
+        viewport = viewport.with_position(pos);
     }
     if opts.config.window.titlebar().is_some() {
         // Content extends under a transparent title bar; the app paints its
@@ -86,6 +98,7 @@ fn main() -> anyhow::Result<()> {
         native,
         Box::new(|cc| {
             // Cmd/Ctrl +/- are for Neovim (and our own zoom), not egui's.
+            new_window::activate_if_asked(activate);
             cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
             // Images in Markdown previews (local files only).
             egui_extras::install_image_loaders(&cc.egui_ctx);

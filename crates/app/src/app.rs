@@ -248,6 +248,8 @@ pub struct VimApp {
     config_modified: Option<std::time::SystemTime>,
     config_checked: Option<Instant>,
     cli_font_size: Option<f32>,
+    /// `--nvim`, for a new window.
+    cli_nvim: String,
     /// `[terminal] problems_font = "ui"`: the Problems tab in the sidebar's
     /// proportional font.
     problems_proportional: bool,
@@ -443,6 +445,7 @@ impl VimApp {
             config.neovim.config == crate::config::NeovimConfigKind::Shared,
             std::env::var("NVIM_APPNAME").ok().as_deref(),
         );
+        let cli_nvim = opts.nvim.clone();
         let pending_start = Some(SpawnOptions {
             nvim: opts.nvim,
             args: opts.nvim_args,
@@ -580,6 +583,7 @@ impl VimApp {
             config_modified: crate::config::modified(),
             config_checked: Some(Instant::now()),
             cli_font_size: opts.font_size,
+            cli_nvim,
             problems_proportional: config.terminal.problems_font == crate::config::ListFont::Ui,
             sent_root: None,
             session_sync: Default::default(),

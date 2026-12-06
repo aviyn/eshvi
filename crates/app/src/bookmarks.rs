@@ -94,7 +94,8 @@ impl Bookmarks {
                 std::fs::create_dir_all(dir)?;
             }
             let text = serde_json::to_string_pretty(&Stored { folders: self.folders.clone() }).map_err(std::io::Error::other)?;
-            let aside = file.with_extension("json.tmp");
+            // (named by pid: two Eshvis don't share the file aside)
+            let aside = file.with_extension(format!("json.{}.tmp", std::process::id()));
             std::fs::write(&aside, text)?;
             std::fs::rename(&aside, file)
         };
@@ -150,7 +151,8 @@ mod tests {
         b.add(Path::new("/a/one")).unwrap();
         assert_eq!(b.folders(), [PathBuf::from("/a/one"), PathBuf::from("/b/two")]);
         // Written aside and renamed: no leftover.
-        assert!(file.is_file() && !file.with_extension("json.tmp").exists());
+        assert!(file.is_file());
+        assert!(std::fs::read_dir(file.parent().unwrap()).unwrap().flatten().all(|e| e.path().extension().is_none_or(|x| x != "tmp")));
 
         let (mut again, note) = Bookmarks::load_from(file.clone());
         assert_eq!(note, None);
