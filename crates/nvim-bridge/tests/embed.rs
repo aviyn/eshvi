@@ -6430,6 +6430,59 @@ fn the_hierarchy_filters_group_every_kind_and_the_choice_is_remembered_for_the_n
 }
 
 #[test]
+fn a_filter_change_keeps_the_views_another_eshvi_saved() {
+    if !nvim_available() {
+        return;
+    }
+    let (bridge, mut ed, dir, _file) = slang_session("slang-filter-shared");
+    bridge.send(UiCommand::Command(format!("lua vim.env.XDG_STATE_HOME = '{}/state'", dir.display())));
+    wait_for(&bridge, &mut ed, "vim.env.XDG_STATE_HOME ~= nil", "true");
+    attach_slang(&bridge, &mut ed);
+    slang_register(&bridge, &mut ed);
+    let file = "vim.fn.stdpath('state') .. '/eshvi_tree_filters.json'";
+    bridge.send(UiCommand::TreeFilter { view: "slang".into(), group: "port".into(), shown: false });
+    wait_for(&bridge, &mut ed, &format!("vim.fn.filereadable({file})"), "1");
+    // Another Eshvi saves its own view's choice in between.
+    bridge.send(UiCommand::Command(format!(
+        "lua local t = vim.json.decode(table.concat(vim.fn.readfile({file}), '\\n')); t.other = {{ 'x' }}; t._known.other = {{ 'x', 'y' }}; \
+         assert(Eshvi.write_atomic({file}, vim.json.encode(t)))"
+    )));
+    bridge.send(UiCommand::TreeFilter { view: "slang".into(), group: "signal".into(), shown: false });
+    let read = format!("vim.json.decode(table.concat(vim.fn.readfile({file}), '\\n'))");
+    wait_for(&bridge, &mut ed, &format!("table.concat({read}.slang, ',')"), "port,signal");
+    wait_for(&bridge, &mut ed, &format!("table.concat({read}.other, ',') .. '|' .. table.concat({read}._known.other, ',')"), "x|x,y");
+    // Nothing is left aside.
+    wait_for(&bridge, &mut ed, &format!("#vim.fn.glob(vim.fs.dirname({file}) .. '/*.tmp', true, true)"), "0");
+}
+
+#[test]
+fn write_atomic_replaces_whole_in_the_same_folder_and_leaves_nothing_aside() {
+    if !nvim_available() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("eshvi-atomic-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("blocked/x")).unwrap();
+    let bridge = spawn(&["--clean", "-n"], 40, 10);
+    let mut ed = Editor::new();
+    assert!(pump(&bridge, &mut ed, |ed| ed.windows.values().any(|w| w.kind == grid::WindowKind::Normal)));
+    wait_for(&bridge, &mut ed, "type(Eshvi.write_atomic)", "function");
+    let d = dir.display();
+    // The folder is made; the file is replaced whole; the file aside is named by pid, in the folder.
+    bridge.send(UiCommand::Command(format!(
+        "lua Eshvi.write_atomic('{d}/new/f.json', 'one'); Eshvi.write_atomic('{d}/new/f.json', 'two')"
+    )));
+    wait_for(&bridge, &mut ed, &format!("table.concat(vim.fn.readfile('{d}/new/f.json'))"), "two");
+    wait_for(&bridge, &mut ed, &format!("table.concat(vim.fn.readdir('{d}/new'), ',')"), "f.json");
+    // A rename that fails (a folder with something in it): an error comes back, the target stays, nothing aside.
+    wait_for(&bridge, &mut ed, &format!("tostring((Eshvi.write_atomic('{d}/blocked', 'no')))"), "nil");
+    wait_for(&bridge, &mut ed, &format!("vim.fn.isdirectory('{d}/blocked/x')"), "1");
+    wait_for(&bridge, &mut ed, &format!("table.concat(vim.fn.readdir('{d}'), ',')"), "blocked,new");
+    bridge.send(UiCommand::Command("qa!".into()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_hierarchy_nodes_have_ids_icons_hints_tooltips_and_lazy_children() {
     if !nvim_available() {
         return;
@@ -9429,6 +9482,40 @@ fn navigate_moves_windows_and_tells_the_gui_at_an_edge() {
     bridge.send(UiCommand::Command("qa!".into()));
 }
 
+/// A session with files named with `%`, `#` and a space is saved (`mksession` writes the
+/// names, the session's own temp file goes through `nvim_cmd`) and restored as those files.
+#[test]
+fn a_session_with_percent_hash_and_space_names_saves_and_restores() {
+    if !nvim_available() || cfg!(windows) {
+        return;
+    }
+    let (dir, sessions) = session_dir("oddnames");
+    let dir = std::fs::canonicalize(&dir).unwrap();
+    let names = ["100%.txt", "#x.txt", "a b.txt"];
+    for n in names {
+        std::fs::write(dir.join(n), "text\n").unwrap();
+    }
+    let (bridge, mut ed) = session_nvim(&sessions, &dir, &[], false);
+    for n in names {
+        let lit = lua_str(&dir.join(n).to_string_lossy());
+        assert_eq!(ask(&bridge, &mut ed, &format!("tostring(Eshvi.open_path({lit}, {{ how = 'tabedit' }}))")), "true");
+    }
+    let listing = "vim.fn.join(vim.tbl_map(function(t) return vim.fn.fnamemodify(vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(vim.api.nvim_tabpage_get_win(t))), ':t') end, vim.api.nvim_list_tabpages()), ',')";
+    let before = ask(&bridge, &mut ed, listing);
+    assert_eq!(before, ",100%.txt,#x.txt,a b.txt");
+    bridge.send(UiCommand::Command("EshviSession save odd".into()));
+    wait_for(&bridge, &mut ed, "vim.fn.filereadable(vim.g.eshvi_session_dir .. '/named/odd.vim')", "1");
+    bridge.send(UiCommand::Command("tabonly | only | enew".into()));
+    wait_for(&bridge, &mut ed, "vim.fn.tabpagenr('$')", "1");
+    bridge.send(UiCommand::Command("EshviSession load odd".into()));
+    wait_for(&bridge, &mut ed, listing, &before);
+    let want = lua_str(&dir.join("#x.txt").to_string_lossy());
+    assert_eq!(ask(&bridge, &mut ed, &format!("tostring(vim.fn.bufexists({want}))")), "1");
+    quit(&bridge);
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(sessions);
+}
+
 /// The bottom panel's state is the GUI's part of a session: saved, and given back on load; the
 /// session code has no panel window to close around `:mksession`.
 #[test]
@@ -9664,17 +9751,34 @@ fn a_mouse_selection_in_the_editor_is_copied_without_a_yank() {
     bridge.send(UiCommand::Command("qa!".into()));
 }
 
+/// A Lua string literal for `s` (what `ask` needs: one line, whatever the characters).
+fn lua_str(s: &str) -> String {
+    let mut out = String::from("'");
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
 /// A file whose name holds a newline and, after it, a command: opening it (the explorer,
-/// a preview link, the diff view) runs nothing and says why it isn't opened. `vim.cmd`
-/// ran the line after the newline as a command of its own (CODE_REVIEW_2 C1).
+/// a preview link, the diff view) opens that file and runs nothing. `vim.cmd` once ran the
+/// line after the newline as a command of its own (CODE_REVIEW_2 C1); the path now goes
+/// to `nvim_cmd` as one argument.
 #[test]
-fn a_file_name_with_a_newline_runs_nothing_when_opened() {
+fn a_file_name_with_a_newline_opens_as_itself_and_runs_nothing() {
     if !nvim_available() {
         return;
     }
     let dir = std::env::temp_dir().join(format!("eshvi-newline-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    let dir = std::fs::canonicalize(&dir).unwrap();
     // "touch pwned", as Lua that needs none of the characters fnameescape escapes.
     let touch = "touch pwned".bytes().map(|b| b.to_string()).collect::<Vec<_>>().join(",");
     let file = dir.join(format!("docs\nlua(os.execute)(string.char({touch}))"));
@@ -9684,16 +9788,169 @@ fn a_file_name_with_a_newline_runs_nothing_when_opened() {
     assert!(pump(&bridge, &mut ed, |ed| ed.windows.values().any(|w| w.kind == grid::WindowKind::Normal)));
     bridge.send(UiCommand::Input(format!(":cd {}<CR>", dir.display())));
     wait_for(&bridge, &mut ed, "vim.fn.getcwd():find('eshvi%-newline') ~= nil", "true");
-    let refused = |ed: &Editor| ed.messages.iter().filter(|m| m.text().contains("control character")).count();
+    let is_it = format!("vim.api.nvim_buf_get_name(0) == {} and vim.fn.getline(1) == 'text'", lua_str(&file.to_string_lossy()));
 
     bridge.send(UiCommand::OpenFile { path: file.clone(), split: false });
-    assert!(pump(&bridge, &mut ed, |ed| refused(ed) >= 1), "{:?}", ed.messages.iter().map(|m| m.text()).collect::<Vec<_>>());
+    wait_for(&bridge, &mut ed, &is_it, "true");
+    bridge.send(UiCommand::Command("%bwipeout!".into()));
     let args = vec![nvim_bridge::RpcValue::from(file.to_string_lossy().as_ref()), nvim_bridge::RpcValue::from(1)];
     bridge.send(UiCommand::Lua { code: "return Eshvi.open_at(...)".into(), args });
-    assert!(pump(&bridge, &mut ed, |ed| refused(ed) >= 2), "{:?}", ed.messages.iter().map(|m| m.text()).collect::<Vec<_>>());
-    // Nothing ran, nothing opened.
-    wait_for(&bridge, &mut ed, "vim.fn.filereadable('pwned')", "0");
-    wait_for(&bridge, &mut ed, "vim.api.nvim_buf_get_name(0):find('docs') == nil", "true");
+    wait_for(&bridge, &mut ed, &is_it, "true");
+    // Nothing ran.
+    assert_eq!(ask(&bridge, &mut ed, "vim.fn.filereadable('pwned')"), "0");
     bridge.send(UiCommand::Command("qa!".into()));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+const ODD_NAMES: [&str; 6] = ["a|b.txt", "100%.txt", "#x.txt", "it's here.txt", "back\\slash.txt", "new\nline.txt"];
+
+/// Every way Lua opens a path (open_file.lua, the picker, `Eshvi.open_at`, `Eshvi.agent_open`,
+/// Save As) takes `%`, `#`, `|`, a space, a quote, a backslash and a newline as characters of
+/// the name: the buffer is that path, with its text.
+#[test]
+fn odd_file_names_open_as_themselves_every_way_lua_opens_a_path() {
+    if !nvim_available() {
+        return;
+    }
+    let dir = picker_dir("oddnames");
+    let (bridge, mut ed) = picker_session(true, &["--cmd", &format!("cd {}", dir.display())]);
+    wait_for(&bridge, &mut ed, "vim.fn.getcwd() ~= ''", "true");
+    for name in ODD_NAMES {
+        let path = dir.join(name);
+        std::fs::write(&path, "text\n").unwrap();
+        let lit = lua_str(&path.to_string_lossy());
+        let is_it = format!("vim.api.nvim_buf_get_name(0) == {lit} and vim.fn.getline(1) == 'text'");
+        let clear = |bridge: &Bridge| bridge.send(UiCommand::Command("silent! %bwipeout!".into()));
+
+        bridge.send(UiCommand::OpenFile { path: path.clone(), split: false });
+        wait_for(&bridge, &mut ed, &is_it, "true");
+        clear(&bridge);
+        bridge.send(UiCommand::Command(format!("lua Eshvi.open_at({lit}, 1)")));
+        wait_for(&bridge, &mut ed, &is_it, "true");
+        clear(&bridge);
+        bridge.send(UiCommand::Command("lua Eshvi.picker.files()".into()));
+        let id = next_picker(&bridge, &mut ed).id;
+        accept(&bridge, id, vec![by_path(&path)], "edit");
+        wait_for(&bridge, &mut ed, &is_it, "true");
+        clear(&bridge);
+    }
+    bridge.send(UiCommand::Command("qa!".into()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `Eshvi.agent_open` (the agent's `openFile`) takes the same names.
+#[test]
+fn agent_open_takes_odd_file_names() {
+    if !nvim_available() || cfg!(windows) {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("eshvi-agent-odd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = std::fs::canonicalize(&dir).unwrap();
+    let bridge = native_agent_nvim("native-odd", vec!["--clean".into(), "-n".into()]);
+    let mut ed = Editor::new();
+    assert!(pump(&bridge, &mut ed, |ed| ed.windows.values().any(|w| w.kind == grid::WindowKind::Normal)));
+    wait_for(&bridge, &mut ed, "type(Eshvi.agent_open)", "function");
+    for name in ODD_NAMES {
+        let path = dir.join(name);
+        std::fs::write(&path, "text\n").unwrap();
+        let lit = lua_str(&path.to_string_lossy());
+        assert_eq!(ask(&bridge, &mut ed, &format!("tostring(Eshvi.agent_open({lit}, 1, 1))")), "true", "{name:?}");
+        wait_for(&bridge, &mut ed, &format!("vim.api.nvim_buf_get_name(0) == {lit} and vim.fn.getline(1) == 'text'"), "true");
+        bridge.send(UiCommand::Command("silent! %bwipeout!".into()));
+    }
+    bridge.send(UiCommand::Command("qa!".into()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// File › Save As (`Eshvi.save_as`) takes odd names.
+#[test]
+fn save_as_takes_odd_file_names() {
+    if !nvim_available() {
+        return;
+    }
+    let dir = picker_dir("saveas");
+    let bridge = Bridge::spawn(
+        SpawnOptions { args: plain_shell(vec!["--clean".into(), "-n".into(), "-i".into(), "NONE".into(), "--cmd".into(), format!("cd {}", dir.display())]), width: 100, height: 30, menu: true, ..Default::default() },
+        Arc::new(|| {}),
+    )
+    .unwrap();
+    let mut ed = Editor::new();
+    wait_for(&bridge, &mut ed, "type(Eshvi.save_as)", "function");
+    let target = dir.join("save|as %#'\\ x\nz.txt");
+    let lit = lua_str(&target.to_string_lossy());
+    bridge.send(UiCommand::Command("enew".into()));
+    bridge.send(UiCommand::Command("call setline(1, 'saved')".into()));
+    bridge.send(UiCommand::Command(format!("lua Eshvi.save_as({lit})")));
+    wait_for(&bridge, &mut ed, &format!("vim.api.nvim_buf_get_name(0) == {lit}"), "true");
+    wait_for(&bridge, &mut ed, &format!("vim.fn.filereadable({lit})"), "1");
+    bridge.send(UiCommand::Command("qa!".into()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `Eshvi.open_path` with each command it can run, a name with all the awkward characters.
+#[test]
+fn open_path_runs_each_command_with_a_path_of_awkward_characters() {
+    if !nvim_available() {
+        return;
+    }
+    let dir = picker_dir("openpath");
+    let (bridge, mut ed) = picker_session(true, &["--cmd", &format!("cd {}", dir.display())]);
+    wait_for(&bridge, &mut ed, "vim.fn.getcwd() ~= ''", "true");
+    let path = dir.join("x %#| 'q' \\b\nz.txt");
+    std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+    let lit = lua_str(&path.to_string_lossy());
+    let is_it = format!("vim.api.nvim_buf_get_name(0) == {lit}");
+    for (how, wins, tabs) in [("drop", "1", "1"), ("edit", "1", "1"), ("split", "2", "1"), ("vsplit", "2", "1"), ("tabedit", "1", "2")] {
+        bridge.send(UiCommand::Command("silent! tabonly | silent! only | enew!".into()));
+        wait_for(&bridge, &mut ed, "vim.api.nvim_buf_get_name(0)", "");
+        assert_eq!(ask(&bridge, &mut ed, &format!("tostring(Eshvi.open_path({lit}, {{ how = '{how}', line = 2, col = 1 }}))")), "true", "{how}");
+        wait_for(&bridge, &mut ed, &is_it, "true");
+        assert_eq!(ask(&bridge, &mut ed, "#vim.api.nvim_tabpage_list_wins(0) .. ' ' .. vim.fn.tabpagenr('$')"), format!("{wins} {tabs}"), "{how}");
+        assert_eq!(ask(&bridge, &mut ed, "vim.inspect(vim.api.nvim_win_get_cursor(0))"), "{ 2, 1 }", "{how}");
+    }
+    // A failure comes back as `false, err`, not an error.
+    assert_eq!(ask(&bridge, &mut ed, "tostring((Eshvi.open_path('/no/such/dir/x', { how = 'saveas' })))"), "false");
+    bridge.send(UiCommand::Command("qa!".into()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---- Neovim killed ----
+
+/// Neovim killed from outside (the OOM killer, a user's `kill -9`) is reported as `Exited` with a reason, soon,
+/// and the bridge goes on being safe to use: commands sent after it are dropped, nothing panics.
+#[cfg(unix)]
+#[test]
+fn a_killed_neovim_is_reported_as_exited_promptly_without_a_panic() {
+    if !nvim_available() {
+        return;
+    }
+    let bridge = spawn(&["--clean", "-n"], 40, 10);
+    let mut ed = Editor::new();
+    assert!(pump(&bridge, &mut ed, |ed| ed.windows.values().any(|w| w.kind == grid::WindowKind::Normal)));
+    // The one this test started: its own pid.
+    let pid: i32 = ask(&bridge, &mut ed, "vim.fn.getpid()").parse().expect("a pid");
+    assert!(pid > 1 && pid != std::process::id() as i32);
+    let killed = Instant::now();
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0, "kill {pid}");
+
+    let mut exited = None;
+    while killed.elapsed() < Duration::from_secs(5) && exited.is_none() {
+        while let Some(event) = bridge.try_recv() {
+            if let BridgeEvent::Exited { error } = event {
+                exited = Some(error);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let error = exited.expect("Exited within five seconds of the kill");
+    assert!(error.is_some(), "a kill is not a quit: the app says so, instead of closing quietly");
+    // Said once, and a bridge with no Neovim takes input and commands without panicking.
+    bridge.send(UiCommand::Input("ix<Esc>".into()));
+    bridge.send(UiCommand::Command("echo 1".into()));
+    std::thread::sleep(Duration::from_millis(200));
+    while let Some(event) = bridge.try_recv() {
+        assert!(!matches!(event, BridgeEvent::Exited { .. }), "Exited twice");
+    }
 }

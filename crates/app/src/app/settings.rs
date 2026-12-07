@@ -11,7 +11,14 @@ impl VimApp {
         if !path.exists() {
             let header = "# eshvi settings; every key is optional. All of them are listed at\n\
                           # the top of crates/app/src/config.rs in the eshvi sources.\n";
-            let created = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&path, header));
+            let created = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| {
+                // (`create_new`: another Eshvi may have made it, and the user edited it, since the check)
+                use std::io::Write;
+                match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                    other => other.and_then(|mut f| f.write_all(header.as_bytes())),
+                }
+            });
             if let Err(e) = created {
                 self.editor.push_message("emsg", &format!("eshvi: cannot create {}: {e}", path.display()));
                 return;

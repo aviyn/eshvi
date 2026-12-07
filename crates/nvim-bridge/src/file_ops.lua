@@ -19,7 +19,7 @@ local function real(p)
 end
 a, b = real(a), real(b)
 if op == 'cd' then
-  vim.cmd.cd(vim.fn.fnameescape(a))
+  vim.fn.chdir(a)
   return
 end
 if op == 'root' then

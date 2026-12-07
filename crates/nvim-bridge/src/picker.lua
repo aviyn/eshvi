@@ -557,16 +557,13 @@ end
 -- `before`, if given, runs in the window the file opens in, before it does
 -- (the jumplist and the tag stack are that window's).
 local function open_path(path, how, lnum, col, before)
-  if not Eshvi.path_ok(path) then
-    return
-  end
   enter_editor()
   if before then
     before()
   end
   -- (A jump has made its one jumplist entry; `:drop` would add another, and
   -- Ctrl-O would stop in the new file.)
-  local ok, err = pcall(vim.cmd, (before and 'keepjumps ' or '') .. (commands[how] or 'drop') .. ' ' .. vim.fn.fnameescape(path))
+  local ok, err = Eshvi.open_path(path, { how = commands[how], keepjumps = before ~= nil })
   if not ok then
     vim.notify((tostring(err):gsub('^Vim%(%w+%):', '')), vim.log.levels.ERROR)
     return

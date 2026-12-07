@@ -122,9 +122,7 @@ impl StatusFiles {
         let json = hooks_json();
         if std::fs::read_to_string(&settings).ok().as_deref() != Some(&json) {
             // Beside it, then renamed: another instance may be starting Claude with it now.
-            let tmp = dir.join(format!("claude-hooks.{}.tmp", std::process::id()));
-            std::fs::write(&tmp, &json).ok()?;
-            std::fs::rename(&tmp, &settings).ok()?;
+            crate::state_file::write_atomic(&settings, &json).ok()?;
         }
         let generation = Arc::new(AtomicU64::new(0));
         let bump = generation.clone();

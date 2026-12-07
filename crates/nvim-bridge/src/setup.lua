@@ -652,16 +652,91 @@ vim.api.nvim_create_autocmd('BufWritePost', {
 
 _G.Eshvi = _G.Eshvi or {}
 
--- Whether `path` may go into an Ex command (`vim.cmd('drop ' .. vim.fn.fnameescape(path))`).
--- A control character can't: fnameescape turns a newline into backslash-newline, and
--- vim.cmd runs the next line as a command of its own, so a file named
--- "x\nlua(os.execute)(...)" would run code when opened. Says why when it can't.
-function Eshvi.path_ok(path)
-  if type(path) == 'string' and not path:find('%c') then
-    return true
+-- `:drop` for `Eshvi.open_path` and a name with a control character: the window already
+-- showing `path` (this tab's first), else the current window. `:drop` itself can't take it:
+-- it reads its argument as an argument list, which cuts a name at a newline. (Not done:
+-- `:drop` also makes the file the argument list.) `how` for opening it, when it isn't shown, is `edit`, or `split` when the current
+-- buffer has changes that 'hidden' won't keep.
+local function drop_path(path, mods)
+  local full = vim.fs.normalize(vim.fn.fnamemodify(path, ':p'))
+  local tabs = vim.api.nvim_list_tabpages()
+  table.sort(tabs, function(a, b)
+    return (a == vim.api.nvim_get_current_tabpage() and 0 or 1) < (b == vim.api.nvim_get_current_tabpage() and 0 or 1)
+  end)
+  for _, tab in ipairs(tabs) do
+    for _, w in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+      local buf = vim.api.nvim_win_get_buf(w)
+      if vim.api.nvim_win_get_config(w).relative == '' and vim.api.nvim_buf_get_name(buf) ~= ''
+        and vim.fs.normalize(vim.api.nvim_buf_get_name(buf)) == full then
+        vim.api.nvim_set_current_win(w)
+        return
+      end
+    end
   end
-  vim.notify(('Eshvi: not opening %s: its name has a control character'):format(vim.inspect(path)), vim.log.levels.WARN)
-  return false
+  local split = vim.bo.modified and not vim.o.hidden and #vim.fn.win_findbuf(vim.api.nvim_get_current_buf()) < 2
+  vim.cmd({ cmd = split and 'split' or 'edit', args = { path }, mods = mods, magic = { file = false, bar = false } })
+end
+
+-- Open `path` the one way: an Ex command run through `nvim_cmd` with the path as its one
+-- argument, so `%`, `#`, `|`, spaces, quotes, backslashes and newlines are just
+-- characters (pasted into a command line with `fnameescape`, a newline began a command of
+-- its own: CODE_REVIEW_2 C1). `opts.how`: drop (the default), edit, split, vsplit, tabedit,
+-- saveas; `opts.keepjumps`; `opts.line` (1-based, clamped to the file) and `opts.col`
+-- (0-based byte) put the cursor there and centre it. Returns `ok, err`: callers decide what
+-- a failure says.
+function Eshvi.open_path(path, opts)
+  opts = opts or {}
+  local how = opts.how or 'drop'
+  local mods = opts.keepjumps and { keepjumps = true } or nil
+  local ok, err = pcall(function()
+    if how == 'drop' and path:find('%c') then
+      drop_path(path, mods)
+    elseif how == 'drop' then
+      -- (`:drop` reads an argument list, so even through `nvim_cmd` its argument is escaped
+      -- for that: a space or a backslash would split or vanish. A newline can't be escaped
+      -- there, hence `drop_path`.)
+      vim.cmd({ cmd = 'drop', args = { vim.fn.fnameescape(path) }, mods = mods, magic = { file = false, bar = false } })
+    else
+      vim.cmd({ cmd = how, args = { path }, mods = mods, magic = { file = false, bar = false } })
+    end
+  end)
+  if not ok then
+    return false, err
+  end
+  if opts.line and opts.line > 0 then
+    local last = vim.api.nvim_buf_line_count(0)
+    pcall(vim.api.nvim_win_set_cursor, 0, { math.min(opts.line, last), math.max(opts.col or 0, 0) })
+    vim.cmd('normal! zz')
+  end
+  return true
+end
+
+-- Write `text` to `path` the one way for files several Eshvis share: aside in the same folder
+-- (named by pid, so two Eshvis don't share the file aside), then renamed over the real one. A
+-- reader sees the old file or the new, never half of one, and a failed write leaves the old
+-- one and no file aside. Makes the folder. Returns `true`, or `nil, err`.
+function Eshvi.write_atomic(path, text)
+  local made, merr = pcall(vim.fn.mkdir, vim.fs.dirname(path), 'p')
+  if not made then
+    return nil, merr
+  end
+  local tmp = path .. '.' .. vim.uv.os_getpid() .. '.tmp'
+  local f, err = io.open(tmp, 'wb')
+  if not f then
+    return nil, err
+  end
+  local wrote, werr = f:write(text)
+  f:close()
+  if not wrote then
+    os.remove(tmp)
+    return nil, werr
+  end
+  local ok, rerr = vim.uv.fs_rename(tmp, path)
+  if not ok then
+    os.remove(tmp)
+    return nil, rerr
+  end
+  return true
 end
 
 -- A completion item's documentation as Markdown (an LSP item: `detail` in a

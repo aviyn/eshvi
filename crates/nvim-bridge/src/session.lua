@@ -58,18 +58,9 @@ local function is_home_or_root(dir)
   return dir == '/' or (home ~= nil and home ~= '' and dir == real(home))
 end
 
--- Writing aside, then renaming over the real file.
+-- (`Eshvi.write_atomic`: aside, then renamed over the real file.)
 local function write_atomic(path, text)
-  vim.fn.mkdir(vim.fs.dirname(path), 'p')
-  -- (named by pid: two Eshvis on one folder don't share the file aside)
-  local tmp = path .. '.' .. vim.uv.os_getpid() .. '.tmp'
-  local f, err = io.open(tmp, 'wb')
-  if not f then
-    return nil, err
-  end
-  f:write(text)
-  f:close()
-  return os.rename(tmp, path)
+  return Eshvi.write_atomic(path, text)
 end
 
 local function read_file(path)
@@ -308,7 +299,7 @@ local function capture(restore)
   local tmp = vim.fn.tempname() .. '.vim'
   local old_opt, old_this = vim.o.sessionoptions, vim.v.this_session
   vim.o.sessionoptions = SESSIONOPTIONS
-  local ok, err = pcall(vim.cmd, 'mksession! ' .. vim.fn.fnameescape(tmp))
+  local ok, err = pcall(vim.cmd, { cmd = 'mksession', bang = true, args = { tmp }, magic = { file = false, bar = false } })
   vim.o.sessionoptions = old_opt
   pcall(vim.api.nvim_set_vvar, 'this_session', old_this)
   local text = ok and read_file(tmp) or nil
@@ -455,7 +446,7 @@ local function load(base, discard, what)
       pcall(vim.api.nvim_buf_delete, b, { force = true })
     end
   end
-  local ok = run('silent source ' .. vim.fn.fnameescape(file))
+  local ok = run({ cmd = 'source', args = { file }, mods = { silent = true }, magic = { file = false, bar = false } })
 
   -- Previews, then the sizes (no 'equalalways' while windows are added), then the keyboard
   -- where the session had it.

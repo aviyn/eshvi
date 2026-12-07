@@ -1121,14 +1121,9 @@ impl VimApp {
     /// opens files), at a line and column (from 1; line 0: where the file has the cursor).
     pub(super) fn open_file_at(&self, path: &std::path::Path, line: usize, col: usize) {
         let code = "local path, line, col = ...
-            if not Eshvi.path_ok(path) then return end
             local win = Eshvi.editor_window()
             if win then vim.api.nvim_set_current_win(win) end
-            vim.cmd('drop ' .. vim.fn.fnameescape(path))
-            if line > 0 then
-                pcall(vim.api.nvim_win_set_cursor, 0, { line, math.max(col - 1, 0) })
-                vim.cmd('normal! zz')
-            end";
+            Eshvi.open_path(path, { line = line, col = col - 1 })";
         self.bridge.send(UiCommand::Lua {
             code: code.into(),
             args: vec![RpcValue::from(path.to_string_lossy().as_ref()), RpcValue::from(line as i64), RpcValue::from(col as i64)],

@@ -98,7 +98,7 @@ impl Bookmarks {
         Ok(())
     }
 
-    /// Written to a file aside, then renamed over the real one.
+    /// Written whole with `write_atomic`.
     fn save(&self) -> Result<(), String> {
         let Some(file) = &self.file else { return Ok(()) };
         let write = || -> std::io::Result<()> {
@@ -106,10 +106,7 @@ impl Bookmarks {
                 std::fs::create_dir_all(dir)?;
             }
             let text = serde_json::to_string_pretty(&Stored { folders: self.folders.clone() }).map_err(std::io::Error::other)?;
-            // (named by pid: two Eshvis don't share the file aside)
-            let aside = file.with_extension(format!("json.{}.tmp", std::process::id()));
-            std::fs::write(&aside, text)?;
-            std::fs::rename(&aside, file)
+            crate::state_file::write_atomic(file, &text)
         };
         write().map_err(|e| format!("eshvi: bookmarks not saved to {}: {e}", file.display()))
     }

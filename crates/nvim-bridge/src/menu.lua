@@ -62,6 +62,16 @@ local function in_editor(f)
   f()
 end
 
+-- An action that opens `path` as `how` (`Eshvi.open_path`), saying what went wrong.
+local function open_in_editor(path, how)
+  return function()
+    local ok, err = Eshvi.open_path(path, { how = how })
+    if not ok then
+      vim.notify((tostring(err):gsub('^Vim%(%w+%):', '')), vim.log.levels.ERROR)
+    end
+  end
+end
+
 local function cmd(c)
   return function()
     local ok, err = pcall(vim.cmd, c)
@@ -256,10 +266,7 @@ function Eshvi.menu(name)
 end
 
 function Eshvi.save_as(path)
-  if not Eshvi.path_ok(path) then
-    return
-  end
-  in_editor(cmd('saveas ' .. vim.fn.fnameescape(path)))
+  in_editor(open_in_editor(path, 'saveas'))
 end
 
 -- { menu, priority, items }; an item is { name, shortcut, action, needs }
@@ -496,7 +503,7 @@ end
 function Eshvi.menu_recent(i)
   local f = shown_recent[i]
   if f then
-    in_editor(cmd('drop ' .. vim.fn.fnameescape(f)))
+    in_editor(open_in_editor(f, 'drop'))
   else
     recent = {}
     vim.v.oldfiles = {}

@@ -607,7 +607,7 @@ local function goto_location(loc)
   local current = vim.fs.normalize(vim.api.nvim_buf_get_name(0))
   if target ~= current then
     -- (A swap file left by a crash is E325: the file opens all the same, so only a short note, not a stack trace.)
-    local ok, err = pcall(vim.cmd.edit, vim.fn.fnameescape(target))
+    local ok, err = Eshvi.open_path(target, { how = 'edit' })
     if not ok then
       local opened = vim.fs.normalize(vim.api.nvim_buf_get_name(0)) == target
       local message = tostring(err):match('(E%d+:.*)$') or tostring(err)

@@ -39,6 +39,7 @@ mod renderer;
 mod scm_view;
 mod scrollbar;
 mod side_bar;
+mod state_file;
 mod style;
 mod terminal_view;
 mod trash_can;

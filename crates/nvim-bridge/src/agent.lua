@@ -51,17 +51,13 @@ function Eshvi.agent_open(path, line, col)
     end
     full = vim.fs.joinpath(shown.cwd or root, full)
   end
-  if vim.fn.filereadable(full) ~= 1 or not Eshvi.path_ok(full) then
+  if vim.fn.filereadable(full) ~= 1 then
     return false
   end
   local win = Eshvi.editor_window and Eshvi.editor_window()
   if win then
     vim.api.nvim_set_current_win(win)
   end
-  vim.cmd('drop ' .. vim.fn.fnameescape(full))
-  if line and line > 0 then
-    pcall(vim.api.nvim_win_set_cursor, 0, { math.min(line, vim.api.nvim_buf_line_count(0)), math.max((col or 1) - 1, 0) })
-    vim.cmd('normal! zz')
-  end
+  Eshvi.open_path(full, { line = line, col = (col or 1) - 1 })
   return true
 end

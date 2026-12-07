@@ -364,9 +364,6 @@ end
 -- Open `path` at `line` (1-based) in an editor window, as the explorer opens
 -- a file (`open_file.lua`): for the GUI's diff view, which closes itself.
 function Eshvi.open_at(path, line)
-  if not Eshvi.path_ok(path) then
-    return
-  end
   local function usable(w)
     local buf = vim.api.nvim_win_get_buf(w)
     return vim.api.nvim_win_get_config(w).relative == '' and vim.bo[buf].buftype == ''
@@ -375,8 +372,5 @@ function Eshvi.open_at(path, line)
   if editor and not usable(vim.api.nvim_get_current_win()) then
     vim.api.nvim_set_current_win(editor)
   end
-  vim.cmd('drop ' .. vim.fn.fnameescape(path))
-  local last = vim.api.nvim_buf_line_count(0)
-  pcall(vim.api.nvim_win_set_cursor, 0, { math.max(1, math.min(line, last)), 0 })
-  vim.cmd('normal! zz')
+  Eshvi.open_path(path, { line = math.max(line, 1) })
 end
