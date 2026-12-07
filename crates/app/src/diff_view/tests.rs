@@ -455,6 +455,47 @@ fn the_wheel_and_pages_scroll_within_bounds() {
 }
 
 #[test]
+fn ctrl_f_and_b_page_and_ctrl_e_and_y_scroll_under_the_cursor() {
+    let r = repo("ctrl-scroll", 6, &[0, 1, 2, 3, 4, 5]);
+    let mut v = view(&r, 6);
+    v.viewport_h = 300.0;
+    settle(&mut v);
+    v.go_to_top();
+    let ctrl = Modifiers::CTRL;
+    // ⌃F and ⌃B page as PageDown and PageUp do.
+    v.key(Key::F, ctrl);
+    assert_eq!(v.at(), (1, Some(1)));
+    v.key(Key::B, ctrl);
+    assert_eq!(v.at(), (0, None));
+    // ⌃E scrolls a line and leaves the cursor where it is while it's in view.
+    v.move_by(3, false);
+    let at = v.at();
+    v.key(Key::E, ctrl);
+    assert_eq!((v.scroll, v.at()), (v.geom.row_h, at));
+    // Scrolled past it, the cursor keeps to the first line in view below the
+    // sticky header.
+    for _ in 0..3 {
+        v.key(Key::E, ctrl);
+    }
+    let (y, _) = v.y_of(v.cursor);
+    assert!(y >= v.scroll + v.geom.header_h, "{y} under the header at {}", v.scroll);
+    assert!(v.at() > at);
+    // ⌃Y scrolls back; the cursor stays until the bottom passes it.
+    let at = v.at();
+    v.key(Key::Y, ctrl);
+    assert_eq!(v.at(), at);
+    for _ in 0..40 {
+        v.key(Key::Y, ctrl);
+    }
+    assert_eq!(v.scroll, 0.0);
+    let (y, h) = v.y_of(v.cursor);
+    assert!(y + h <= v.viewport_h, "{y}+{h} past {}", v.viewport_h);
+    // At either end it stops.
+    v.key(Key::Y, ctrl);
+    assert_eq!(v.scroll, 0.0);
+}
+
+#[test]
 fn a_click_is_found_by_its_y() {
     let r = repo("locate", 2, &[0, 1]);
     let mut v = view(&r, 2);

@@ -667,6 +667,40 @@ impl DiffView {
         self.reveal(false);
     }
 
+    /// Scroll `n` lines (negative: up) without moving the cursor, unless it
+    /// would leave the view (Vim's ⌃E and ⌃Y): then it moves to the nearest
+    /// line still in view.
+    pub fn scroll_lines(&mut self, n: isize) {
+        if self.sections.is_empty() {
+            return;
+        }
+        self.scroll_by(n as f32 * self.geom.row_h);
+        let (top, bottom) = (self.scroll, self.scroll + self.viewport_h);
+        // (A line under the sticky header at the top is out of view, as in `reveal`.)
+        let fits = |v: &Self, c: Cursor| {
+            let (y, h) = v.y_of(c);
+            let top = if c.row.is_some() { top + v.geom.header_h } else { top };
+            y >= top && y + h <= bottom
+        };
+        let down = self.y_of(self.cursor).0 < top;
+        for _ in 0..self.cursor_count() {
+            if fits(self, self.cursor) {
+                break;
+            }
+            let next = self.step(self.cursor, down);
+            if next == self.cursor {
+                break;
+            }
+            self.cursor = next;
+        }
+        self.anchor = None;
+    }
+
+    /// The headers and lines the cursor can be on, in all.
+    fn cursor_count(&self) -> usize {
+        self.sections.iter().map(|s| 1 + s.cursor_rows()).sum()
+    }
+
     /// Lines to a page.
     fn page(&self) -> isize {
         ((self.viewport_h / self.geom.row_h) as isize - 2).max(1)
@@ -939,6 +973,10 @@ impl DiffView {
             Key::K | Key::ArrowUp => self.move_by(-1, m.shift),
             Key::D if m.ctrl => self.move_by(page / 2, false),
             Key::U if m.ctrl => self.move_by(-(page / 2), false),
+            Key::F if m.ctrl => self.move_by(page, false),
+            Key::B if m.ctrl => self.move_by(-page, false),
+            Key::E if m.ctrl => self.scroll_lines(1),
+            Key::Y if m.ctrl => self.scroll_lines(-1),
             Key::PageDown | Key::Space if !m.shift => self.move_by(page, false),
             Key::PageUp => self.move_by(-page, false),
             Key::Space if m.shift => self.move_by(-page, false),

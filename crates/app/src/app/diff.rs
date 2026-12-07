@@ -111,7 +111,7 @@ impl VimApp {
                     return true;
                 }
                 // ⌘ shortcuts (the sidebar's, zoom) are the app's, as ever.
-                if modifiers.mac_cmd || (modifiers.ctrl && !matches!(key, egui::Key::D | egui::Key::U)) {
+                if modifiers.mac_cmd || (modifiers.ctrl && !matches!(key, egui::Key::D | egui::Key::U | egui::Key::F | egui::Key::B | egui::Key::E | egui::Key::Y)) {
                     return false;
                 }
                 if *pressed {
@@ -202,16 +202,13 @@ impl VimApp {
                 .into_iter()
                 .map(|p| RpcValue::from(p.to_string_lossy().as_ref()))
                 .collect();
-                // One at a time: Neovim's answer doesn't say which it is for, so a second
-                // one would take the first's (run unchecked, the first lost).
-                if self.diff_pending.is_some() {
+                if !wait_for_guard(&mut self.diff_pending, edit) {
                     self.editor.push_message("wmsg", "A discard is still waiting for Neovim: try again when it is done");
                     if let Some(d) = &mut self.diff {
                         d.cancel_edit();
                     }
                     return;
                 }
-                self.diff_pending = Some(edit);
                 self.bridge.send(UiCommand::Lua { code: "return Eshvi.diff_guard(...)".into(), args: vec![RpcValue::Array(paths)] });
             }
             _ => self.run_diff_edit(&top, edit),
@@ -298,5 +295,36 @@ impl VimApp {
         for action in actions {
             self.diff_action(action);
         }
+    }
+}
+
+/// Keep a discard until Neovim says its files have no unsaved changes; false
+/// (and nothing kept) while another is waiting. One at a time: Neovim's
+/// answer doesn't say which it is for, so a second would take the first's
+/// (run unchecked, the first lost).
+fn wait_for_guard(pending: &mut Option<Edit>, edit: Edit) -> bool {
+    if pending.is_some() {
+        return false;
+    }
+    *pending = Some(edit);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn discard(path: &str) -> Edit {
+        Edit::Patch { path: path.into(), patch: String::new(), cached: false, reverse: true }
+    }
+
+    #[test]
+    fn a_second_discard_is_refused_while_the_first_waits_for_neovim() {
+        let mut pending = None;
+        assert!(wait_for_guard(&mut pending, discard("a")));
+        assert!(!wait_for_guard(&mut pending, discard("b")));
+        // The first is the one kept, for Neovim's answer.
+        assert_eq!(pending.take().map(|e| e.path().to_string()).as_deref(), Some("a"));
+        assert!(wait_for_guard(&mut pending, discard("b")));
     }
 }
