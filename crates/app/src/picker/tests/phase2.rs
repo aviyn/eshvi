@@ -869,3 +869,22 @@ fn a_match_on_the_selected_row_is_told_from_the_selection() {
     let distinct = CodeTheme { search_bg: Color32::from_rgb(0xeb, 0xcb, 0x8b), ..nordfox };
     assert_eq!(distinct.on_fill(sel, accent), distinct);
 }
+
+/// A pattern that matches bytes (`(?-u:\x93)`, the last byte of an en dash) gives
+/// ranges on whole characters, which the row's cut and the preview can slice at:
+/// it used to panic in the frame (CODE_REVIEW_2 M1).
+#[test]
+fn a_match_inside_a_character_covers_the_whole_character() {
+    let m = grep::matcher("(?-u:\\x93)", false).unwrap();
+    // A short line, a long one (cut on the search thread), and the cut a row makes.
+    for line in [format!("{}a – b {}", "x".repeat(90), "y".repeat(10)), format!("{}a – b {}", "x".repeat(450), "y".repeat(60))] {
+        let h = grep::hit("a", 1, &line, &m);
+        let dash = line.find('–').unwrap();
+        assert_eq!(h.line_ranges, vec![dash..dash + '–'.len_utf8()]);
+        for r in &h.ranges {
+            assert_eq!(&h.text[r.clone()], "–");
+        }
+        let cut = grep::Cut::of(&h.text, &h.ranges, 60, |_| 1);
+        assert!(cut.text(&h.text).contains('–'));
+    }
+}

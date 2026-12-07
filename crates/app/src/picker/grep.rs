@@ -106,8 +106,11 @@ pub fn matcher(query: &str, literal: bool) -> Option<RegexMatcher> {
 pub fn hit(path: &str, lnum: usize, line: &str, matcher: &RegexMatcher) -> Hit {
     let line = line.trim_end_matches(['\n', '\r']);
     let mut line_ranges = Vec::new();
+    // (A pattern that matches bytes, `(?-u:\x93)`, can start or end inside a
+    // character: the match is widened to whole ones, so that everything after
+    // can slice the text at its ends.)
     let _ = matcher.find_iter(line.as_bytes(), |m| {
-        line_ranges.push(m.start()..m.end());
+        line_ranges.push(on_chars(line, m.start()..m.end()));
         line_ranges.len() < RANGES
     });
     let col = line_ranges.first().map_or(1, |r| r.start + 1);
@@ -123,6 +126,18 @@ pub fn hit(path: &str, lnum: usize, line: &str, matcher: &RegexMatcher) -> Hit {
         .collect();
     let (text, ranges) = cut_window(shown, &ranges, CUT, |c| c.len_utf8());
     Hit { path: path.to_owned(), lnum, col, text, ranges, line_ranges }
+}
+
+/// `r` widened to the characters of `text` it touches.
+fn on_chars(text: &str, r: Range<usize>) -> Range<usize> {
+    let (mut start, mut end) = (r.start.min(text.len()), r.end.min(text.len()));
+    while !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    while !text.is_char_boundary(end) {
+        end += 1;
+    }
+    start..end
 }
 
 /// `text` cut to a window of `budget` (each character costs `cost`) that
