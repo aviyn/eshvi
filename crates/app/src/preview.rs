@@ -18,6 +18,7 @@ use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag};
 use syntect::highlighting::Theme;
 
 use crate::fonts::GridFonts;
+use crate::html::{self, Align};
 use crate::icons::IconTextures;
 use crate::style::{self, Chrome};
 
@@ -123,6 +124,13 @@ pub enum Body {
     Markdown(String),
     /// Each row's cells as Markdown, the header first.
     Table { align: Vec<Alignment>, rows: Vec<Vec<String>> },
+    /// An HTML block as Markdown, once for a light page and once for a dark one (a
+    /// `<picture>` has a source for each), placed by its wrapper's `align`. `width`:
+    /// the room its one image is limited to.
+    Html { light: String, dark: String, align: Align, width: Option<f32> },
+    /// The `<summary>` of a `<details>` (the blocks after it, up to its `</details>`,
+    /// have it as their `fold`).
+    Summary { text: String, open: bool },
 }
 
 /// A top-level block and the source lines it spans (1-based). A table in a
@@ -133,6 +141,12 @@ pub struct Block {
     pub lines: Range<usize>,
     pub body: Body,
     pub nest: Nest,
+    /// Another piece of the same top-level list or quote as the block before
+    /// it (split there by a table in it).
+    pub more: bool,
+    /// The `Summary` block whose `<details>` this block is in (the innermost); the
+    /// block is shown only while that and every one around it is open.
+    pub fold: Option<usize>,
 }
 
 /// The list items and quotes a block is in, outermost first: `true` for a quote.
@@ -197,7 +211,7 @@ pub fn blocks(text: &str) -> Vec<Block> {
         }
         let first = start + (source.len() - source.trim_start_matches(['\n', '\r']).len());
         let lines = line_of(first)..line_of(start + trimmed.len().saturating_sub(1)) + 1;
-        out.push(Block { lines, body: Body::Markdown(format!("{source}{refs}")), nest });
+        out.push(Block { lines, body: Body::Markdown(format!("{}{refs}", inline_html(source, false))), nest, more: false, fold: None });
     };
     // What follows a table in a list or quote, up to `end`: the item's text
     // that goes on after it (indented as far as its line), there still; then
@@ -216,7 +230,7 @@ pub fn blocks(text: &str) -> Vec<Block> {
         if !continued.trim().is_empty() {
             let first = from + (after.len() - after.trim_start_matches(['\n', '\r', ' ']).len());
             let lines = line_of(first)..line_of(from + after[..cont].trim_end().len().saturating_sub(1)) + 1;
-            out.push(Block { lines, body: Body::Markdown(format!("{continued}{refs}")), nest: nest.clone() });
+            out.push(Block { lines, body: Body::Markdown(format!("{}{refs}", inline_html(&continued, false))), nest: nest.clone(), more: false, fold: None });
         }
         markdown(out, from + cont, end, Nest::default());
     };
@@ -230,10 +244,16 @@ pub fn blocks(text: &str) -> Vec<Block> {
     // its item's text is at.
     let mut open: Vec<bool> = Vec::new();
     let mut rest: Option<(usize, usize, Nest)> = None;
+    // Where each top-level block's pieces start in `out`.
+    let mut firsts: Vec<usize> = Vec::new();
+    // Where `<details>` open (the index of the summary's block) and close (how many
+    // blocks there were), to give the blocks between them their `fold`.
+    let mut folds: Vec<Fold> = Vec::new();
     for (event, range) in Parser::new_ext(text, Options::all()).into_offset_iter() {
         match event {
             Event::Start(tag) => {
                 if depth == 0 {
+                    firsts.push(out.len());
                     start = range.start;
                     rest = None;
                     open.clear();
@@ -264,7 +284,7 @@ pub fn blocks(text: &str) -> Vec<Block> {
                     Tag::TableHead | Tag::TableRow if table.is_some() => table.as_mut().unwrap().rows.push(Vec::new()),
                     Tag::TableCell if table.as_ref().is_some_and(|t| depth == t.depth + 2) => {
                         if let Some(row) = table.as_mut().and_then(|t| t.rows.last_mut()) {
-                            row.push(format!("{}{refs}", cell_markdown(&text[range.clone()])));
+                            row.push(format!("{}{refs}", cell_markdown(&inline_html(&text[range.clone()], true))));
                         }
                     }
                     _ => {}
@@ -273,6 +293,12 @@ pub fn blocks(text: &str) -> Vec<Block> {
             }
             Event::End(end) => {
                 depth = depth.saturating_sub(1);
+                if depth == 0 && matches!(end, pulldown_cmark::TagEnd::HtmlBlock) {
+                    let first = out.len();
+                    html_blocks(&mut out, &mut folds, &text[start..range.end], start, &line_of);
+                    firsts.extend(first..out.len());
+                    continue;
+                }
                 if matches!(end, pulldown_cmark::TagEnd::Item | pulldown_cmark::TagEnd::BlockQuote(_)) {
                     open.pop();
                 }
@@ -280,7 +306,7 @@ pub fn blocks(text: &str) -> Vec<Block> {
                     let t = table.take().unwrap();
                     let lines = line_of(t.start)..line_of(range.end.saturating_sub(1)) + 1;
                     let nest = t.nest.clone();
-                    out.push(Block { lines, body: Body::Table { align: t.align, rows: t.rows }, nest: t.nest });
+                    out.push(Block { lines, body: Body::Table { align: t.align, rows: t.rows }, nest: t.nest, more: false, fold: None });
                     if depth > 0 {
                         // The column the table's line starts at: its item's text.
                         let column = t.start - text[..t.start].rfind('\n').map_or(0, |n| n + 1);
@@ -298,9 +324,9 @@ pub fn blocks(text: &str) -> Vec<Block> {
                     let lines = line_of(start)..line_of(end.saturating_sub(1)) + 1;
                     let body = match code.take() {
                         Some((lang, text)) => Body::Code { lang, text: text.trim_end_matches('\n').to_owned() },
-                        _ => Body::Markdown(format!("{}{refs}", &text[start..range.end])),
+                        _ => Body::Markdown(format!("{}{refs}", inline_html(&text[start..range.end], false))),
                     };
-                    out.push(Block { lines, body, nest: Nest::default() });
+                    out.push(Block { lines, body, nest: Nest::default(), more: false, fold: None });
                 }
             }
             Event::Text(t) if depth == 1 => {
@@ -310,13 +336,96 @@ pub fn blocks(text: &str) -> Vec<Block> {
             }
             // Rules and the like: blocks without a start and end.
             Event::Rule | Event::Html(_) if depth == 0 => {
+                firsts.push(out.len());
                 let lines = line_of(range.start)..line_of(range.end.saturating_sub(1)) + 1;
-                out.push(Block { lines, body: Body::Markdown(text[range].to_owned()), nest: Nest::default() });
+                out.push(Block { lines, body: Body::Markdown(text[range].to_owned()), nest: Nest::default(), more: false, fold: None });
             }
             _ => {}
         }
     }
+    for (i, block) in out.iter_mut().enumerate() {
+        block.more = !firsts.contains(&i);
+    }
+    // The folds: a block is in the `<details>` opened last and not closed yet.
+    let mut open: Vec<usize> = Vec::new();
+    for (i, block) in out.iter_mut().enumerate() {
+        while let Some(at) = folds.iter().position(|f| *f == Fold::Close(i)) {
+            folds.remove(at);
+            open.pop();
+        }
+        block.fold = open.last().copied();
+        if folds.contains(&Fold::Open(i)) {
+            open.push(i);
+        }
+    }
     out
+}
+
+/// A `<details>` opening (at the summary's block) or closing (before the block that
+/// was the next).
+#[derive(Clone, Copy, PartialEq)]
+enum Fold {
+    Open(usize),
+    Close(usize),
+}
+
+/// Inline HTML in a block's Markdown as Markdown (`<br>`, `<kbd>`, `<img>`...).
+fn inline_html(source: &str, cell: bool) -> String {
+    html::rewrite_inline(source, cell).unwrap_or_else(|| source.to_owned())
+}
+
+/// The blocks of an HTML block: its `<details>` and `</details>` are folds (a `Summary`
+/// and the end of the fold), the HTML between them blocks of Markdown.
+fn html_blocks(out: &mut Vec<Block>, folds: &mut Vec<Fold>, source: &str, base: usize, line_of: &dyn Fn(usize) -> usize) {
+    use html::Tok;
+    let toks = html::tokenize(source);
+    // A stretch of the source as a block, if it comes to anything.
+    let flush = |out: &mut Vec<Block>, range: Range<usize>| {
+        let part = &source[range.clone()];
+        let (light, dark) = (html::to_markdown(part, false), html::to_markdown(part, true));
+        if light.markdown.trim().is_empty() && dark.markdown.trim().is_empty() {
+            return;
+        }
+        let first = range.start + (part.len() - part.trim_start().len());
+        let last = range.start + part.trim_end().len();
+        let lines = line_of(base + first)..line_of(base + last.saturating_sub(1)) + 1;
+        let body = Body::Html { light: light.markdown, dark: dark.markdown, align: light.align, width: light.width };
+        out.push(Block { lines, body, nest: Nest::default(), more: false, fold: None });
+    };
+    let (mut from, mut k) = (0, 0);
+    while k < toks.len() {
+        match (&toks[k].tok, toks[k].name()) {
+            (Tok::Open { attrs, .. }, Some("details")) => {
+                flush(out, from..toks[k].range.start);
+                let open = html::attr(attrs, "open").is_some();
+                // The summary: the first tag after it (if it has one), up to its end.
+                let next = (k + 1..toks.len()).find(|&j| !matches!(&toks[j].tok, Tok::Text(t) if t.trim().is_empty()));
+                let (text, end, last) = match next.filter(|&j| toks[j].name() == Some("summary")) {
+                    Some(j) => {
+                        let close = (j + 1..toks.len()).find(|&m| matches!(&toks[m].tok, Tok::Close(n) if n == "summary"));
+                        let inner_end = close.map_or(source.len(), |m| toks[m].range.start);
+                        let end = close.map_or(source.len(), |m| toks[m].range.end);
+                        (html::to_markdown(&source[toks[j].range.end..inner_end], false).markdown, end, close.unwrap_or(toks.len() - 1))
+                    }
+                    None => ("Details".to_owned(), toks[k].range.end, k),
+                };
+                let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                let lines = line_of(base + toks[k].range.start)..line_of(base + end.saturating_sub(1)) + 1;
+                folds.push(Fold::Open(out.len()));
+                out.push(Block { lines, body: Body::Summary { text, open }, nest: Nest::default(), more: false, fold: None });
+                from = end;
+                k = last + 1;
+            }
+            (Tok::Close(_), Some("details")) => {
+                flush(out, from..toks[k].range.start);
+                folds.push(Fold::Close(out.len()));
+                from = toks[k].range.end;
+                k += 1;
+            }
+            _ => k += 1,
+        }
+    }
+    flush(out, from..source.len());
 }
 
 /// A cell's source, to be parsed on its own: what would start a block
@@ -428,6 +537,74 @@ fn show_table(ui: &mut Ui, viewer: impl Fn() -> CommonMarkViewer<'static>, cache
     rect
 }
 
+/// An HTML block's Markdown, `align`ed in the column and, if it has one image
+/// that says how wide it is, no wider than that. Returns where it went.
+///
+/// egui_commonmark's paragraphs fill the line, so what the content measures is
+/// the shapes it painted: a centered block is drawn where the last frame's
+/// measure put it, and moves (once, with a repaint) when that changes, as when
+/// an image has loaded.
+fn show_html(ui: &mut Ui, markdown: &str, align: Align, width: Option<f32>, viewer: impl Fn() -> CommonMarkViewer<'static>, cache: &mut CommonMarkCache) -> Rect {
+    let room = ui.available_rect_before_wrap();
+    let full = room.width();
+    let id = ui.make_persistent_id("eshvi-html");
+    let offset = match align {
+        Align::Left => 0.0,
+        _ => ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(0.0).clamp(0.0, (full - 1.0).max(0.0)),
+    };
+    let mut at = room;
+    at.min.x += offset;
+    if let Some(w) = width {
+        at.max.x = at.max.x.min(at.min.x + w);
+    }
+    let from = next_shape(ui);
+    let mut child = ui.new_child(UiBuilder::new().max_rect(at).layout(*ui.layout()));
+    viewer().show(&mut child, cache, markdown);
+    if align != Align::Left {
+        // The ink of what was painted since `from`: where it is in the room it had.
+        let layer = ui.layer_id();
+        let ink = ui.ctx().graphics(|g| {
+            g.get(layer).map_or(Rect::NOTHING, |l| {
+                l.all_entries().skip(from).map(|e| e.shape.visual_bounding_rect()).filter(|r| r.is_positive() && r.is_finite()).fold(Rect::NOTHING, |a, r| a.union(r))
+            })
+        });
+        if ink.is_positive() {
+            let inside = ink.min.x - at.min.x;
+            let target = match align {
+                Align::Center => (full - ink.width()) / 2.0,
+                _ => full - ink.width(),
+            } - inside;
+            let target = target.max(0.0);
+            if (target - offset).abs() > 0.5 {
+                ui.data_mut(|d| d.insert_temp(id, target));
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+    let used = child.min_rect();
+    let rect = Rect::from_min_max(Pos2::new(room.min.x, used.min.y), Pos2::new(room.min.x + full.max(used.width()), used.max.y));
+    ui.advance_cursor_after_rect(rect);
+    rect
+}
+
+/// A `<details>`' summary: a chevron (as the tree views') and the text, a click
+/// anywhere on the row opening or closing it. Returns where it went, and whether it was clicked.
+fn show_summary(ui: &mut Ui, text: &str, open: bool, viewer: impl Fn() -> CommonMarkViewer<'static>, cache: &mut CommonMarkCache) -> (Rect, bool) {
+    const GAP: f32 = 18.0;
+    let room = ui.available_rect_before_wrap();
+    let mut inner = room;
+    inner.min.x = (room.min.x + GAP).min(room.max.x);
+    let line = ui.text_style_height(&TextStyle::Body);
+    let mut child = ui.new_child(UiBuilder::new().max_rect(inner).layout(*ui.layout()));
+    viewer().show(&mut child, cache, text);
+    let row = Rect::from_min_max(room.min, Pos2::new(room.max.x, child.min_rect().max.y.max(room.min.y + line)));
+    ui.advance_cursor_after_rect(row);
+    let resp = ui.interact(row, ui.make_persistent_id("eshvi-summary"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let color = if resp.hovered() { ui.visuals().widgets.active.fg_stroke.color } else { ui.visuals().widgets.noninteractive.fg_stroke.color };
+    crate::explorer_view::paint_chevron(ui.painter(), Pos2::new(room.min.x + 7.0, room.min.y + line / 2.0 + 1.0), open, color);
+    (row, resp.clicked())
+}
+
 /// A block drawn by `add` where it was nested (a list item, a quote): moved
 /// right as far as egui_commonmark moves the item's text, with the quotes'
 /// bars at its left. Returns where it went.
@@ -460,6 +637,32 @@ struct Doc {
     blocks: Vec<Block>,
     code: Vec<Option<LayoutJob>>,
     cache: CommonMarkCache,
+    /// Whether each `Summary` block's `<details>` is open (false for the rest).
+    open: Vec<bool>,
+    /// What a click set, by the summary's text and which of that text it is, so an edit
+    /// (which splits the text again) keeps the folds as they were left.
+    toggled: HashMap<(String, usize), bool>,
+}
+
+/// A `Summary` block's key in `Doc::toggled`.
+fn fold_key(blocks: &[Block], i: usize) -> Option<(String, usize)> {
+    let Body::Summary { text, .. } = &blocks[i].body else { return None };
+    let before = blocks[..i].iter().filter(|b| matches!(&b.body, Body::Summary { text: t, .. } if t == text)).count();
+    Some((text.clone(), before))
+}
+
+/// Whether block `i` is folded away: some `<details>` it is in is closed.
+fn hidden(blocks: &[Block], open: &[bool], i: usize) -> bool {
+    let mut at = blocks[i].fold;
+    // (A fold is always an earlier block; the count is a stop for bad data.)
+    for _ in 0..blocks.len() {
+        match at {
+            Some(f) if !open[f] => return true,
+            Some(f) => at = blocks[f].fold,
+            None => return false,
+        }
+    }
+    false
 }
 
 #[derive(Default)]
@@ -512,7 +715,14 @@ impl Previews {
 
     pub fn set_text(&mut self, buf: i64, text: &str) {
         let blocks = blocks(text);
-        let doc = Doc { text: text.to_owned(), code: vec![None; blocks.len()], blocks, cache: CommonMarkCache::default() };
+        let toggled = self.docs.remove(&buf).map(|d| d.toggled).unwrap_or_default();
+        let open = (0..blocks.len())
+            .map(|i| match (&blocks[i].body, fold_key(&blocks, i)) {
+                (Body::Summary { open, .. }, Some(key)) => toggled.get(&key).copied().unwrap_or(*open),
+                _ => false,
+            })
+            .collect();
+        let doc = Doc { text: text.to_owned(), code: vec![None; blocks.len()], blocks, cache: CommonMarkCache::default(), open, toggled };
         self.docs.insert(buf, doc);
     }
 
@@ -572,9 +782,23 @@ impl Previews {
             area = area.vertical_scroll_offset(top);
             by_user = true;
         }
+        // Dark by the page's own background (the window's, which `extreme_bg_color` is).
+        let bg = ui.visuals().extreme_bg_color;
+        let dark = (0.299 * f32::from(bg.r()) + 0.587 * f32::from(bg.g()) + 0.114 * f32::from(bg.b())) < 128.0;
         let mut ends = Vec::with_capacity(doc.blocks.len());
         let mut drawn = Vec::with_capacity(doc.blocks.len());
-        let viewer = || CommonMarkViewer::new().default_implicit_uri_scheme(base.clone());
+        let viewer = || CommonMarkViewer::new().default_implicit_uri_scheme(base.clone()).render_math_fn(Some(&crate::math::show));
+        // Each Mermaid block's diagram, as far as it is drawn (it is asked for, once, here).
+        let colors = crate::mermaid::Colors::new(ui.visuals().code_bg_color, fg, chrome.accent);
+        let diagrams: Vec<crate::mermaid::Poll> = doc
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| match &b.body {
+                Body::Code { lang, text } if lang.eq_ignore_ascii_case("mermaid") && !hidden(&doc.blocks, &doc.open, i) => crate::mermaid::poll(ui.ctx(), text, colors),
+                _ => crate::mermaid::Poll::Pending,
+            })
+            .collect();
         let shown = area.show(ui, |ui| {
             // Code blocks keep their fill; inline code is only the monospace font, on the
             // page's own background.
@@ -586,11 +810,61 @@ impl Previews {
                 // The last block: where it ended, and whether it was a piece of a quote
                 // split by a table (the quote's text, or the table in it).
                 let mut last: Option<(f32, Piece)> = None;
+                let mut bottom = ui.cursor().min.y;
                 for (i, block) in doc.blocks.iter().enumerate() {
+                    // Folded away: nothing drawn, and it ends where the block before did.
+                    if hidden(&doc.blocks, &doc.open, i) {
+                        ends.push(bottom);
+                        drawn.push(next_shape(ui)..next_shape(ui));
+                        continue;
+                    }
                     let first = next_shape(ui);
                     let left = ui.available_rect_before_wrap().min.x;
                     let rect = nested(ui, &block.nest, |ui| match &block.body {
+                        // Display math, as `$$…$$` is (no code fill), with the copy button for its TeX.
+                        Body::Code { lang, text } if lang.eq_ignore_ascii_case("math") => {
+                            let fill = ui.visuals().extreme_bg_color;
+                            let rect = egui::Frame::new()
+                                .inner_margin(crate::style::POPUP_PAD)
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    crate::math::show(ui, text, false);
+                                })
+                                .response
+                                .rect;
+                            copy_button(ui, icons, chrome, (win, i), rect, fill, fonts.size, text);
+                            rect
+                        }
+                        // A diagram, once it is drawn: in the code block's frame, with the copy button
+                        // for its source. Until then, and when it can't be drawn, the code (below).
+                        Body::Code { lang, text } if lang.eq_ignore_ascii_case("mermaid") && matches!(&diagrams[i], crate::mermaid::Poll::Ready(_)) => {
+                            let crate::mermaid::Poll::Ready(r) = &diagrams[i] else { unreachable!() };
+                            let fill = code_fill;
+                            let rect = egui::Frame::new()
+                                .fill(fill)
+                                .corner_radius(crate::style::RADIUS)
+                                .inner_margin(crate::style::POPUP_PAD)
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    // Down to the column, never up past its natural size.
+                                    // (And small enough to be one texture of the GPU's: a very tall diagram would
+                                    // otherwise take the app down.)
+                                    let room = ui.ctx().input(|i| i.max_texture_side) as f32 / ui.pixels_per_point();
+                                    let width = r.size.x.min(ui.available_width()).min(room * r.size.x / r.size.x.max(r.size.y));
+                                    let size = Vec2::new(width, r.size.y * width / r.size.x);
+                                    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), size.y), egui::Sense::hover());
+                                    egui::Image::new(egui::ImageSource::Bytes { uri: r.uri.clone().into(), bytes: r.svg.clone().into() })
+                                        .fit_to_exact_size(size)
+                                        .paint_at(ui, Rect::from_center_size(rect.center(), size));
+                                })
+                                .response
+                                .rect;
+                            copy_button(ui, icons, chrome, (win, i), rect, fill, fonts.size, text);
+                            rect
+                        }
                         Body::Code { lang, text } => {
+                            let pending = lang.eq_ignore_ascii_case("mermaid") && matches!(&diagrams[i], crate::mermaid::Poll::Pending);
+                            let error = if let crate::mermaid::Poll::Failed(e) = &diagrams[i] { Some(e) } else { None };
                             let job = doc.code[i]
                                 .get_or_insert_with(|| crate::markdown::highlight(text, lang, theme.map(|t| &**t), fonts, fg))
                                 .clone();
@@ -601,12 +875,16 @@ impl Previews {
                                 .inner_margin(crate::style::POPUP_PAD)
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.add(egui::Label::new(job).wrap_mode(egui::TextWrapMode::Wrap));
+                                    // (Dimmed while its diagram is being drawn.)
+                                    ui.add_enabled(!pending, egui::Label::new(job).wrap_mode(egui::TextWrapMode::Wrap));
                                 })
                                 .response
                                 .rect;
                             copy_button(ui, icons, chrome, (win, i), rect, fill, fonts.size, text);
-                            rect
+                            // What is wrong with the diagram, under it.
+                            let Some(error) = error else { return rect };
+                            let note = ui.label(egui::RichText::new(error.as_str()).color(ui.visuals().warn_fg_color)).rect;
+                            rect.union(note)
                         }
                         Body::Markdown(text) => {
                             let from = next_shape(ui);
@@ -617,17 +895,32 @@ impl Previews {
                         Body::Table { align, rows } => {
                             ui.push_id(i, |ui| show_table(ui, viewer, &mut doc.cache, align, rows)).inner
                         }
+                        Body::Html { light, dark: dark_md, align, width } => {
+                            let md = if dark { dark_md } else { light };
+                            ui.push_id(i, |ui| show_html(ui, md, *align, *width, viewer, &mut doc.cache)).inner
+                        }
+                        Body::Summary { text, .. } => {
+                            let (rect, clicked) = ui.push_id(i, |ui| show_summary(ui, text, doc.open[i], viewer, &mut doc.cache)).inner;
+                            if clicked {
+                                doc.open[i] = !doc.open[i];
+                                if let Some(key) = fold_key(&doc.blocks, i) {
+                                    doc.toggled.insert(key, doc.open[i]);
+                                }
+                            }
+                            rect
+                        }
                     });
                     // A quote split by a table: its pieces' bars joined across the gaps
                     // (each piece's bar stops short of its ends, as egui_commonmark's do).
                     let piece = Piece::of(block);
                     if let Some((end, before)) = last {
-                        if before.joins(piece) {
+                        if block.more && before.joins(piece) {
                             let color = ui.visuals().weak_text_color();
                             ui.painter().vline(left, (end - QUOTE_INSET)..=(rect.min.y + QUOTE_INSET), egui::Stroke::new(QUOTE_BAR, color));
                         }
                     }
                     last = Some((rect.max.y, piece));
+                    bottom = rect.max.y;
                     ends.push(rect.max.y);
                     drawn.push(first..next_shape(ui));
                     if follow && Some(i) == target {
@@ -1053,6 +1346,7 @@ mod tests {
                     Body::Markdown(t) => t.trim(),
                     Body::Table { .. } => "table",
                     Body::Code { .. } => "code",
+                    _ => "other",
                 };
                 (b.lines.clone(), b.nest.0.clone(), what)
             })
@@ -1124,6 +1418,7 @@ mod tests {
         let md = "> Before the table\n>\n> | Key | Action |\n> |---|---|\n> | a | one |\n>\n> After the table\n";
         let kinds: Vec<Piece> = blocks(md).iter().map(Piece::of).collect();
         assert_eq!(kinds, vec![Piece::Text, Piece::Nested, Piece::Text]);
+        assert_eq!(blocks(md).iter().map(|b| b.more).collect::<Vec<_>>(), vec![false, true, true]);
         let mut previews = Previews::default();
         previews.set_wins(vec![PreviewWin { win: 1, buf: 7, line: 1, side: false, path: "/x/q.md".into(), search: None }]);
         previews.set_text(7, md);
@@ -1176,6 +1471,17 @@ mod tests {
     }
 
     #[test]
+    fn two_quotes_one_starting_with_a_table_keep_their_own_bars() {
+        let md = "> The first quote\n\n> | Key | Action |\n> |---|---|\n> | a | one |\n>\n> The second's text\n";
+        let got: Vec<(Piece, bool)> = blocks(md).iter().map(|b| (Piece::of(b), b.more)).collect();
+        // The second quote's table is the first of its pieces: not joined to the first quote.
+        assert_eq!(got, vec![(Piece::Text, false), (Piece::Nested, false), (Piece::Text, true)]);
+        // Nor are two plain quotes, or a quote and a list after it.
+        let more: Vec<bool> = blocks("> one\n\n> two\n\n- three\n").iter().map(|b| b.more).collect();
+        assert_eq!(more, vec![false, false, false]);
+    }
+
+    #[test]
     fn an_image_is_read_only_from_a_regular_file_of_a_sane_size() {
         let refusal = ImageFileGuard::refusal;
         assert_eq!(refusal("file:///dev/zero").as_deref(), Some("not a file"));
@@ -1205,6 +1511,197 @@ mod tests {
             Ok(_) => panic!("egui_extras took it"),
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn inline_html_in_a_paragraph_is_rewritten_but_not_in_code() {
+        let md = "Press <kbd>\u{2318}</kbd> and `<b>x</b>`<br>next <img src=\"a.png\" alt=\"i\"> <!-- hidden -->\n\n| A<br>B | `<i>c</i>` |\n|---|---|\n| <b>x</b> | y |\n";
+        let b = blocks(md);
+        let Body::Markdown(t) = &b[0].body else { panic!("{:?}", b[0].body) };
+        assert!(t.contains("`\u{2318}`") && t.contains("`<b>x</b>`") && t.contains("![i](a.png)"), "{t}");
+        assert!(!t.contains("<kbd>") && !t.contains("hidden") && t.contains("\\\n"), "{t}");
+        assert_eq!(b[0].lines, 1..2);
+        let Body::Table { rows, .. } = &b[1].body else { panic!("{:?}", b[1].body) };
+        assert!(rows[0][0].starts_with("A B") && rows[0][1].starts_with("`<i>c</i>`") && rows[1][0].starts_with("**x**"), "{rows:?}");
+    }
+
+    #[test]
+    fn a_centered_html_block_is_an_html_body() {
+        let md = "<p align=\"center\"><picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"d.png\"><img src=\"l.png\" width=\"96\"></picture></p>\n\nText\n\n<!-- only a comment -->\n\n<h2 align=\"center\">Title</h2>\n";
+        let b = blocks(md);
+        assert_eq!(b.len(), 3, "{b:?}");
+        assert_eq!(b[0].body, Body::Html { light: "![](l.png)".into(), dark: "![](d.png)".into(), align: Align::Center, width: Some(96.0) });
+        assert_eq!(b[0].lines, 1..2);
+        assert_eq!(b[2].body, Body::Html { light: "## Title".into(), dark: "## Title".into(), align: Align::Center, width: None });
+        assert_eq!(b[2].lines, 7..8);
+    }
+
+    #[test]
+    fn details_give_the_blocks_inside_their_fold() {
+        let md = "Intro\n\n<details>\n<summary>One</summary>\n\nInner text\n\n<details open>\n<summary>Two <b>x</b></summary>\n\nDeep\n\n</details>\n\nBack in one\n\n</details>\n\nOutside\n";
+        let b = blocks(md);
+        let what: Vec<String> = b
+            .iter()
+            .map(|b| match &b.body {
+                Body::Markdown(t) => t.trim().to_owned(),
+                Body::Summary { text, open } => format!("{text}|{open}"),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(what, ["Intro", "One|false", "Inner text", "Two **x**|true", "Deep", "Back in one", "Outside"]);
+        assert_eq!(b.iter().map(|b| b.fold).collect::<Vec<_>>(), [None, None, Some(1), Some(1), Some(3), Some(1), None]);
+        assert_eq!(b[1].lines, 3..5);
+        // One block with all of it: the summary, its text, the end.
+        let b = blocks("<details><summary>S</summary>inside</details>\nafter\n");
+        assert!(matches!(&b[0].body, Body::Summary { text, open: false } if text == "S"), "{b:?}");
+        assert!(matches!(&b[1].body, Body::Html { light, .. } if light == "inside"), "{b:?}");
+        assert_eq!(b[1].fold, Some(0));
+        // An end with no start, a start with no end, and no summary.
+        let b = blocks("</details>\n\ntext\n\n<details>\n\nin\n");
+        assert_eq!(b.iter().map(|b| b.fold).collect::<Vec<_>>(), [None, None, Some(1)]);
+        assert!(matches!(&b[1].body, Body::Summary { text, .. } if text == "Details"), "{b:?}");
+        assert!(matches!(&b[2].body, Body::Markdown(t) if t.trim() == "in"), "{b:?}");
+    }
+
+    /// Text drawn by `Previews::show` of `md` (a click at `press` first, if any).
+    fn drawn_texts(md: &str, press: Option<Pos2>) -> Vec<String> {
+        let mut previews = Previews::default();
+        previews.set_wins(vec![PreviewWin { win: 1, buf: 7, line: 1, side: false, path: "/x/h.md".into(), search: None }]);
+        previews.set_text(7, md);
+        let chrome = Chrome::new(Color32::from_rgb(0x28, 0x2c, 0x34), Color32::from_rgb(0xab, 0xb2, 0xbf), Color32::from_rgb(0x4f, 0xa6, 0xed));
+        let mut icons = IconTextures::default();
+        let mut fonts: Option<GridFonts> = None;
+        let mut h = egui_kittest::Harness::builder().with_size(Vec2::new(400.0, 400.0)).with_accessibility_check(false).build_ui_state(
+            move |ui, p: &mut Previews| {
+                let f = fonts.get_or_insert_with(|| crate::fonts::install(ui.ctx(), &crate::fonts::FontSpec::default_with_size(13.0), None, None, None, None));
+                if f.is_live(ui.ctx()) {
+                    p.show(ui, 1, None, f, Color32::WHITE, true, &chrome, &mut icons);
+                }
+            },
+            previews,
+        );
+        h.run();
+        if let Some(at) = press {
+            h.hover_at(at);
+            h.run();
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+                h.step();
+            }
+            h.run();
+        }
+        h.output().shapes.iter().filter_map(|c| if let egui::Shape::Text(t) = &c.shape { Some(t.galley.text().to_owned()) } else { None }).collect()
+    }
+
+    #[test]
+    fn a_folded_details_draws_its_summary_only() {
+        let body = "\n<summary>More</summary>\n\nHidden *content*\n\n</details>\n\nAfter\n";
+        let has = |texts: &[String], s: &str| texts.iter().any(|t| t.contains(s));
+        let closed = drawn_texts(&format!("<details>{body}"), None);
+        assert!(has(&closed, "More") && has(&closed, "After") && !has(&closed, "Hidden"), "{closed:?}");
+        let open = drawn_texts(&format!("<details open>{body}"), None);
+        assert!(has(&open, "More") && has(&open, "Hidden") && has(&open, "After"), "{open:?}");
+        // A click on the summary opens it.
+        let y = (12..60).step_by(4).map(|y| y as f32).find(|y| has(&drawn_texts(&format!("<details>{body}"), Some(Pos2::new(60.0, *y))), "Hidden"));
+        assert!(y.is_some(), "no click opened it");
+    }
+
+    #[test]
+    fn folds_survive_an_edit_and_keep_what_a_click_set() {
+        let md = "<details>\n<summary>A</summary>\n\ninside\n\n</details>\n";
+        let mut previews = Previews::default();
+        previews.set_text(7, md);
+        let doc = previews.docs.get_mut(&7).unwrap();
+        assert_eq!(doc.open, [false, false]);
+        doc.open[0] = true;
+        doc.toggled.insert(fold_key(&doc.blocks, 0).unwrap(), true);
+        previews.set_text(7, &format!("Title\n\n{md}"));
+        let doc = &previews.docs[&7];
+        assert_eq!(doc.open, [false, true, false]);
+        assert!(!hidden(&doc.blocks, &doc.open, 2) && hidden(&doc.blocks, &[false, false, false], 2));
+    }
+
+    #[test]
+    fn display_math_and_math_fences_are_one_block_each() {
+        let md = "Text $a$ and $b$.\n\n$$\nx^2 +\ny\n$$\n\n```math\n\\frac{a}{b}\n```\n\nafter\n";
+        let b = blocks(md);
+        assert_eq!(b.len(), 4, "{b:?}");
+        assert!(matches!(&b[1].body, Body::Markdown(t) if t.starts_with("$$\nx^2 +\ny\n$$")));
+        assert!(matches!(&b[2].body, Body::Code { lang, text } if lang == "math" && text == "\\frac{a}{b}"));
+    }
+
+    #[test]
+    fn math_is_drawn_as_images_not_as_dollars() {
+        let md = "Where $x^2$ is a square.\n\n$$\\frac{a}{b}$$\n\n```math\nE=mc^2\n```\n\nA broken $\\foo$ one.\n";
+        let mut previews = Previews::default();
+        previews.set_wins(vec![PreviewWin { win: 1, buf: 7, line: 1, side: false, path: "/x/m.md".into(), search: None }]);
+        previews.set_text(7, md);
+        let chrome = Chrome::new(Color32::from_rgb(0x28, 0x2c, 0x34), Color32::from_rgb(0xab, 0xb2, 0xbf), Color32::from_rgb(0x4f, 0xa6, 0xed));
+        let mut icons = IconTextures::default();
+        let mut fonts: Option<GridFonts> = None;
+        let mut h = egui_kittest::Harness::builder().with_size(Vec2::new(400.0, 400.0)).with_accessibility_check(false).build_ui_state(
+            move |ui, p: &mut Previews| {
+                egui_extras::install_image_loaders(ui.ctx());
+                let f = fonts.get_or_insert_with(|| crate::fonts::install(ui.ctx(), &crate::fonts::FontSpec::default_with_size(13.0), None, None, None, None));
+                if f.is_live(ui.ctx()) {
+                    p.show(ui, 1, None, f, Color32::WHITE, true, &chrome, &mut icons);
+                }
+            },
+            previews,
+        );
+        // (Each SVG is loaded on a frame of its own.)
+        for _ in 0..20 {
+            h.step();
+        }
+        let shapes = h.output().shapes.clone();
+        let images = shapes.iter().filter(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.brush.is_some())).count();
+        assert_eq!(images, 3, "an image for each formula");
+        let texts: Vec<String> = shapes.iter().filter_map(|c| if let egui::Shape::Text(t) = &c.shape { Some(t.galley.text().to_owned()) } else { None }).collect();
+        assert!(!texts.iter().any(|t| t.contains("$$") || t.contains("x^2")), "{texts:?}");
+        // The one that isn't TeX stays as its source, in the warning color.
+        assert!(texts.iter().any(|t| t == "\\foo"), "{texts:?}");
+    }
+
+    #[test]
+    fn a_mermaid_block_is_code_until_its_diagram_is_drawn_then_an_image() {
+        let md = "```mermaid\ngraph TD; Pv1-->Pv2\n```\n\n```mermaid\nnot a diagram at all\n```\n";
+        let mut previews = Previews::default();
+        previews.set_wins(vec![PreviewWin { win: 1, buf: 7, line: 1, side: false, path: "/x/m.md".into(), search: None }]);
+        previews.set_text(7, md);
+        let chrome = Chrome::new(Color32::from_rgb(0x28, 0x2c, 0x34), Color32::from_rgb(0xab, 0xb2, 0xbf), Color32::from_rgb(0x4f, 0xa6, 0xed));
+        let mut icons = IconTextures::default();
+        let mut fonts: Option<GridFonts> = None;
+        let mut h = egui_kittest::Harness::builder().with_size(Vec2::new(500.0, 500.0)).with_accessibility_check(false).build_ui_state(
+            move |ui, p: &mut Previews| {
+                egui_extras::install_image_loaders(ui.ctx());
+                let f = fonts.get_or_insert_with(|| crate::fonts::install(ui.ctx(), &crate::fonts::FontSpec::default_with_size(13.0), None, None, None, None));
+                if f.is_live(ui.ctx()) {
+                    p.show(ui, 1, None, f, Color32::WHITE, true, &chrome, &mut icons);
+                }
+            },
+            previews,
+        );
+        let images = |h: &egui_kittest::Harness<Previews>| h.output().shapes.iter().filter(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.brush.is_some())).count();
+        let texts = |h: &egui_kittest::Harness<Previews>| -> Vec<String> {
+            h.output().shapes.iter().filter_map(|c| if let egui::Shape::Text(t) = &c.shape { Some(t.galley.text().to_owned()) } else { None }).collect()
+        };
+        // (The first frames draw the code; the diagram lands from its thread.)
+        for _ in 0..200 {
+            h.step();
+            if images(&h) == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        for _ in 0..5 {
+            h.step();
+        }
+        assert_eq!(images(&h), 1, "an image for the diagram");
+        let texts = texts(&h);
+        assert!(!texts.iter().any(|t| t.contains("Pv1-->Pv2")), "{texts:?}");
+        // The one that isn't Mermaid stays as its source, with the reason under it.
+        assert!(texts.iter().any(|t| t.contains("not a diagram at all")), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("no Mermaid diagram")), "{texts:?}");
     }
 
     #[test]

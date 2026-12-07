@@ -54,6 +54,8 @@ sort = "position"             # "position", "name" or "kind"
 [preview]                     # the Markdown preview (:EshviPreview)
 # font_size = 14              # prose and code; headings scale from it. Default: the editor font's size.
                               # Follows zoom (⌘+ / ⌘−)
+web_images = true             # fetch https:// images (never http://); false: no requests, a
+                              # warning mark in their place
 
 [session]                     # :EshviSession, File › Save Session… (restart)
 auto = true                   # a folder's session is saved on quit and restored when Eshvi starts

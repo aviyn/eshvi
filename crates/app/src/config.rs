@@ -251,11 +251,19 @@ impl Default for SessionConfig {
 }
 
 /// The Markdown preview.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PreviewConfig {
     /// None: the editor font's size.
     pub font_size: Option<f32>,
+    /// Fetch `https://` images; off, none is fetched (a warning mark in its place).
+    pub web_images: bool,
+}
+
+impl Default for PreviewConfig {
+    fn default() -> Self {
+        Self { font_size: None, web_images: true }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -905,6 +913,8 @@ mod tests {
     fn preview_font_size_is_optional() {
         assert_eq!(Config::default().preview.font_size, None);
         assert_eq!(parse("[preview]\nfont_size = 16").unwrap().preview.font_size, Some(16.0));
+        assert!(Config::default().preview.web_images);
+        assert!(!parse("[preview]\nweb_images = false").unwrap().preview.web_images);
         assert!(parse("[preview]\nsize = 16").is_err());
     }
 

@@ -22,7 +22,9 @@ optional coding agent panel.
   references, diagnostics, buffers and more.
 - **Outline**: your file's symbols from the language server, or a Markdown file's
   headings, following the cursor.
-- **Markdown preview**, in place or beside the text, with tables and images.
+- **Markdown preview**, in place or beside the text, with tables, images (local and
+  `https://`), TeX math (`$…$`, `$$…$$`), Mermaid diagrams and the HTML READMEs use
+  (`<picture>`, centered blocks, `<kbd>`, folding `<details>`).
 - **Terminals** at the bottom, with tabs and a split, built on alacritty's terminal:
   mouse selection, ⌘C/⌘V, copy on select, ⌘F search, a Vi mode and clickable file
   links. Buttons at the right of the tab strip show a **Problems** list of your

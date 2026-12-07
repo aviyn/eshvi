@@ -44,6 +44,7 @@ impl VimApp {
     fn apply_config(&mut self, ctx: &egui::Context, config: Config) {
         let old = std::mem::replace(&mut self.config, config);
         let c = &self.config;
+        crate::web_images::set_enabled(c.preview.web_images);
         crate::popup::set_settings(crate::popup::ThemeSettings {
             colors: c.colors.resolve(),
             corner_radius: c.popup.corner_radius,

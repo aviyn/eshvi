@@ -16,6 +16,8 @@ accepted = [
   "OFL-1.1",
   "Ubuntu-font-1.0",
   "MPL-2.0",
+  # webpki-roots (ureq: web images in the Markdown preview).
+  "CDLA-Permissive-2.0",
   "LGPL-3.0",
 ]
 targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]

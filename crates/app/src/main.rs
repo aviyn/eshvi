@@ -17,6 +17,7 @@ mod file_clipboard;
 mod focus;
 mod fonts;
 mod git;
+mod html;
 mod icons;
 mod images;
 mod input;
@@ -24,6 +25,8 @@ mod links;
 mod login_path;
 mod lsp_popups;
 mod markdown;
+mod math;
+mod mermaid;
 mod menu;
 mod messages;
 mod new_window;
@@ -41,6 +44,7 @@ mod terminal_view;
 mod trash_can;
 mod tree_view;
 mod tty;
+mod web_images;
 
 fn usage() -> ! {
     eprintln!("usage: eshvi [--nvim PATH] [--font-size N] [--geometry WxH] [--] [folder | nvim args...]");
@@ -109,10 +113,12 @@ fn main() -> anyhow::Result<()> {
             // Cmd/Ctrl +/- are for Neovim (and our own zoom), not egui's.
             new_window::activate_if_asked(activate);
             cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
-            // Images in Markdown previews (local files only).
+            // Images in Markdown previews (local files and https).
             egui_extras::install_image_loaders(&cc.egui_ctx);
             // (Ahead of its file loader: regular files of a sane size only.)
             cc.egui_ctx.add_bytes_loader(std::sync::Arc::new(preview::ImageFileGuard));
+            // (After the guard, so first: it takes https and `[preview] web_images` switches it.)
+            cc.egui_ctx.add_bytes_loader(std::sync::Arc::new(web_images::WebImageLoader::new()));
             Ok(Box::new(app::VimApp::new(cc, opts)?))
         }),
     )

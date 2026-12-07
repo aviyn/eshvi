@@ -410,6 +410,7 @@ impl VimApp {
     pub fn new(cc: &eframe::CreationContext<'_>, opts: Options) -> anyhow::Result<Self> {
         let ctx = cc.egui_ctx.clone();
         let config = opts.config;
+        crate::web_images::set_enabled(config.preview.web_images);
         crate::popup::set_settings(crate::popup::ThemeSettings {
             colors: config.colors.resolve(),
             corner_radius: config.popup.corner_radius,
