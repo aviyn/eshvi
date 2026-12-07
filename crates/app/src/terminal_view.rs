@@ -448,10 +448,8 @@ impl TerminalView {
         }
 
         for ev in self.term.events() {
-            match &ev {
-                term::Event::ClipboardStore(text) => ctx.copy_text(text.clone()),
-                term::Event::CursorBlinking => {}
-                _ => {}
+            if let term::Event::ClipboardStore(text) = &ev {
+                ctx.copy_text(text.clone());
             }
             out.events.push(ev);
         }
@@ -1111,6 +1109,20 @@ fn hyperlink_at(snap: &Snapshot, row: usize, col: usize) -> Option<Link> {
     Some(Link { target, spans: vec![(row, c0, c1)] })
 }
 
+
+/// Empty the event queue of a terminal that isn't on screen (a shown view empties its own
+/// as it draws): a program's copy (OSC 52) goes to the clipboard now, as it would were
+/// the terminal shown, not when it is next shown, over what was copied since; the rest
+/// (the title and bells are kept in the terminal's own state) is dropped, so the queue
+/// doesn't grow while hidden.
+pub fn drain_hidden(ctx: &egui::Context, term: &term::Terminal) {
+    for ev in term.events() {
+        if let term::Event::ClipboardStore(text) = ev {
+            ctx.copy_text(text);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1151,6 +1163,22 @@ mod tests {
         assert_eq!(term_key(Key::Num6), Some(keys::Key::Char('6')));
         assert_eq!(term_key(Key::OpenBracket), Some(keys::Key::Char('[')));
         assert_eq!(term_key(Key::Enter), Some(keys::Key::Enter));
+    }
+
+    /// A terminal that isn't on screen: its queue is emptied, and a copy its program
+    /// made (OSC 52) goes to the clipboard then, not when it is next shown (CODE_REVIEW_2 M3).
+    #[test]
+    fn a_hidden_terminal_empties_its_events_and_copies_at_once() {
+        let (t, _) = snap_of("printf '\\007\\033]52;c;aGk=\\007started'; sleep 2", 30, 4);
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), |ui| drain_hidden(ui.ctx(), &t));
+        out.textures_delta.clear();
+        let copied: Vec<_> = out.platform_output.commands.iter().filter_map(|c| match c {
+            egui::OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        }).collect();
+        assert_eq!(copied, vec!["hi".to_owned()]);
+        assert!(t.events().is_empty(), "the queue is empty");
     }
 
     /// A terminal running a script, once its first row has text.

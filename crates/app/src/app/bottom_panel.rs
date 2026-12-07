@@ -1060,6 +1060,13 @@ impl VimApp {
         if poll {
             self.bottom.polled = Instant::now();
         }
+        // (Those on screen empty their own events as they draw.)
+        let shown = if self.bottom.shown { self.bottom.shown_terminals() } else { Vec::new() };
+        for (id, view) in &self.bottom.views {
+            if !shown.contains(id) {
+                crate::terminal_view::drain_hidden(ctx, view.terminal());
+            }
+        }
         let mut done = Vec::new();
         for tab in &mut self.bottom.tabs.tabs {
             let Some(view) = self.bottom.views.get(&tab.id) else { continue };

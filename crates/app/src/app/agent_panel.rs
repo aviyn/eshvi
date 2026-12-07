@@ -632,9 +632,8 @@ impl VimApp {
                 tab.activity.update(&seen, now, current == Some(id));
                 next = [next, tab.activity.quiet_in(now)].into_iter().flatten().min();
             }
-            // (A shown view empties its own events as it draws.)
             if current != Some(id) {
-                term.events();
+                crate::terminal_view::drain_hidden(ctx, term);
             }
         }
         for id in done {
