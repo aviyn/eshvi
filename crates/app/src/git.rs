@@ -701,8 +701,10 @@ pub fn run(dir: &Path, op: &Op, trash: &dyn Fn(&Path) -> Result<(), String>) -> 
         Op::Fetch => git(&["fetch", "--all", "--prune"]),
         Op::Sync => pull(dir).and_then(|()| push(dir)),
         Op::Publish(remote) => git(&["push", "-u", remote, "HEAD"]),
-        Op::Checkout(branch) => git(&["checkout", branch]),
-        Op::Track(remote) => git(&["checkout", "--track", remote]),
+        // (With "--": a branch gone since the list was read is an error, not a path
+        // whose changes git puts back from the index, saying it worked.)
+        Op::Checkout(branch) => git(&["checkout", branch, "--"]),
+        Op::Track(remote) => git(&["checkout", "--track", remote, "--"]),
         Op::CreateBranch(name) => git(&["checkout", "-b", name]),
         Op::Merge(branch) => git(&["merge", "--no-edit", branch]),
         Op::Abort(Operation::Rebase) => git(&["rebase", "--abort"]),
@@ -1376,6 +1378,16 @@ u UU N... 100644 100644 100644 100644 a b c fight.rs\0\
         assert_eq!(d.remotes, ["origin"]);
         ok(&f.other, Op::Track("origin/feature".into()));
         assert_eq!(status(&f.other).unwrap().upstream.as_deref(), Some("origin/feature"));
+
+        // A branch gone since the list was read, with a folder of its name: an error,
+        // and the folder's changes stay (git took the name as a path, and put them back).
+        std::fs::create_dir_all(f.me.join("gone")).unwrap();
+        std::fs::write(f.me.join("gone/a.txt"), "a\n").unwrap();
+        ok(&f.me, Op::Commit { message: "gone".into(), amend: false, stage_all: true, then: After::Nothing });
+        std::fs::write(f.me.join("gone/a.txt"), "edited\n").unwrap();
+        assert!(run(&f.me, &Op::Checkout("gone".into()), &no_trash).is_err());
+        assert_eq!(std::fs::read_to_string(f.me.join("gone/a.txt")).unwrap(), "edited\n");
+        std::fs::write(f.me.join("gone/a.txt"), "a\n").unwrap();
 
         // Back, and merged in.
         ok(&f.me, Op::Checkout("main".into()));
