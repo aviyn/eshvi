@@ -43,7 +43,7 @@ impl VimApp {
     pub(super) fn show_preview(&mut self, ui: &mut egui::Ui, painter: &egui::Painter, grid: u64, rect: Rect) {
         let Some(w) = self.editor.windows.get(&grid).cloned() else { return };
         let bg = self.window_bg(&w).unwrap_or(rgb(self.editor.default_colors.bg));
-        let fg = rgb(self.editor.default_colors.fg);
+        let fg = window_fg(&self.editor, bg, self.editor.cursor.grid == grid);
         painter.rect_filled(rect, 0.0, bg);
         let mut theme = crate::popup::PopupTheme::from_editor(&self.editor);
         theme.bg = bg;
@@ -53,7 +53,7 @@ impl VimApp {
         LspPopups::style_popup_ui(&mut child, &theme);
         // Prose in the UI font, headings bold and up to 1.6 times its size
         // (egui_commonmark sizes them between Body and Heading), bold text
-        // brighter than the rest.
+        // further from the background than the rest (`emphasis`).
         // `[preview] font_size` (that of the editor font by default) follows
         // zoom as the rest of the UI does.
         let zoom = self.grid_fonts.size / self.base_font.size;
@@ -66,9 +66,11 @@ impl VimApp {
         // (Code nested in a list or quote is egui_commonmark's: Monospace.)
         style.text_styles.insert(egui::TextStyle::Monospace, egui::FontId::monospace(size));
         style.visuals.override_text_color = None;
+        // The color of a formula that isn't TeX (`math::show`).
+        style.visuals.warn_fg_color = crate::decorations::DecoColors::from_editor(&self.editor).warning;
         style.visuals.widgets.noninteractive.fg_stroke.color = fg;
         style.visuals.widgets.inactive.fg_stroke.color = fg;
-        style.visuals.widgets.active.fg_stroke.color = crate::popup::mix(fg, egui::Color32::WHITE, 0.35);
+        style.visuals.widgets.active.fg_stroke.color = crate::popup::emphasis(fg, bg, 0.35);
         // While Neovim has the mouse (a separator dragged: its reach is a few
         // pixels into the preview, and the drag crosses it), no text is
         // selected under it.
@@ -210,9 +212,22 @@ fn link_file(dir: &std::path::Path, url: &str) -> Option<Result<std::path::PathB
     Some(if path.exists() { Ok(path) } else { Err(format!("File not found: {decoded}")) })
 }
 
+/// The text color for a window whose background is `bg`: its NormalNC's (its
+/// Normal's when it's the `current` window), or the other's, whichever has that
+/// background; else Normal's. (Its cells can't tell: a preview's window shows
+/// only empty rows, drawn in EndOfBuffer, which a colorscheme may hide. And a
+/// colorscheme without a light variant leaves a dark NormalNC behind when
+/// 'background' turns light, under Neovim's light Normal.)
+fn window_fg(editor: &grid::Editor, bg: egui::Color32, current: bool) -> egui::Color32 {
+    let d = &editor.default_colors;
+    let colors = |name: &str| editor.hl_groups.get(name).map(|id| editor.hl_attr(*id).colors(d));
+    let order = if current { ["Normal", "NormalNC"] } else { ["NormalNC", "Normal"] };
+    order.iter().find_map(|n| colors(n).filter(|c| rgb(c.bg) == bg)).map_or(rgb(d.fg), |c| rgb(c.fg))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{link_file, link_kind, LinkKind};
+    use super::{link_file, link_kind, window_fg, LinkKind};
 
     #[test]
     fn only_web_and_mail_links_go_to_the_os() {
@@ -253,5 +268,26 @@ mod tests {
         assert_eq!(link_file(&dir, "#part"), None);
         std::fs::remove_file(dir.join("b.md")).unwrap();
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_previews_text_takes_the_color_of_the_group_with_its_background() {
+        use egui::Color32;
+        use grid::{Editor, HlAttr, RedrawEvent};
+        let mut ed = Editor::new();
+        // A light Normal (Neovim's own, after 'background' went light), and a
+        // dark NormalNC left by a colorscheme without a light variant.
+        ed.apply(RedrawEvent::DefaultColorsSet { fg: 0x14161b, bg: 0xe0e2ea, sp: 0 });
+        ed.apply(RedrawEvent::HlAttrDefine { id: 5, attr: HlAttr::default(), groups: vec![] });
+        ed.apply(RedrawEvent::HlAttrDefine { id: 6, attr: HlAttr { foreground: Some(0xcdcecf), background: Some(0x2b303b), ..Default::default() }, groups: vec![] });
+        ed.apply(RedrawEvent::HlGroupSet { name: "Normal".into(), id: 5 });
+        ed.apply(RedrawEvent::HlGroupSet { name: "NormalNC".into(), id: 6 });
+        let (dark, light) = (Color32::from_rgb(0x2b, 0x30, 0x3b), Color32::from_rgb(0xe0, 0xe2, 0xea));
+        let (light_text, dark_text) = (Color32::from_rgb(0xcd, 0xce, 0xcf), Color32::from_rgb(0x14, 0x16, 0x1b));
+        assert_eq!(window_fg(&ed, dark, false), light_text);
+        assert_eq!(window_fg(&ed, dark, true), light_text);
+        assert_eq!(window_fg(&ed, light, true), dark_text);
+        // Neither group's background: Normal's text.
+        assert_eq!(window_fg(&ed, Color32::from_rgb(1, 2, 3), false), dark_text);
     }
 }

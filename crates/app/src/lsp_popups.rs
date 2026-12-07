@@ -31,6 +31,8 @@ struct Hover {
     markdown: crate::markdown::Rendered,
     /// Shown for the first time: start scrolled to the top.
     fresh: bool,
+    /// Where its text rows end, as last drawn (`popup::snap_to_rows`).
+    rows: Vec<f32>,
 }
 
 /// A completion item's documentation: the hover's look, beside the menu.
@@ -41,6 +43,8 @@ struct Docs {
     /// Scrolled this far (points), and as far as it goes.
     offset: f32,
     max: f32,
+    /// Where its text rows end, as last drawn (`popup::snap_to_rows`).
+    rows: Vec<f32>,
 }
 
 /// Where the documentation goes around the menu `menu`: `(top-left, most
@@ -127,7 +131,7 @@ impl LspPopups {
         match ev {
             GuiEvent::Hover { contents, kind } => {
                 let markdown = if kind == "markdown" { contents } else { format!("```\n{contents}\n```") };
-                self.hover = Some(Hover { markdown: crate::markdown::Rendered::new(&markdown), fresh: true });
+                self.hover = Some(Hover { markdown: crate::markdown::Rendered::new(&markdown), fresh: true, rows: Vec::new() });
                 self.diagnostics = None;
             }
             GuiEvent::Docs { contents, win } => {
@@ -135,6 +139,7 @@ impl LspPopups {
                     markdown: crate::markdown::Rendered::new(&contents),
                     win,
                     offset: 0.0,
+                    rows: Vec::new(),
                     max: 0.0,
                 });
             }
@@ -225,7 +230,8 @@ impl LspPopups {
         docs.offset = (docs.offset + std::mem::take(&mut self.docs_scroll) as f32 * pc.metrics.height).clamp(0.0, docs.max.max(0.0));
         let syntax = self.syntax.clone();
         let frame = crate::style::POPUP_PAD;
-        let (inner_w, inner_h) = (width - frame.sum().x - 2.0, height - frame.sum().y - 2.0);
+        let inner_w = width - frame.sum().x - 2.0;
+        let inner_h = crate::popup::snap_to_rows(height - frame.sum().y - 2.0, &docs.rows);
         let rect = egui::Area::new(Id::unique("eshvi-completion-docs"))
             .order(Order::Foreground)
             .fixed_pos(pos)
@@ -241,7 +247,8 @@ impl LspPopups {
                         .max_height(inner_h)
                         .auto_shrink([true, true])
                         .vertical_scroll_offset(docs.offset)
-                        .show(ui, |ui| docs.markdown.show(ui, syntax.as_deref(), pc.fonts, theme.fg));
+                        .show(ui, |ui| crate::popup::row_bottoms(ui, |ui| docs.markdown.show(ui, syntax.as_deref(), pc.fonts, theme.fg)));
+                    docs.rows = out.inner;
                     docs.offset = out.state.clamped_offset().y;
                     docs.max = (out.content_size.y - out.inner_rect.height()).max(0.0);
                 });
@@ -304,8 +311,8 @@ impl LspPopups {
         v.override_text_color = None;
         v.widgets.noninteractive.fg_stroke.color = theme.fg;
         v.widgets.inactive.fg_stroke.color = theme.fg;
-        // Bold text, brighter.
-        v.widgets.active.fg_stroke.color = mix(theme.fg, Color32::WHITE, crate::style::TINT);
+        // Bold text, further from the background (`emphasis`).
+        v.widgets.active.fg_stroke.color = crate::popup::emphasis(theme.fg, theme.bg, crate::style::TINT);
         // Code blocks: the popup's own color with a thin, quiet border (the
         // syntax theme has no background, so this one is kept).
         v.extreme_bg_color = theme.bg;
@@ -325,6 +332,7 @@ impl LspPopups {
         let room_below = pc.screen.max.y - (pc.cursor.y + pc.metrics.height);
         let room = room_above.max(room_below) - 28.0;
         let max_h = limits.hover_max_height.min(pc.screen.height() * 0.6).min(room).max(pc.metrics.height * 3.0);
+        let max_h = crate::popup::snap_to_rows(max_h, &hover.rows);
         let syntax = self.syntax.clone();
         let rect = self.area(0, ctx, pc, above, Vec2::new(max_w, 120.0), |ui| {
             theme.frame().inner_margin(crate::style::POPUP_PAD).show(ui, |ui| {
@@ -335,9 +343,8 @@ impl LspPopups {
                 if std::mem::take(&mut hover.fresh) {
                     scroll = scroll.vertical_scroll_offset(0.0);
                 }
-                scroll.show(ui, |ui| {
-                    hover.markdown.show(ui, syntax.as_deref(), pc.fonts, theme.fg);
-                });
+                let markdown = &mut hover.markdown;
+                hover.rows = scroll.show(ui, |ui| crate::popup::row_bottoms(ui, |ui| markdown.show(ui, syntax.as_deref(), pc.fonts, theme.fg))).inner;
             });
         });
         self.hover = Some(hover);
@@ -530,6 +537,39 @@ mod tests {
         harness.state_mut().0.handle(GuiEvent::Docs { contents: "short".into(), win: 1 });
         harness.run();
         assert!(harness.state().1.unwrap().height() < 60.0);
+    }
+
+    /// A hover too long for its room ends on a whole line of its text, not
+    /// half through one.
+    #[test]
+    fn a_hover_too_long_for_its_room_ends_on_a_whole_line() {
+        use egui_kittest::Harness;
+        let mut popups = LspPopups::default();
+        // A height between two rows' ends.
+        popups.limits.hover_max_height = 251.0;
+        popups.handle(GuiEvent::Hover { contents: "a line of the hover\n\n".repeat(40), kind: "markdown".into() });
+        let editor = Editor::new();
+        let fonts = GridFonts::uninstalled(14.0);
+        let mut harness = Harness::builder().with_size(Vec2::new(1200.0, 800.0)).build_ui_state(
+            |ui, (popups, rects): &mut (LspPopups, Vec<Rect>)| {
+                let pc = PopupCtx {
+                    editor: &editor,
+                    fonts: &fonts,
+                    metrics: CellMetrics { width: 8.0, height: 20.0 },
+                    screen: Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0)),
+                    cursor: Pos2::new(20.0, 20.0),
+                };
+                *rects = popups.show(ui.ctx(), &pc);
+            },
+            (popups, Vec::new()),
+        );
+        harness.run();
+        let rect = harness.state().1[0];
+        let rows = harness.state().0.hover.as_ref().unwrap().rows.clone();
+        let snapped = crate::popup::snap_to_rows(251.0, &rows);
+        assert!(snapped < 251.0 && rows.contains(&snapped), "{snapped} of {rows:?}");
+        let chrome = crate::style::POPUP_PAD.sum().y;
+        assert!((rect.height() - chrome - snapped).abs() < 2.5, "{} for {snapped}", rect.height() - chrome);
     }
 
     #[test]

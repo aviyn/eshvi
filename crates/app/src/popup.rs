@@ -56,6 +56,13 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
 }
 
+/// Bold text's color: `fg` taken `t` of the way further from `bg` (toward white on a dark
+/// background, toward black on a light one), so it stands out in both.
+pub fn emphasis(fg: Color32, bg: Color32, t: f32) -> Color32 {
+    let away = if contrast(Color32::WHITE, bg) >= contrast(Color32::BLACK, bg) { Color32::WHITE } else { Color32::BLACK };
+    mix(fg, away, t)
+}
+
 /// The theme's float background (`NormalFloat`, else `Normal`'s).
 pub fn normal_float_bg(editor: &Editor) -> Color32 {
     let d = &editor.default_colors;
@@ -168,6 +175,44 @@ pub fn thin_scrollbars(ui: &mut egui::Ui, theme: &PopupTheme) {
     v.widgets.active.bg_fill = mix(theme.bg, theme.fg, 0.55);
 }
 
+/// A box `height` tall for text whose rows end at `rows` (from its top): when the
+/// text is taller, the box ends on the last row that fits whole (unless that
+/// leaves less than half of it).
+pub fn snap_to_rows(height: f32, rows: &[f32]) -> f32 {
+    if rows.last().is_none_or(|&end| end <= height) {
+        return height;
+    }
+    rows.iter().copied().filter(|&b| b <= height).fold(None, |m: Option<f32>, b| Some(m.map_or(b, |m| m.max(b)))).filter(|&b| b >= height / 2.0).unwrap_or(height)
+}
+
+/// Run `add` and return where the text rows it painted end, from the top of
+/// what it added, in order: for `snap_to_rows` next frame.
+pub fn row_bottoms(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) -> Vec<f32> {
+    let (layer, top) = (ui.layer_id(), ui.min_rect().top());
+    let start = ui.ctx().graphics(|g| g.get(layer).map_or(0, |l| l.next_idx().0));
+    add(ui);
+    text_row_bottoms(ui.ctx(), layer, start, top)
+}
+
+/// Where the text rows painted on `layer` since shape `start` end, from `top`, in order.
+fn text_row_bottoms(ctx: &egui::Context, layer: egui::LayerId, start: usize, top: f32) -> Vec<f32> {
+    fn collect(shape: &egui::Shape, top: f32, out: &mut Vec<f32>) {
+        match shape {
+            egui::Shape::Text(t) => out.extend(t.galley.rows.iter().map(|r| t.pos.y + r.rect().max.y - top)),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, top, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    ctx.graphics(|g| {
+        if let Some(list) = g.get(layer) {
+            list.all_entries().skip(start).for_each(|c| collect(&c.shape, top, &mut out));
+        }
+    });
+    out.sort_by(f32::total_cmp);
+    out
+}
+
 /// Where to put a popup of `size` anchored at a cursor cell: below the
 /// anchor row if it fits, otherwise above. Kept inside `screen`.
 pub fn place(screen: Rect, anchor_top: Pos2, cell_height: f32, size: Vec2, prefer_above: bool) -> Pos2 {
@@ -239,6 +284,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_docs_box_too_short_ends_on_a_whole_row() {
+        let rows = [16.0, 32.0, 48.0, 70.0, 86.0];
+        // Taller text: the box ends where the last whole row does.
+        assert_eq!(snap_to_rows(60.0, &rows), 48.0);
+        assert_eq!(snap_to_rows(70.0, &rows), 70.0);
+        // Text that fits, or not known yet: as asked.
+        assert_eq!(snap_to_rows(90.0, &rows), 90.0);
+        assert_eq!(snap_to_rows(60.0, &[]), 60.0);
+        // Snapping would take more than half the box (a tall code block): as asked.
+        assert_eq!(snap_to_rows(60.0, &[10.0, 200.0]), 60.0);
+    }
+
+    #[test]
     fn place_flips_above_near_bottom() {
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
         let size = Vec2::new(200.0, 150.0);
@@ -253,6 +311,10 @@ mod tests {
     fn contrast_floor_lifts_dim_text_only_as_far_as_needed() {
         let c = |v: u8| Color32::from_rgb(v, v, v);
         assert!((contrast(Color32::WHITE, Color32::BLACK) - 21.0).abs() < 0.01);
+        // Bold goes away from the background: lighter on dark, darker on light.
+        let (dark, light) = (Color32::from_rgb(0x28, 0x2c, 0x34), Color32::from_rgb(0xe0, 0xe2, 0xea));
+        assert_eq!(emphasis(Color32::from_gray(180), dark, 0.5), Color32::from_gray(218));
+        assert_eq!(emphasis(Color32::from_gray(60), light, 0.5), Color32::from_gray(30));
         let (bg, dim, fg) = (Color32::from_rgb(0x3e, 0x44, 0x52), Color32::from_rgb(0x5a, 0x65, 0x7d), c(0xcd));
         assert!(contrast(dim, bg) < 2.0);
         let lifted = with_contrast(dim, bg, fg, 3.0);
