@@ -69,8 +69,19 @@ impl Bookmarks {
         self.folders.iter().any(|f| f == folder)
     }
 
+    /// The list as on disk now, when it can be read: another Eshvi window may have
+    /// changed it since this one loaded it, and a change here writes the whole list.
+    fn reload(&mut self) {
+        if let Some(file) = self.file.clone() {
+            if let (fresh, None) = Self::load_from(file) {
+                self.folders = fresh.folders;
+            }
+        }
+    }
+
     /// Bookmark a folder (once); `Err` says why it was not saved.
     pub fn add(&mut self, folder: &Path) -> Result<(), String> {
+        self.reload();
         if !self.contains(folder) {
             self.folders.push(folder.to_path_buf());
             self.save()?;
@@ -79,6 +90,7 @@ impl Bookmarks {
     }
 
     pub fn remove(&mut self, folder: &Path) -> Result<(), String> {
+        self.reload();
         if self.contains(folder) {
             self.folders.retain(|f| f != folder);
             self.save()?;
@@ -125,6 +137,22 @@ pub fn display(folder: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two windows, each with the list it loaded: a change in one keeps the other's.
+    #[test]
+    fn two_windows_keep_each_others_bookmarks() {
+        let dir = temp("two");
+        let file = dir.join("bookmarks.json");
+        let (mut a, _) = Bookmarks::load_from(file.clone());
+        let (mut b, _) = Bookmarks::load_from(file.clone());
+        a.add(Path::new("/x")).unwrap();
+        b.add(Path::new("/y")).unwrap();
+        let (now, _) = Bookmarks::load_from(file.clone());
+        assert_eq!(now.folders(), [PathBuf::from("/x"), PathBuf::from("/y")]);
+        a.remove(Path::new("/y")).unwrap();
+        assert_eq!(Bookmarks::load_from(file).0.folders(), [PathBuf::from("/x")]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("eshvi-bookmarks-{name}-{}", std::process::id()));
