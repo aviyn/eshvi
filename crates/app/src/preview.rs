@@ -27,6 +27,33 @@ const MARGIN: i8 = 28;
 /// A quote's bar, as wide as egui_commonmark draws it (beside a nested table,
 /// it continues the quote's).
 const QUOTE_BAR: f32 = 3.0;
+/// How far in from a quote's top and bottom its bar starts and ends (egui_commonmark's).
+const QUOTE_INSET: f32 = 5.0;
+
+/// A block as a piece of a top-level quote split by a table in it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Piece {
+    /// The quote's own text (Markdown starting with `>`), drawn with egui_commonmark's bar.
+    Text,
+    /// A block `nested` in the quote, drawn with our bar.
+    Nested,
+    Other,
+}
+
+impl Piece {
+    fn of(block: &Block) -> Self {
+        match &block.body {
+            _ if block.nest.0.first() == Some(&true) => Piece::Nested,
+            Body::Markdown(t) if block.nest.0.is_empty() && t.trim_start().starts_with('>') => Piece::Text,
+            _ => Piece::Other,
+        }
+    }
+
+    /// Whether this piece and the `next` one are the same quote, so their bars join.
+    fn joins(self, next: Piece) -> bool {
+        matches!((self, next), (Piece::Text, Piece::Nested) | (Piece::Nested, Piece::Text) | (Piece::Nested, Piece::Nested))
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Body {
@@ -357,8 +384,8 @@ fn nested(ui: &mut Ui, nest: &Nest, add: impl FnOnce(&mut Ui) -> Rect) -> Rect {
     let used = child.min_rect().union(rect);
     let color = ui.visuals().weak_text_color();
     for x in bars {
-        // (As egui_commonmark's, 5 points in from the ends.)
-        ui.painter().vline(left + x, used.min.y + 5.0..=used.max.y - 5.0, egui::Stroke::new(QUOTE_BAR, color));
+        // (As egui_commonmark's, in from the ends.)
+        ui.painter().vline(left + x, used.min.y + QUOTE_INSET..=used.max.y - QUOTE_INSET, egui::Stroke::new(QUOTE_BAR, color));
     }
     let whole = Rect::from_min_max(Pos2::new(left, used.min.y), used.max);
     ui.advance_cursor_after_rect(whole);
@@ -494,8 +521,12 @@ impl Previews {
             egui::Frame::new().inner_margin(egui::Margin::symmetric(MARGIN, 0)).show(ui, |ui| {
                 ui.add_space(12.0);
                 ui.spacing_mut().item_spacing.y = 8.0;
+                // The last block: where it ended, and whether it was a piece of a quote
+                // split by a table (the quote's text, or the table in it).
+                let mut last: Option<(f32, Piece)> = None;
                 for (i, block) in doc.blocks.iter().enumerate() {
                     let first = next_shape(ui);
+                    let left = ui.available_rect_before_wrap().min.x;
                     let rect = nested(ui, &block.nest, |ui| match &block.body {
                         Body::Code { lang, text } => {
                             let job = doc.code[i]
@@ -525,6 +556,16 @@ impl Previews {
                             ui.push_id(i, |ui| show_table(ui, viewer, &mut doc.cache, align, rows)).inner
                         }
                     });
+                    // A quote split by a table: its pieces' bars joined across the gaps
+                    // (each piece's bar stops short of its ends, as egui_commonmark's do).
+                    let piece = Piece::of(block);
+                    if let Some((end, before)) = last {
+                        if before.joins(piece) {
+                            let color = ui.visuals().weak_text_color();
+                            ui.painter().vline(left, (end - QUOTE_INSET)..=(rect.min.y + QUOTE_INSET), egui::Stroke::new(QUOTE_BAR, color));
+                        }
+                    }
+                    last = Some((rect.max.y, piece));
                     ends.push(rect.max.y);
                     drawn.push(first..next_shape(ui));
                     if follow && Some(i) == target {
@@ -1014,6 +1055,62 @@ mod tests {
         let (item, key) = (at("A list item"), at("Key"));
         assert!(key.min.y > item.max.y, "under the item's line: {key:?} {item:?}");
         assert!(key.min.x >= item.min.x && key.min.x < item.min.x + 20.0, "where its text starts: {key:?} {item:?}");
+    }
+
+    #[test]
+    fn a_quote_split_by_its_table_has_one_bar() {
+        let md = "> Before the table\n>\n> | Key | Action |\n> |---|---|\n> | a | one |\n>\n> After the table\n";
+        let kinds: Vec<Piece> = blocks(md).iter().map(Piece::of).collect();
+        assert_eq!(kinds, vec![Piece::Text, Piece::Nested, Piece::Text]);
+        let mut previews = Previews::default();
+        previews.set_wins(vec![PreviewWin { win: 1, buf: 7, line: 1, side: false, path: "/x/q.md".into(), search: None }]);
+        previews.set_text(7, md);
+        let chrome = Chrome::new(Color32::from_rgb(0x28, 0x2c, 0x34), Color32::from_rgb(0xab, 0xb2, 0xbf), Color32::from_rgb(0x4f, 0xa6, 0xed));
+        let mut icons = IconTextures::default();
+        let mut fonts: Option<GridFonts> = None;
+        let mut h = egui_kittest::Harness::builder().with_size(Vec2::new(400.0, 400.0)).with_accessibility_check(false).build_ui_state(
+            move |ui, p: &mut Previews| {
+                let f = fonts.get_or_insert_with(|| crate::fonts::install(ui.ctx(), &crate::fonts::FontSpec::default_with_size(13.0), None, None, None, None));
+                if f.is_live(ui.ctx()) {
+                    p.show(ui, 1, None, f, Color32::WHITE, true, &chrome, &mut icons);
+                }
+            },
+            previews,
+        );
+        h.run();
+        let shapes = h.output().shapes.clone();
+        let text_at = |s: &str| {
+            shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    egui::Shape::Text(t) if t.galley.text() == s => Some(t.visual_bounding_rect()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no {s:?}"))
+        };
+        let (before, after) = (text_at("Before the table"), text_at("After the table"));
+        // The bars: thin, tall shapes left of the text, as y ranges.
+        let mut bars: Vec<(f32, f32)> = shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::LineSegment { points, .. } if points[0].x == points[1].x && points[0].x < before.min.x => {
+                    Some((points[0].y.min(points[1].y), points[0].y.max(points[1].y)))
+                }
+                egui::Shape::Rect(r) if r.rect.width() <= 4.0 && r.rect.height() > 4.0 && r.rect.max.x <= before.min.x => {
+                    Some((r.rect.min.y, r.rect.max.y))
+                }
+                _ => None,
+            })
+            .collect();
+        bars.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert!(!bars.is_empty(), "no bar in {shapes:?}");
+        // One run from beside "Before" to beside "After", no gap.
+        let mut reach = bars[0].1;
+        for &(top, bottom) in &bars[1..] {
+            assert!(top <= reach + 0.5, "a gap from {reach} to {top}: {bars:?}");
+            reach = reach.max(bottom);
+        }
+        assert!(bars[0].0 <= before.center().y && reach >= after.center().y, "{bars:?} {before:?} {after:?}");
     }
 
     #[test]
