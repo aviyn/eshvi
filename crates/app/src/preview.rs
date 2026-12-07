@@ -84,16 +84,94 @@ impl egui::load::BytesLoader for ImageFileGuard {
     }
 }
 
+/// Draws an image at the size its address asks for (`html::SIZE_MARK`: `<img width height>`),
+/// which egui_commonmark can't pass on: it shows an image at the size it loads at. This
+/// loads the image as egui_extras's loaders do and gives it that source size (a bitmap
+/// keeps its pixels, an SVG is drawn at the width it'll be seen at). Added after theirs, so
+/// it is asked first; addresses with no size are none of its business.
+///
+/// It has loaders of its own because egui keeps its list of loaders locked while one
+/// loads: asking the context for the plain address from here would wait for itself.
+pub struct ImageSizer {
+    loaders: Vec<Box<dyn egui::load::ImageLoader + Send + Sync>>,
+}
+
+impl Default for ImageSizer {
+    fn default() -> Self {
+        use egui_extras::loaders::{gif_loader::GifLoader, image_loader::ImageCrateLoader, svg_loader::SvgLoader, webp_loader::WebPLoader};
+        Self { loaders: vec![Box::new(WebPLoader::default()), Box::new(SvgLoader::default()), Box::new(GifLoader::default()), Box::new(ImageCrateLoader::default())] }
+    }
+}
+
+impl egui::load::ImageLoader for ImageSizer {
+    fn id(&self) -> &str {
+        "eshvi::ImageSizer"
+    }
+
+    fn load(&self, ctx: &egui::Context, uri: &str, _: egui::load::SizeHint) -> egui::load::ImageLoadResult {
+        use egui::load::{ImagePoll, LoadError, SizeHint};
+        let (base, Some((width, height))) = html::unsized_uri(uri) else { return Err(LoadError::NotSupported) };
+        let ppp = ctx.pixels_per_point();
+        let hint = match (width, height) {
+            (Some(w), _) => SizeHint::Width((w * ppp).ceil() as u32),
+            (None, Some(h)) => SizeHint::Height((h * ppp).ceil() as u32),
+            _ => SizeHint::default(),
+        };
+        let mut result = Err(LoadError::NotSupported);
+        for loader in &self.loaders {
+            result = loader.load(ctx, base, hint);
+            if !matches!(result, Err(LoadError::NotSupported | LoadError::FormatNotSupported { .. })) {
+                break;
+            }
+        }
+        match result? {
+            ImagePoll::Pending { size } => Ok(ImagePoll::Pending { size }),
+            ImagePoll::Ready { image } => {
+                let was = image.source_size;
+                let size = match (width, height) {
+                    (Some(w), Some(h)) => Vec2::new(w, h),
+                    (Some(w), None) => Vec2::new(w, w * was.y / was.x.max(1.0)),
+                    (None, Some(h)) => Vec2::new(h * was.x / was.y.max(1.0), h),
+                    (None, None) => was,
+                };
+                let mut image = (*image).clone();
+                image.source_size = size;
+                Ok(ImagePoll::Ready { image: Arc::new(image) })
+            }
+        }
+    }
+
+    fn forget(&self, uri: &str) {
+        let base = html::unsized_uri(uri).0;
+        self.loaders.iter().for_each(|l| l.forget(base));
+    }
+
+    fn forget_all(&self) {
+        self.loaders.iter().for_each(|l| l.forget_all());
+    }
+
+    fn end_pass(&self, pass_index: u64) {
+        self.loaders.iter().for_each(|l| l.end_pass(pass_index));
+    }
+
+    fn byte_size(&self) -> usize {
+        self.loaders.iter().map(|l| l.byte_size()).sum()
+    }
+
+    fn has_pending(&self) -> bool {
+        self.loaders.iter().any(|l| l.has_pending())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Body {
     Code { lang: String, text: String },
     Markdown(String),
-    /// Each row's cells as Markdown, the header first.
-    Table { align: Vec<Alignment>, rows: Vec<Vec<String>> },
+    /// Each row's cells as Markdown, the header (when `header`) first.
+    Table { align: Vec<Alignment>, rows: Vec<Vec<String>>, header: bool },
     /// An HTML block as Markdown, once for a light page and once for a dark one (a
-    /// `<picture>` has a source for each), placed by its wrapper's `align`. `width`:
-    /// the room its one image is limited to.
-    Html { light: String, dark: String, align: Align, width: Option<f32> },
+    /// `<picture>` has a source for each), placed by its wrapper's `align`.
+    Html { light: String, dark: String, align: Align },
     /// The `<summary>` of a `<details>` (the blocks after it, up to its `</details>`,
     /// have it as their `fold`).
     Summary { text: String, open: bool },
@@ -113,6 +191,10 @@ pub struct Block {
     /// The `Summary` block whose `<details>` this block is in (the innermost); the
     /// block is shown only while that and every one around it is open.
     pub fold: Option<usize>,
+    /// Where a wrapper (`<div align="center">`...) that is open around this block, however
+    /// many blocks of Markdown it was split from its HTML by, puts it (the innermost
+    /// that says; left when none).
+    pub align: Align,
 }
 
 /// The list items and quotes a block is in, outermost first: `true` for a quote.
@@ -177,7 +259,7 @@ pub fn blocks(text: &str) -> Vec<Block> {
         }
         let first = start + (source.len() - source.trim_start_matches(['\n', '\r']).len());
         let lines = line_of(first)..line_of(start + trimmed.len().saturating_sub(1)) + 1;
-        out.push(Block { lines, body: Body::Markdown(format!("{}{refs}", inline_html(source, false))), nest, more: false, fold: None });
+        out.push(Block { lines, body: Body::Markdown(format!("{}{refs}", inline_html(source, false))), nest, more: false, fold: None, align: Align::Left });
     };
     // What follows a table in a list or quote, up to `end`: the item's text
     // that goes on after it (indented as far as its line), there still; then
@@ -196,7 +278,7 @@ pub fn blocks(text: &str) -> Vec<Block> {
         if !continued.trim().is_empty() {
             let first = from + (after.len() - after.trim_start_matches(['\n', '\r', ' ']).len());
             let lines = line_of(first)..line_of(from + after[..cont].trim_end().len().saturating_sub(1)) + 1;
-            out.push(Block { lines, body: Body::Markdown(format!("{}{refs}", inline_html(&continued, false))), nest: nest.clone(), more: false, fold: None });
+            out.push(Block { lines, body: Body::Markdown(format!("{}{refs}", inline_html(&continued, false))), nest: nest.clone(), more: false, fold: None, align: Align::Left });
         }
         markdown(out, from + cont, end, Nest::default());
     };
@@ -215,6 +297,10 @@ pub fn blocks(text: &str) -> Vec<Block> {
     // Where `<details>` open (the index of the summary's block) and close (how many
     // blocks there were), to give the blocks between them their `fold`.
     let mut folds: Vec<Fold> = Vec::new();
+    // Where wrappers (`<div align>`...) open and close the same way.
+    let mut wraps: Vec<Wrap> = Vec::new();
+    // An HTML block in a list item or a quote: its nest, where it starts and its lines of HTML.
+    let mut html: Option<(Nest, usize, String)> = None;
     for (event, range) in Parser::new_ext(text, Options::all()).into_offset_iter() {
         match event {
             Event::Start(tag) => {
@@ -232,6 +318,23 @@ pub fn blocks(text: &str) -> Vec<Block> {
                     }
                 }
                 match &tag {
+                    Tag::HtmlBlock if depth > 0 && table.is_none() => {
+                        let line = text[..range.start].rfind('\n').map_or(0, |n| n + 1);
+                        let nest = Nest(open.clone());
+                        match rest.take() {
+                            Some((from, column, nest)) => after_table(&mut out, from, line, column, &nest),
+                            None => markdown(&mut out, start, line, Nest::default()),
+                        }
+                        // On the line of its item's bullet (`- <details>`): the bullet stays, with
+                        // nothing after it (a no-break space), the block under it.
+                        let before = &text[line..range.start];
+                        if !before.trim_start_matches([' ', '>']).is_empty() {
+                            let marker = if before.len() - before.trim_start_matches(' ').len() < 4 { before } else { before.trim_start() };
+                            let lines = line_of(line)..line_of(line) + 1;
+                            out.push(Block { lines, body: Body::Markdown(format!("{marker}\u{a0}{refs}")), nest: Nest::default(), more: false, fold: None, align: Align::Left });
+                        }
+                        html = Some((nest, range.start, String::new()));
+                    }
                     Tag::Item => open.push(false),
                     Tag::BlockQuote(_) => open.push(true),
                     Tag::Table(align) if table.is_none() => {
@@ -261,9 +364,22 @@ pub fn blocks(text: &str) -> Vec<Block> {
                 depth = depth.saturating_sub(1);
                 if depth == 0 && matches!(end, pulldown_cmark::TagEnd::HtmlBlock) {
                     let first = out.len();
-                    html_blocks(&mut out, &mut folds, &text[start..range.end], start, &line_of);
+                    let source = &text[start..range.end];
+                    html_blocks(&mut out, &mut folds, &mut wraps, source, &Nest::default(), &|o| line_of(start + o));
                     firsts.extend(first..out.len());
                     continue;
+                }
+                if matches!(end, pulldown_cmark::TagEnd::HtmlBlock) {
+                    if let Some((nest, at, source)) = html.take() {
+                        // (The lines of the block's HTML have what the item and the quote add
+                        // to them taken off; its first line is where it starts.)
+                        let first = line_of(at);
+                        html_blocks(&mut out, &mut folds, &mut wraps, &source, &nest, &|o| first + source[..o.min(source.len())].matches('\n').count());
+                        // The column the block's line starts at: its item's text.
+                        let column = at - text[..at].rfind('\n').map_or(0, |n| n + 1);
+                        rest = Some((range.end, column, nest));
+                        continue;
+                    }
                 }
                 if matches!(end, pulldown_cmark::TagEnd::Item | pulldown_cmark::TagEnd::BlockQuote(_)) {
                     open.pop();
@@ -272,7 +388,7 @@ pub fn blocks(text: &str) -> Vec<Block> {
                     let t = table.take().unwrap();
                     let lines = line_of(t.start)..line_of(range.end.saturating_sub(1)) + 1;
                     let nest = t.nest.clone();
-                    out.push(Block { lines, body: Body::Table { align: t.align, rows: t.rows }, nest: t.nest, more: false, fold: None });
+                    out.push(Block { lines, body: Body::Table { align: t.align, rows: t.rows, header: true }, nest: t.nest, more: false, fold: None, align: Align::Left });
                     if depth > 0 {
                         // The column the table's line starts at: its item's text.
                         let column = t.start - text[..t.start].rfind('\n').map_or(0, |n| n + 1);
@@ -292,7 +408,12 @@ pub fn blocks(text: &str) -> Vec<Block> {
                         Some((lang, text)) => Body::Code { lang, text: text.trim_end_matches('\n').to_owned() },
                         _ => Body::Markdown(format!("{}{refs}", inline_html(&text[start..range.end], false))),
                     };
-                    out.push(Block { lines, body, nest: Nest::default(), more: false, fold: None });
+                    out.push(Block { lines, body, nest: Nest::default(), more: false, fold: None, align: Align::Left });
+                }
+            }
+            Event::Html(t) if html.is_some() => {
+                if let Some((_, _, source)) = &mut html {
+                    source.push_str(&t);
                 }
             }
             Event::Text(t) if depth == 1 => {
@@ -304,13 +425,32 @@ pub fn blocks(text: &str) -> Vec<Block> {
             Event::Rule | Event::Html(_) if depth == 0 => {
                 firsts.push(out.len());
                 let lines = line_of(range.start)..line_of(range.end.saturating_sub(1)) + 1;
-                out.push(Block { lines, body: Body::Markdown(text[range].to_owned()), nest: Nest::default(), more: false, fold: None });
+                out.push(Block { lines, body: Body::Markdown(text[range].to_owned()), nest: Nest::default(), more: false, fold: None, align: Align::Left });
             }
             _ => {}
         }
     }
     for (i, block) in out.iter_mut().enumerate() {
         block.more = !firsts.contains(&i);
+    }
+    // The wrappers: a block is in those opened before it and not closed yet; the
+    // innermost one that has an alignment places it.
+    let mut open: Vec<(&str, Option<Align>)> = Vec::new();
+    let mut events = wraps.iter().peekable();
+    for (i, block) in out.iter_mut().enumerate() {
+        while let Some(w) = events.next_if(|w| w.at() <= i) {
+            let later = |name: &String| wraps.iter().skip_while(|e| *e != w).skip(1).any(|e| matches!(e, Wrap::Close(_, n) if n == name));
+            match w {
+                Wrap::Open(_, name, align) => open.push((name, *align)),
+                Wrap::SoftClose(_, name) if later(name) => {}
+                Wrap::Close(_, name) | Wrap::SoftClose(_, name) => {
+                    if let Some(p) = open.iter().rposition(|(n, _)| n == name) {
+                        open.truncate(p);
+                    }
+                }
+            }
+        }
+        block.align = open.iter().rev().find_map(|(_, a)| *a).unwrap_or_default();
     }
     // The folds: a block is in the `<details>` opened last and not closed yet.
     let mut open: Vec<usize> = Vec::new();
@@ -335,16 +475,66 @@ enum Fold {
     Close(usize),
 }
 
+/// A wrapper (`<div>`, `<p>`, `<center>`) opening before the block of that index, with
+/// the alignment it asks for, or closing there.
+#[derive(Clone, Debug, PartialEq)]
+enum Wrap {
+    Open(usize, String, Option<Align>),
+    Close(usize, String),
+    /// The end of the HTML block an unclosed `<p>` was in (a `<p>` ends where the HTML
+    /// does, unless a `</p>` comes later).
+    SoftClose(usize, String),
+}
+
+impl Wrap {
+    fn at(&self) -> usize {
+        match self {
+            Wrap::Open(at, ..) | Wrap::Close(at, _) | Wrap::SoftClose(at, _) => *at,
+        }
+    }
+}
+
 /// Inline HTML in a block's Markdown as Markdown (`<br>`, `<kbd>`, `<img>`...).
 fn inline_html(source: &str, cell: bool) -> String {
     html::rewrite_inline(source, cell).unwrap_or_else(|| source.to_owned())
 }
 
-/// The blocks of an HTML block: its `<details>` and `</details>` are folds (a `Summary`
-/// and the end of the fold), the HTML between them blocks of Markdown.
-fn html_blocks(out: &mut Vec<Block>, folds: &mut Vec<Fold>, source: &str, base: usize, line_of: &dyn Fn(usize) -> usize) {
+const WRAPPERS: [&str; 3] = ["div", "p", "center"];
+
+/// The blocks of an HTML block (`source`; `line_of` gives the line of an offset in it), as
+/// `nest`ed: its `<details>` and `</details>` are folds (a `Summary` and the end of the
+/// fold), a `<table>` a `Table`, the HTML between them blocks of Markdown. A wrapper that
+/// isn't closed in it (its `</div>` is in another HTML block, past Markdown), or has a
+/// table in it, is a `Wrap` event instead of going into the block's alignment.
+fn html_blocks(out: &mut Vec<Block>, folds: &mut Vec<Fold>, wraps: &mut Vec<Wrap>, source: &str, nest: &Nest, line_of: &dyn Fn(usize) -> usize) {
     use html::Tok;
     let toks = html::tokenize(source);
+    // Which wrapper tags are split out: unmatched ones, and matched ones around a table.
+    let mut split = vec![false; toks.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    for (k, t) in toks.iter().enumerate() {
+        match (&t.tok, t.name()) {
+            (Tok::Open { .. }, Some(n)) if WRAPPERS.contains(&n) => stack.push(k),
+            (Tok::Close(n), _) if WRAPPERS.contains(&n.as_str()) => match stack.iter().rposition(|&o| toks[o].name() == Some(n)) {
+                Some(p) => {
+                    let o = stack[p];
+                    if toks[o..k].iter().any(|t| matches!((&t.tok, t.name()), (Tok::Open { .. }, Some("table")))) {
+                        split[o] = true;
+                        split[k] = true;
+                    }
+                    stack.truncate(p);
+                }
+                None => split[k] = true,
+            },
+            _ => {}
+        }
+    }
+    let mut unclosed_p = 0;
+    for o in stack {
+        split[o] = true;
+        unclosed_p += usize::from(toks[o].name() == Some("p"));
+    }
+    let block = |body: Body, lines: Range<usize>| Block { lines, body, nest: nest.clone(), more: false, fold: None, align: Align::Left };
     // A stretch of the source as a block, if it comes to anything.
     let flush = |out: &mut Vec<Block>, range: Range<usize>| {
         let part = &source[range.clone()];
@@ -354,13 +544,54 @@ fn html_blocks(out: &mut Vec<Block>, folds: &mut Vec<Fold>, source: &str, base: 
         }
         let first = range.start + (part.len() - part.trim_start().len());
         let last = range.start + part.trim_end().len();
-        let lines = line_of(base + first)..line_of(base + last.saturating_sub(1)) + 1;
-        let body = Body::Html { light: light.markdown, dark: dark.markdown, align: light.align, width: light.width };
-        out.push(Block { lines, body, nest: Nest::default(), more: false, fold: None });
+        let lines = line_of(first)..line_of(last.saturating_sub(1)) + 1;
+        out.push(block(Body::Html { light: light.markdown, dark: dark.markdown, align: light.align }, lines));
     };
     let (mut from, mut k) = (0, 0);
     while k < toks.len() {
         match (&toks[k].tok, toks[k].name()) {
+            (Tok::Open { name, attrs }, _) if split[k] => {
+                flush(out, from..toks[k].range.start);
+                wraps.push(Wrap::Open(out.len(), name.clone(), html::align_of(name, attrs)));
+                from = toks[k].range.end;
+                k += 1;
+            }
+            (Tok::Close(name), _) if split[k] => {
+                flush(out, from..toks[k].range.start);
+                wraps.push(Wrap::Close(out.len(), name.clone()));
+                from = toks[k].range.end;
+                k += 1;
+            }
+            (Tok::Open { .. }, Some("table")) => {
+                flush(out, from..toks[k].range.start);
+                // To its own end (tables in it are part of it), or the end of the source.
+                let mut depth = 0;
+                let close = (k..toks.len()).find(|&m| {
+                    match (&toks[m].tok, toks[m].name()) {
+                        (Tok::Open { .. }, Some("table")) => depth += 1,
+                        (Tok::Close(_), Some("table")) => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0
+                });
+                let end = close.map_or(source.len(), |m| toks[m].range.end);
+                if let Some(t) = html::table(&source[toks[k].range.start..end]) {
+                    let align = t
+                        .align
+                        .iter()
+                        .map(|a| match a {
+                            Align::Left => Alignment::None,
+                            Align::Center => Alignment::Center,
+                            Align::Right => Alignment::Right,
+                        })
+                        .collect();
+                    let rows = t.rows.iter().map(|r| r.iter().map(|c| cell_markdown(c)).collect()).collect();
+                    let lines = line_of(toks[k].range.start)..line_of(end.saturating_sub(1)) + 1;
+                    out.push(block(Body::Table { align, rows, header: t.header }, lines));
+                }
+                from = end;
+                k = close.map_or(toks.len(), |m| m + 1);
+            }
             (Tok::Open { attrs, .. }, Some("details")) => {
                 flush(out, from..toks[k].range.start);
                 let open = html::attr(attrs, "open").is_some();
@@ -376,9 +607,9 @@ fn html_blocks(out: &mut Vec<Block>, folds: &mut Vec<Fold>, source: &str, base: 
                     None => ("Details".to_owned(), toks[k].range.end, k),
                 };
                 let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-                let lines = line_of(base + toks[k].range.start)..line_of(base + end.saturating_sub(1)) + 1;
+                let lines = line_of(toks[k].range.start)..line_of(end.saturating_sub(1)) + 1;
                 folds.push(Fold::Open(out.len()));
-                out.push(Block { lines, body: Body::Summary { text, open }, nest: Nest::default(), more: false, fold: None });
+                out.push(block(Body::Summary { text, open }, lines));
                 from = end;
                 k = last + 1;
             }
@@ -392,6 +623,9 @@ fn html_blocks(out: &mut Vec<Block>, folds: &mut Vec<Fold>, source: &str, base: 
         }
     }
     flush(out, from..source.len());
+    for _ in 0..unclosed_p {
+        wraps.push(Wrap::SoftClose(out.len(), "p".into()));
+    }
 }
 
 /// A cell's source, to be parsed on its own: what would start a block
@@ -444,7 +678,7 @@ fn column_widths(natural: &[f32], least: &[f32], room: f32) -> Vec<f32> {
 
 /// A table in the width there is, its cells wrapping, with lines between its
 /// rows and a bold header (as VS Code's preview). Returns where it went.
-fn show_table(ui: &mut Ui, viewer: impl Fn() -> CommonMarkViewer<'static>, cache: &mut CommonMarkCache, align: &[Alignment], rows: &[Vec<String>]) -> Rect {
+fn show_table(ui: &mut Ui, viewer: impl Fn() -> CommonMarkViewer<'static>, cache: &mut CommonMarkCache, align: &[Alignment], rows: &[Vec<String>], header: bool) -> Rect {
     let pad = Vec2::new(f32::from(crate::style::POPUP_PAD.left), f32::from(crate::style::POPUP_PAD.top));
     let body = TextStyle::Body.resolve(ui.style());
     let mut bold = TextStyle::Heading.resolve(ui.style());
@@ -455,7 +689,7 @@ fn show_table(ui: &mut Ui, viewer: impl Fn() -> CommonMarkViewer<'static>, cache
     let (mut natural, mut least) = (vec![slack; columns], vec![slack; columns]);
     let mut lines = Vec::with_capacity(rows.len());
     for (r, row) in rows.iter().enumerate() {
-        let font = if r == 0 { &bold } else { &body };
+        let font = if r == 0 && header { &bold } else { &body };
         let mut in_row = Vec::with_capacity(row.len());
         for (c, cell) in row.iter().enumerate() {
             let (line, word) = cell_widths(ui, cell, font);
@@ -483,7 +717,7 @@ fn show_table(ui: &mut Ui, viewer: impl Fn() -> CommonMarkViewer<'static>, cache
             };
             let place = Rect::from_min_size(Pos2::new(x + pad.x + shift, y + pad.y), Vec2::new(room - shift, f32::INFINITY));
             let mut ui = ui.new_child(UiBuilder::new().id_salt((r, c)).max_rect(place));
-            if r == 0 {
+            if r == 0 && header {
                 let style = ui.style_mut();
                 style.text_styles.insert(TextStyle::Body, bold.clone());
                 style.visuals.widgets.noninteractive.fg_stroke.color = style.visuals.widgets.active.fg_stroke.color;
@@ -503,14 +737,13 @@ fn show_table(ui: &mut Ui, viewer: impl Fn() -> CommonMarkViewer<'static>, cache
     rect
 }
 
-/// An HTML block's Markdown, `align`ed in the column and, if it has one image
-/// that says how wide it is, no wider than that. Returns where it went.
+/// What `add` draws, `align`ed in the column. Returns where it went.
 ///
 /// egui_commonmark's paragraphs fill the line, so what the content measures is
 /// the shapes it painted: a centered block is drawn where the last frame's
 /// measure put it, and moves (once, with a repaint) when that changes, as when
 /// an image has loaded.
-fn show_html(ui: &mut Ui, markdown: &str, align: Align, width: Option<f32>, viewer: impl Fn() -> CommonMarkViewer<'static>, cache: &mut CommonMarkCache) -> Rect {
+fn aligned(ui: &mut Ui, align: Align, add: impl FnOnce(&mut Ui)) -> Rect {
     let room = ui.available_rect_before_wrap();
     let full = room.width();
     let id = ui.make_persistent_id("eshvi-html");
@@ -520,12 +753,9 @@ fn show_html(ui: &mut Ui, markdown: &str, align: Align, width: Option<f32>, view
     };
     let mut at = room;
     at.min.x += offset;
-    if let Some(w) = width {
-        at.max.x = at.max.x.min(at.min.x + w);
-    }
     let from = next_shape(ui);
     let mut child = ui.new_child(UiBuilder::new().max_rect(at).layout(*ui.layout()));
-    viewer().show(&mut child, cache, markdown);
+    add(&mut child);
     if align != Align::Left {
         // The ink of what was painted since `from`: where it is in the room it had.
         let layer = ui.layer_id();
@@ -540,7 +770,8 @@ fn show_html(ui: &mut Ui, markdown: &str, align: Align, width: Option<f32>, view
                 Align::Center => (full - ink.width()) / 2.0,
                 _ => full - ink.width(),
             } - inside;
-            let target = target.max(0.0);
+            // (A little in from the right edge: the text mustn't wrap on rounding.)
+            let target = if align == Align::Right { target - 2.0 } else { target }.max(0.0);
             if (target - offset).abs() > 0.5 {
                 ui.data_mut(|d| d.insert_temp(id, target));
                 ui.ctx().request_repaint();
@@ -551,6 +782,13 @@ fn show_html(ui: &mut Ui, markdown: &str, align: Align, width: Option<f32>, view
     let rect = Rect::from_min_max(Pos2::new(room.min.x, used.min.y), Pos2::new(room.min.x + full.max(used.width()), used.max.y));
     ui.advance_cursor_after_rect(rect);
     rect
+}
+
+/// An HTML block's Markdown, `align`ed in the column.
+fn show_html(ui: &mut Ui, markdown: &str, align: Align, viewer: impl Fn() -> CommonMarkViewer<'static>, cache: &mut CommonMarkCache) -> Rect {
+    aligned(ui, align, |ui| {
+        viewer().show(ui, cache, markdown);
+    })
 }
 
 /// A `<details>`' summary: a chevron (as the tree views') and the text, a click
@@ -854,16 +1092,29 @@ impl Previews {
                         }
                         Body::Markdown(text) => {
                             let from = next_shape(ui);
-                            let rect = ui.push_id(i, |ui| viewer().show(ui, &mut doc.cache, text)).response.rect;
+                            let rect = ui
+                                .push_id(i, |ui| match block.align {
+                                    Align::Left => viewer().show(ui, &mut doc.cache, text).response.rect,
+                                    wrapper => aligned(ui, wrapper, |ui| {
+                                        viewer().show(ui, &mut doc.cache, text);
+                                    }),
+                                })
+                                .inner;
                             restyle_copy_buttons(ui, icons, chrome, (win, i), from);
                             rect
                         }
-                        Body::Table { align, rows } => {
-                            ui.push_id(i, |ui| show_table(ui, viewer, &mut doc.cache, align, rows)).inner
-                        }
-                        Body::Html { light, dark: dark_md, align, width } => {
+                        Body::Table { align, rows, header } => ui
+                            .push_id(i, |ui| match block.align {
+                                Align::Left => show_table(ui, viewer, &mut doc.cache, align, rows, *header),
+                                wrapper => aligned(ui, wrapper, |ui| {
+                                    show_table(ui, viewer, &mut doc.cache, align, rows, *header);
+                                }),
+                            })
+                            .inner,
+                        Body::Html { light, dark: dark_md, align } => {
                             let md = if dark { dark_md } else { light };
-                            ui.push_id(i, |ui| show_html(ui, md, *align, *width, viewer, &mut doc.cache)).inner
+                            let align = if *align == Align::Left { block.align } else { *align };
+                            ui.push_id(i, |ui| show_html(ui, md, align, viewer, &mut doc.cache)).inner
                         }
                         Body::Summary { text, .. } => {
                             let (rect, clicked) = ui.push_id(i, |ui| show_summary(ui, text, doc.open[i], viewer, &mut doc.cache)).inner;
@@ -1229,7 +1480,7 @@ mod tests {
         let md = "Intro\n\n| Name | `a\\|b` | Right |\n|---|:-:|--:|\n| - not a list | **bold** [d] | 1. |\n| x |\n\n[d]: https://example.com\n";
         let b = blocks(md);
         assert_eq!(b[1].lines, 3..7);
-        let Body::Table { align, rows } = &b[1].body else { panic!("{:?}", b[1].body) };
+        let Body::Table { align, rows, .. } = &b[1].body else { panic!("{:?}", b[1].body) };
         assert_eq!(align, &[Alignment::None, Alignment::Center, Alignment::Right]);
         let refs = "\n[d]: https://example.com";
         let cell = |r: usize, c: usize| rows[r][c].strip_suffix(refs).unwrap_or_else(|| panic!("{}", rows[r][c]));
@@ -1258,7 +1509,7 @@ mod tests {
     fn a_table_wraps_in_its_room() {
         use crate::style::tests::themes;
         let md = "| Option | Meaning | Default |\n|---|---|--:|\n| `scrollbar` | Whether a window has a scroll bar: shown while it scrolls and on approach, always, or never | auto |\n| **tabs** | The tab pages' look, see https://example.com/a/very/long/link/that/has/no/spaces/at/all/and/must/break and [the notes](NOTES.md) | wide |\n";
-        let Body::Table { align, rows } = blocks(md).remove(0).body else { panic!() };
+        let Body::Table { align, rows, .. } = blocks(md).remove(0).body else { panic!() };
         let mut results = egui_kittest::SnapshotResults::new();
         for (name, chrome, theme) in themes() {
             let (mut cache, placed) = (CommonMarkCache::default(), std::cell::Cell::new(Rect::NOTHING));
@@ -1272,7 +1523,7 @@ mod tests {
                     egui::Frame::new().fill(theme.bg).show(ui, |ui| {
                         ui.set_min_size(ui.available_size());
                         crate::lsp_popups::LspPopups::style_popup_ui(ui, &theme);
-                        placed.set(show_table(ui, CommonMarkViewer::new, &mut cache, &align, &rows));
+                        placed.set(show_table(ui, CommonMarkViewer::new, &mut cache, &align, &rows, true));
                     });
                 });
             h.run();
@@ -1481,9 +1732,9 @@ mod tests {
         let md = "<p align=\"center\"><picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"d.png\"><img src=\"l.png\" width=\"96\"></picture></p>\n\nText\n\n<!-- only a comment -->\n\n<h2 align=\"center\">Title</h2>\n";
         let b = blocks(md);
         assert_eq!(b.len(), 3, "{b:?}");
-        assert_eq!(b[0].body, Body::Html { light: "![](l.png)".into(), dark: "![](d.png)".into(), align: Align::Center, width: Some(96.0) });
+        assert_eq!(b[0].body, Body::Html { light: "![](l.png#eshvi-size=96x)".into(), dark: "![](d.png#eshvi-size=96x)".into(), align: Align::Center });
         assert_eq!(b[0].lines, 1..2);
-        assert_eq!(b[2].body, Body::Html { light: "## Title".into(), dark: "## Title".into(), align: Align::Center, width: None });
+        assert_eq!(b[2].body, Body::Html { light: "## Title".into(), dark: "## Title".into(), align: Align::Center });
         assert_eq!(b[2].lines, 7..8);
     }
 
@@ -1516,6 +1767,11 @@ mod tests {
 
     /// Text drawn by `Previews::show` of `md` (a click at `press` first, if any).
     fn drawn_texts(md: &str, press: Option<Pos2>) -> Vec<String> {
+        drawn(md, press).into_iter().map(|(t, _)| t).collect()
+    }
+
+    /// Text drawn by `Previews::show` of `md` and where it went (a click at `press` first, if any).
+    fn drawn(md: &str, press: Option<Pos2>) -> Vec<(String, Rect)> {
         let mut previews = Previews::default();
         previews.set_wins(vec![PreviewWin { win: 1, buf: 7, line: 1, side: false, path: "/x/h.md".into(), search: None }]);
         previews.set_text(7, md);
@@ -1541,7 +1797,195 @@ mod tests {
             }
             h.run();
         }
-        h.output().shapes.iter().filter_map(|c| if let egui::Shape::Text(t) = &c.shape { Some(t.galley.text().to_owned()) } else { None }).collect()
+        h.output().shapes.iter().filter_map(|c| if let egui::Shape::Text(t) = &c.shape { Some((t.galley.text().to_owned(), t.visual_bounding_rect())) } else { None }).collect()
+    }
+
+    /// Where the text `s` was drawn.
+    fn at(texts: &[(String, Rect)], s: &str) -> Rect {
+        texts.iter().find(|(t, _)| t.contains(s)).unwrap_or_else(|| panic!("no {s:?} in {texts:?}")).1
+    }
+
+    #[test]
+    fn an_html_table_is_a_table_body() {
+        let md = "Before\n\n<table>\n<thead><tr><th>Key</th><th align=\"right\">Action</th></tr></thead>\n<tbody>\n<tr><td colspan=\"2\">**wide** <kbd>K</kbd></td></tr>\n<tr><td>b</td><td>two<br>lines</td></tr>\n</tbody>\n</table>\n\nAfter\n";
+        let b = blocks(md);
+        assert_eq!(b.len(), 3, "{b:?}");
+        let Body::Table { align, rows, header } = &b[1].body else { panic!("{:?}", b[1].body) };
+        assert!(*header);
+        assert_eq!(align, &[Alignment::None, Alignment::Right]);
+        assert_eq!(rows, &[vec!["Key", "Action"], vec!["**wide** `K`"], vec!["b", "two lines"]]);
+        assert_eq!(b[1].lines, 3..10);
+        assert_eq!(b[2].lines, 11..12);
+        // In a centered wrapper, and in a `<details>`: still the table, and the wrapper centers it.
+        let b = blocks("<div align=\"center\">\n<table><tr><td>a</td></tr></table>\n</div>\n");
+        assert_eq!(b.len(), 1, "{b:?}");
+        assert!(matches!(&b[0].body, Body::Table { header: false, rows, .. } if rows == &[vec!["a"]]));
+        assert_eq!(b[0].align, Align::Center);
+        let b = blocks("<details><summary>S</summary>\n<table><tr><th>h</th></tr><tr><td>c</td></tr></table>\n</details>\nafter\n");
+        let what: Vec<&str> = b.iter().map(|b| match &b.body { Body::Summary { .. } => "summary", Body::Table { header: true, .. } => "table", Body::Markdown(_) | Body::Html { .. } => "text", _ => "other" }).collect();
+        assert_eq!(what, ["summary", "table", "text"], "{b:?}");
+        assert_eq!(b[1].fold, Some(0));
+        assert_eq!(b[2].fold, None);
+        // A table cut short, or with nothing in it.
+        let b = blocks("<table>\n<tr><td>open\n");
+        assert!(matches!(&b[0].body, Body::Table { rows, .. } if rows == &[vec!["open"]]), "{b:?}");
+        assert!(blocks("<table></table>\n").is_empty());
+    }
+
+    #[test]
+    fn a_wrapper_split_by_blank_lines_aligns_what_is_between() {
+        let al = |md: &str| blocks(md).iter().map(|b| b.align).collect::<Vec<_>>();
+        let md = "Before\n\n<div align=\"center\">\n\n# Title\n\nSome *text*\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n</div>\n\nAfter\n";
+        assert_eq!(al(md), [Align::Left, Align::Center, Align::Center, Align::Center, Align::Left]);
+        let b = blocks(md);
+        assert!(matches!(&b[3].body, Body::Table { .. }), "{b:?}");
+        // The other tags, and right.
+        assert_eq!(al("<p align=right>\n\ntext\n\n</p>\n\nout\n"), [Align::Right, Align::Left]);
+        assert_eq!(al("<center>\n\ntext\n\n</center>\n\nout\n"), [Align::Center, Align::Left]);
+        // The innermost that says wins; one that says nothing is as the one around it.
+        let nested = "<div align=\"center\">\n\none\n\n<div align=\"right\">\n\ntwo\n\n</div>\n\nthree\n\n<div>\n\nfour\n\n</div>\n\n</div>\n\nfive\n";
+        assert_eq!(al(nested), [Align::Center, Align::Right, Align::Center, Align::Center, Align::Left]);
+        // Not closed: to the end of the document. A `<p>` not closed ends with its HTML.
+        assert_eq!(al("a\n\n<div align=center>\n\nb\n\nc\n"), [Align::Left, Align::Center, Align::Center]);
+        assert_eq!(al("a\n\n<p align=center>\ntext\n\nb\n"), [Align::Left, Align::Center, Align::Left]);
+        // An end with no start does nothing.
+        assert_eq!(al("a\n\n</div>\n\nb\n"), [Align::Left, Align::Left]);
+        // One in one HTML block is as it was: the block's own.
+        let b = blocks("<p align=\"center\">x</p>\n\ny\n");
+        assert!(matches!(&b[0].body, Body::Html { align: Align::Center, .. }) && b[0].align == Align::Left && b[1].align == Align::Left, "{b:?}");
+        // The HTML inside the wrapper's own block is aligned by it too.
+        let b = blocks("<div align=\"center\">\n<img src=\"a.png\">\n\ntext\n\n</div>\n");
+        assert_eq!(b.iter().map(|b| b.align).collect::<Vec<_>>(), [Align::Center, Align::Center], "{b:?}");
+    }
+
+    #[test]
+    fn html_in_a_list_item_or_a_quote_is_converted_and_stays_nested() {
+        let md = "- one\n\n  <p>Some <b>bold</b> and <kbd>K</kbd></p>\n\n  tail text\n- two\n\nAfter\n";
+        let b = blocks(md);
+        let what: Vec<String> = b.iter().map(|b| match &b.body { Body::Markdown(t) => format!("md {}", t.trim()), Body::Html { light, .. } => format!("html {light}"), o => format!("{o:?}") }).collect();
+        assert_eq!(what, ["md - one", "html Some **bold** and `K`", "md tail text", "md - two", "md After"], "{b:?}");
+        assert_eq!(b.iter().map(|b| b.nest.0.clone()).collect::<Vec<_>>(), [vec![], vec![false], vec![false], vec![], vec![]]);
+        // In a quote: its `>` marks off the lines, and the block is in the quote.
+        let md = "> Quote\n>\n> <div align=\"center\">\n> <h3>Head</h3>\n> <img src=\"a.png\" width=\"50\">\n> </div>\n>\n> more\n";
+        let b = blocks(md);
+        assert_eq!(b.len(), 3, "{b:?}");
+        assert_eq!(b[1].body, Body::Html { light: "### Head\n\n![](a.png#eshvi-size=50x)".into(), dark: "### Head\n\n![](a.png#eshvi-size=50x)".into(), align: Align::Center });
+        assert_eq!(b[1].nest, Nest(vec![true]));
+        assert_eq!(b[1].lines, 3..7);
+        assert!(matches!(&b[2].body, Body::Markdown(t) if t.contains("more")), "{b:?}");
+        // A comment alone in a list item draws nothing; a bullet on the block's own line keeps its text.
+        let b = blocks("- a\n\n  <!-- hidden -->\n\n  b\n");
+        assert!(b.iter().all(|b| !format!("{:?}", b.body).contains("hidden")), "{b:?}");
+    }
+
+    #[test]
+    fn an_html_table_draws_its_cells() {
+        let texts = drawn_texts("<table>\n<tr><th>Head</th><th>Other</th></tr>\n<tr><td>**cell** one</td><td>two</td></tr>\n</table>\n", None);
+        let has = |s: &str| texts.iter().any(|t| t.contains(s));
+        assert!(has("Head") && has("Other") && has("cell") && has("two") && !texts.iter().any(|t| t.contains("<t") || t.contains("**")), "{texts:?}");
+    }
+
+    #[test]
+    fn markdown_between_a_split_wrapper_is_drawn_centered() {
+        let left = drawn("Plain words\n", None);
+        let centered = drawn("<div align=\"center\">\n\nPlain words\n\n</div>\n", None);
+        let (l, c) = (at(&left, "Plain words"), at(&centered, "Plain words"));
+        assert!((c.center().x - 200.0).abs() < 8.0, "{c:?}");
+        assert!(c.min.x > l.min.x + 40.0, "{l:?} {c:?}");
+        let right = drawn("<div align=\"right\">\n\nPlain words\n\n</div>\n", None);
+        assert!(at(&right, "Plain words").min.x > c.min.x + 40.0, "{right:?}");
+        // After the wrapper's end it is at the left again.
+        let after = drawn("<div align=\"center\">\n\nin\n\n</div>\n\nPlain words\n", None);
+        assert!((at(&after, "Plain words").min.x - l.min.x).abs() < 1.0, "{after:?}");
+    }
+
+    #[test]
+    fn html_in_a_list_item_is_not_drawn_as_tags() {
+        let texts = drawn_texts("- one\n\n  <p>Some <b>bold</b> words</p>\n\n- two\n", None);
+        assert!(texts.iter().any(|t| t.contains("Some")) && !texts.iter().any(|t| t.contains('<')), "{texts:?}");
+    }
+
+    /// A PNG of `w` by `h` pixels in a new folder.
+    fn png_file(w: u32, h: u32) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("eshvi-img-size {} {w}x{h}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.png");
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(&path).unwrap()), w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(&vec![200u8; (w * h * 4) as usize]).unwrap();
+        (dir, path)
+    }
+
+    /// The size an image at `uri` is shown at, once loaded.
+    fn loaded_size(ctx: &egui::Context, uri: &str) -> Option<Vec2> {
+        for _ in 0..200 {
+            if let Ok(egui::load::TexturePoll::Ready { texture }) = ctx.try_load_texture(uri, egui::TextureOptions::default(), egui::load::SizeHint::default()) {
+                return Some(texture.size);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        None
+    }
+
+    #[test]
+    fn an_image_is_drawn_at_the_size_its_address_asks_for() {
+        let (dir, path) = png_file(80, 40);
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        ctx.add_bytes_loader(std::sync::Arc::new(ImageFileGuard));
+        ctx.add_image_loader(std::sync::Arc::new(ImageSizer::default()));
+        let uri = format!("file://{}", path.display());
+        // The image as it is, then by width, by height, by both, and bigger than itself.
+        assert_eq!(loaded_size(&ctx, &uri), Some(Vec2::new(80.0, 40.0)));
+        assert_eq!(loaded_size(&ctx, &format!("{uri}#eshvi-size=20x")), Some(Vec2::new(20.0, 10.0)));
+        assert_eq!(loaded_size(&ctx, &format!("{uri}#eshvi-size=x10")), Some(Vec2::new(20.0, 10.0)));
+        assert_eq!(loaded_size(&ctx, &format!("{uri}#eshvi-size=30x30")), Some(Vec2::new(30.0, 30.0)));
+        assert_eq!(loaded_size(&ctx, &format!("{uri}#eshvi-size=160x")), Some(Vec2::new(160.0, 80.0)));
+        // One that can't be loaded is an error as before.
+        assert!(loaded_size(&ctx, &format!("file://{}/none.png#eshvi-size=20x", dir.display())).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_img_with_a_width_among_text_is_that_wide_in_the_preview() {
+        let (dir, path) = png_file(80, 40);
+        let md = format!("Text <img src=\"file://{}\" width=\"30\"> more\n", path.display());
+        let mut previews = Previews::default();
+        previews.set_wins(vec![PreviewWin { win: 1, buf: 7, line: 1, side: false, path: "/x/h.md".into(), search: None }]);
+        previews.set_text(7, &md);
+        let chrome = Chrome::new(Color32::from_rgb(0x28, 0x2c, 0x34), Color32::from_rgb(0xab, 0xb2, 0xbf), Color32::from_rgb(0x4f, 0xa6, 0xed));
+        let mut icons = IconTextures::default();
+        let mut fonts: Option<GridFonts> = None;
+        let mut h = egui_kittest::Harness::builder().with_size(Vec2::new(400.0, 300.0)).with_accessibility_check(false).build_ui_state(
+            move |ui, p: &mut Previews| {
+                let ctx = ui.ctx().clone();
+                if !ctx.is_loader_installed("eshvi::ImageSizer") {
+                    egui_extras::install_image_loaders(&ctx);
+                    ctx.add_bytes_loader(std::sync::Arc::new(ImageFileGuard));
+                    ctx.add_image_loader(std::sync::Arc::new(ImageSizer::default()));
+                }
+                let f = fonts.get_or_insert_with(|| crate::fonts::install(&ctx, &crate::fonts::FontSpec::default_with_size(13.0), None, None, None, None));
+                if f.is_live(&ctx) {
+                    p.show(ui, 1, None, f, Color32::WHITE, true, &chrome, &mut icons);
+                }
+            },
+            previews,
+        );
+        let mut width = None;
+        for _ in 0..200 {
+            h.run();
+            width = h.output().shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Rect(r) if r.brush.is_some() => Some(r.rect.width()),
+                _ => None,
+            });
+            if width.is_some_and(|w| (w - 30.0).abs() < 1.0) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(width.is_some_and(|w| (w - 30.0).abs() < 1.0), "{width:?}");
     }
 
     #[test]

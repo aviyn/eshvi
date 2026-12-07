@@ -118,6 +118,8 @@ fn main() -> anyhow::Result<()> {
             cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
             // Images in Markdown previews (local files and https).
             egui_extras::install_image_loaders(&cc.egui_ctx);
+            // (After theirs, so asked first: an `<img width>` is drawn at its size.)
+            cc.egui_ctx.add_image_loader(std::sync::Arc::new(preview::ImageSizer::default()));
             // (Ahead of its file loader: regular files of a sane size only.)
             cc.egui_ctx.add_bytes_loader(std::sync::Arc::new(preview::ImageFileGuard));
             // (After the guard, so first: it takes https and `[preview] web_images` switches it.)

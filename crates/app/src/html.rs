@@ -228,6 +228,56 @@ fn entity(s: &str) -> Option<(char, usize)> {
     Some((c, semi + 1))
 }
 
+/// The alignment a tag asks for (`align=`, `<center>`, `text-align` in `style`), if it does.
+pub fn align_of(name: &str, attrs: &[(String, String)]) -> Option<Align> {
+    let style: String = attr(attrs, "style").unwrap_or("").to_ascii_lowercase().split_whitespace().collect();
+    let word = attr(attrs, "align").map(str::to_ascii_lowercase).unwrap_or_else(|| {
+        if name == "center" || style.contains("text-align:center") {
+            "center".into()
+        } else if style.contains("text-align:right") {
+            "right".into()
+        } else if style.contains("text-align:left") {
+            "left".into()
+        } else {
+            String::new()
+        }
+    });
+    match word.trim() {
+        "center" | "middle" => Some(Align::Center),
+        "right" => Some(Align::Right),
+        "left" => Some(Align::Left),
+        _ => None,
+    }
+}
+
+/// What an image's address ends with to give its size (HTML `width` and `height` in
+/// pixels). egui_commonmark draws an image at its own size and has no way to pass
+/// another, so the size travels in the address (`preview::ImageSizer` reads it).
+pub const SIZE_MARK: &str = "eshvi-size=";
+
+/// `src` with the size `width` and `height` ask for, if either is a number of pixels.
+fn sized(src: &str, width: Option<&str>, height: Option<&str>) -> String {
+    let px = |v: Option<&str>| v.and_then(|v| v.trim().trim_end_matches("px").trim().parse::<f32>().ok()).filter(|v| v.is_finite() && *v >= 8.0 && *v <= 10_000.0);
+    let (w, h) = (px(width), px(height));
+    if w.is_none() && h.is_none() {
+        return src.to_owned();
+    }
+    let part = |v: Option<f32>| v.map_or(String::new(), |v| format!("{}", v.round() as u32));
+    let join = if src.contains('#') { '&' } else { '#' };
+    format!("{src}{join}{SIZE_MARK}{}x{}", part(w), part(h))
+}
+
+/// The width and height an image is asked to be, either missing.
+pub type ImageSize = (Option<f32>, Option<f32>);
+
+/// `uri` without a size from `sized`, and the size: width and height, either missing.
+pub fn unsized_uri(uri: &str) -> (&str, Option<ImageSize>) {
+    let Some(at) = uri.rfind(SIZE_MARK) else { return (uri, None) };
+    let Some(base) = uri[..at].strip_suffix(['#', '&']) else { return (uri, None) };
+    let Some((w, h)) = uri[at + SIZE_MARK.len()..].split_once('x') else { return (uri, None) };
+    (base, Some((w.parse().ok(), h.parse().ok())))
+}
+
 /// Tags that open and close around text: matched pairs only are rewritten.
 const PAIRED: [&str; 10] = ["a", "b", "strong", "i", "em", "code", "kbd", "s", "del", "strike"];
 /// Dropped with what is in them.
@@ -239,9 +289,6 @@ pub struct Converted {
     pub markdown: String,
     /// From the first wrapper with an alignment.
     pub align: Align,
-    /// The `width` of its image, if it has just one and says it: the room
-    /// the block gets, so the image is scaled down to it.
-    pub width: Option<f32>,
 }
 
 /// `src` (HTML) as Markdown, its `<picture>`s showing their `dark` or light source.
@@ -309,8 +356,6 @@ struct Frame {
 struct Conv {
     out: String,
     align: Align,
-    width: Option<f32>,
-    images: usize,
     dark: bool,
     cell: bool,
     /// Nothing but the mark just opened is before: a space is not kept.
@@ -343,7 +388,7 @@ fn convert(toks: &[Token], dark: bool, cell: bool) -> Converted {
     for (k, t) in toks.iter().enumerate() {
         c.token(&t.tok, paired[k]);
     }
-    Converted { markdown: c.out, align: c.align, width: if c.images == 1 { c.width } else { None } }
+    Converted { markdown: c.out, align: c.align }
 }
 
 impl Conv {
@@ -520,24 +565,9 @@ impl Conv {
     }
 
     fn align_from(&mut self, name: &str, attrs: &[(String, String)]) {
-        if self.align != Align::Left {
-            return;
+        if self.align == Align::Left {
+            self.align = align_of(name, attrs).unwrap_or_default();
         }
-        let style: String = attr(attrs, "style").unwrap_or("").to_ascii_lowercase().split_whitespace().collect();
-        let word = attr(attrs, "align").map(str::to_ascii_lowercase).unwrap_or_else(|| {
-            if name == "center" || style.contains("text-align:center") {
-                "center".into()
-            } else if style.contains("text-align:right") {
-                "right".into()
-            } else {
-                String::new()
-            }
-        });
-        self.align = match word.trim() {
-            "center" | "middle" => Align::Center,
-            "right" => Align::Right,
-            _ => Align::Left,
-        };
     }
 
     fn image(&mut self, attrs: &[(String, String)]) {
@@ -546,12 +576,9 @@ impl Conv {
         let Some(src) = chosen.or(src) else { return };
         let alt: String = attr(attrs, "alt").unwrap_or("").chars().map(|c| if c.is_whitespace() { ' ' } else { c }).collect();
         let alt = alt.replace('\\', "\\\\").replace('[', "\\[").replace(']', "\\]");
+        let src = sized(&src, attr(attrs, "width"), attr(attrs, "height"));
         self.out.push_str(&format!("![{alt}]({})", destination(&src)));
         self.fresh = false;
-        self.images += 1;
-        if self.images == 1 {
-            self.width = attr(attrs, "width").and_then(|w| w.trim().trim_end_matches("px").trim().parse::<f32>().ok()).filter(|w| w.is_finite() && *w >= 8.0);
-        }
     }
 
     /// Text as HTML shows it (runs of white space are one space), made safe
@@ -639,6 +666,117 @@ fn destination(url: &str) -> String {
     if url.contains([' ', '(', ')']) { format!("<{url}>") } else { url }
 }
 
+/// A `<table>` as the preview draws tables: each row's cells as Markdown (one line each),
+/// the columns' alignment, and whether the first row is a header (it is in `<thead>` or
+/// all `<th>`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Table {
+    pub align: Vec<Align>,
+    pub rows: Vec<Vec<String>>,
+    pub header: bool,
+}
+
+/// Tags that make a cell's content blocks of HTML, to be converted as such (else it is
+/// Markdown with inline HTML in it).
+const BLOCK_TAGS: [&str; 15] = ["p", "div", "center", "ul", "ol", "li", "h1", "h2", "h3", "h4", "h5", "h6", "table", "blockquote", "pre"];
+
+/// A cell's Markdown with the inline HTML in it rewritten. (A cell that starts with a tag
+/// would be a block of HTML on its own: a zero-width space in front makes it text.)
+fn inline(src: &str) -> String {
+    const LEAD: char = '\u{200b}';
+    let lead = format!("{LEAD}{src}");
+    let done = rewrite_inline(&lead, true).unwrap_or(lead);
+    done.strip_prefix(LEAD).unwrap_or(&done).to_owned()
+}
+
+/// A cell's content as one line of Markdown.
+fn cell(src: &str) -> String {
+    let blocky = tokenize(src).iter().any(|t| matches!(&t.tok, Tok::Open { name, .. } if BLOCK_TAGS.contains(&name.as_str())));
+    let md = if blocky { to_markdown(src, false).markdown } else { inline(src) };
+    md.replace("\\\n", " ").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The table `src` holds (from its `<table>` on; what follows its `</table>` is not read).
+/// A row with fewer cells than another is left so; `colspan` and `rowspan` are not read;
+/// a table inside a cell is flattened into the cell's text; text outside the cells is
+/// dropped. A table with no cells is `None`.
+pub fn table(src: &str) -> Option<Table> {
+    let toks = tokenize(src);
+    let mut t = Table::default();
+    let (mut depth, mut thead) = (0usize, false);
+    // Whether each row is a header, the row being read, and the cell being read: where
+    // its content starts and its alignment.
+    let mut heads: Vec<bool> = Vec::new();
+    let mut row: Option<(bool, Vec<String>)> = None;
+    let mut open: Option<(usize, Option<Align>)> = None;
+    let mut all_th = true;
+    let mut stop = src.len();
+    let end_cell = |t: &mut Table, thead: bool, row: &mut Option<(bool, Vec<String>)>, open: &mut Option<(usize, Option<Align>)>, to: usize| {
+        if let Some((from, align)) = open.take() {
+            let (_, cells) = row.get_or_insert_with(|| (thead, Vec::new()));
+            let column = cells.len();
+            cells.push(cell(&src[from..to.max(from)]));
+            if t.align.len() <= column {
+                t.align.resize(column + 1, Align::Left);
+                t.align[column] = align.unwrap_or_default();
+            } else if let Some(a) = align.filter(|_| t.align[column] == Align::Left) {
+                t.align[column] = a;
+            }
+        }
+    };
+    let end_row = |t: &mut Table, heads: &mut Vec<bool>, row: &mut Option<(bool, Vec<String>)>, all_th: &mut bool| {
+        if let Some((head, cells)) = row.take() {
+            if !cells.is_empty() {
+                heads.push(head || *all_th);
+                t.rows.push(cells);
+            }
+        }
+        *all_th = true;
+    };
+    for tok in &toks {
+        let name = tok.name();
+        match (&tok.tok, name) {
+            (Tok::Open { .. }, Some("table")) => {
+                depth += 1;
+                continue;
+            }
+            (Tok::Close(_), Some("table")) => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    stop = tok.range.start;
+                    break;
+                }
+                continue;
+            }
+            _ if depth != 1 => continue,
+            (Tok::Open { .. }, Some("thead")) => thead = true,
+            (Tok::Close(_), Some("thead")) => {
+                end_cell(&mut t, thead, &mut row, &mut open, tok.range.start);
+                end_row(&mut t, &mut heads, &mut row, &mut all_th);
+                thead = false;
+            }
+            (Tok::Open { .. }, Some("tr")) | (Tok::Close(_), Some("tr")) => {
+                end_cell(&mut t, thead, &mut row, &mut open, tok.range.start);
+                end_row(&mut t, &mut heads, &mut row, &mut all_th);
+                if matches!(tok.tok, Tok::Open { .. }) {
+                    row = Some((thead, Vec::new()));
+                }
+            }
+            (Tok::Open { attrs, .. }, Some(n @ ("td" | "th"))) => {
+                end_cell(&mut t, thead, &mut row, &mut open, tok.range.start);
+                all_th &= n == "th";
+                open = Some((tok.range.end, align_of(n, attrs)));
+            }
+            (Tok::Close(_), Some("td" | "th")) => end_cell(&mut t, thead, &mut row, &mut open, tok.range.start),
+            _ => {}
+        }
+    }
+    end_cell(&mut t, thead, &mut row, &mut open, stop);
+    end_row(&mut t, &mut heads, &mut row, &mut all_th);
+    t.header = heads.first().copied().unwrap_or(false);
+    (!t.rows.is_empty()).then_some(t)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -711,14 +849,62 @@ mod tests {
     }
 
     #[test]
-    fn images_keep_their_alt_and_width() {
-        let c = to_markdown("<img src=\"https://x/a b.png\" alt=\"a [b]\" width=\"96\">", false);
-        assert_eq!(c.markdown, "![a \\[b\\]](<https://x/a b.png>)");
-        assert_eq!(c.width, Some(96.0));
-        // Two images: no one width for the block.
-        assert_eq!(to_markdown("<img src=a.png width=10><img src=b.png width=10>", false).width, None);
-        assert_eq!(to_markdown("<img src=a.png width=50%>", false).width, None);
+    fn images_keep_their_alt_and_say_their_size() {
+        assert_eq!(md("<img src=\"https://x/a b.png\" alt=\"a [b]\" width=\"96\">"), "![a \\[b\\]](<https://x/a b.png#eshvi-size=96x>)");
+        assert_eq!(md("<img src=a.png height=40px>"), "![](a.png#eshvi-size=x40)");
+        assert_eq!(md("<img src=a.png width=10 height=20>"), "![](a.png#eshvi-size=10x20)");
+        // Any image of several has its own size; a size too small, in percent or not a number is none.
+        assert_eq!(md("<img src=a.png width=10><img src=b.png width=300>"), "![](a.png#eshvi-size=10x)![](b.png#eshvi-size=300x)");
+        assert_eq!(md("<img src=a.png width=50%><img src=b.png width=2 height=x>"), "![](a.png)![](b.png)");
+        // An address with a fragment of its own keeps it.
+        assert_eq!(md("<img src=\"a.svg#x\" width=50>"), "![](a.svg#x&eshvi-size=50x)");
+        assert_eq!(rewrite_inline("text <img src=a.png width=64> text", false).unwrap(), "text ![](a.png#eshvi-size=64x) text");
+        assert_eq!(unsized_uri("file:///a.png#eshvi-size=96x"), ("file:///a.png", Some((Some(96.0), None))));
+        assert_eq!(unsized_uri("a.svg#x&eshvi-size=x40"), ("a.svg#x", Some((None, Some(40.0)))));
+        assert_eq!(unsized_uri("a.png#eshvi-size=bad"), ("a.png#eshvi-size=bad", None));
+        assert_eq!(unsized_uri("a.png"), ("a.png", None));
         assert_eq!(md("<img alt=x>"), "");
+    }
+
+    #[test]
+    fn a_table_has_its_header_rows_cells_and_alignment() {
+        let t = table("<table><thead><tr><th>Name</th><th align=\"right\">Qty</th></tr></thead><tbody><tr><td>*a* <b>b</b></td><td align=center>1</td></tr><tr><td>c<br>d</td><td style=\"text-align: right\">2 &amp; 3</td></tr></tbody></table>").unwrap();
+        assert!(t.header);
+        assert_eq!(t.rows, [vec!["Name", "Qty"], vec!["*a* **b**", "1"], vec!["c d", "2 &amp; 3"]]);
+        // The first cell in a column that says decides.
+        assert_eq!(t.align, [Align::Left, Align::Right]);
+        let t = table("<table><tr><td align=center>x</td></tr><tr><td align=right>y</td></tr></table>").unwrap();
+        assert!(!t.header);
+        assert_eq!(t.align, [Align::Center]);
+        // A row of `<th>` is a header without a `<thead>`.
+        assert!(table("<table><tr><th>a</th></tr><tr><td>b</td></tr></table>").unwrap().header);
+        assert!(!table("<table><tr><td>a</td></tr><tr><th>b</th></tr></table>").unwrap().header);
+    }
+
+    #[test]
+    fn a_table_cell_may_be_markdown_html_or_blocks() {
+        let t = table("<table><tr><td>`<b>code</b>` and <kbd>K</kbd></td><td><p>one</p><p>two</p></td><td><ul><li>a</li><li>b</li></ul></td><td><img src=l.png width=20></td></tr></table>").unwrap();
+        assert_eq!(t.rows[0], ["`<b>code</b>` and `K`", "one two", "- a - b", "![](l.png#eshvi-size=20x)"]);
+        // A table in a cell is its text.
+        let t = table("<table><tr><td><table><tr><td>in</td></tr></table></td><td>out</td></tr></table>").unwrap();
+        assert_eq!(t.rows, [vec!["in", "out"]]);
+    }
+
+    #[test]
+    fn malformed_tables_still_make_rows() {
+        // colspan is not read; cells and rows not closed end at the next one.
+        let t = table("<table><tr><td colspan=2>wide<td>b<tr><td>c<td>d<td>e</table>").unwrap();
+        assert_eq!(t.rows, [vec!["wide", "b"], vec!["c", "d", "e"]]);
+        // Not closed at all; text between rows is dropped; cells outside a row make one.
+        let t = table("<table>stray<tr>x<td>a</td></tr>more<td>b").unwrap();
+        assert_eq!(t.rows, [vec!["a"], vec!["b"]]);
+        assert_eq!(table("<table></table>"), None);
+        assert_eq!(table("<table><tr></tr><tr><td></td></tr></table>").unwrap().rows, [vec![""]]);
+        // Stops at its own end.
+        assert_eq!(table("<table><tr><td>a</td></tr></table><td>after</td>").unwrap().rows, [vec!["a"]]);
+        for s in ["<table", "<table><tr", "</table>", "<td>x</td>", "<table><thead>", "<table></tr></td></th></thead>"] {
+            let _ = table(s);
+        }
     }
 
     #[test]
