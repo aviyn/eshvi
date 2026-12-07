@@ -202,6 +202,15 @@ impl VimApp {
                 .into_iter()
                 .map(|p| RpcValue::from(p.to_string_lossy().as_ref()))
                 .collect();
+                // One at a time: Neovim's answer doesn't say which it is for, so a second
+                // one would take the first's (run unchecked, the first lost).
+                if self.diff_pending.is_some() {
+                    self.editor.push_message("wmsg", "A discard is still waiting for Neovim: try again when it is done");
+                    if let Some(d) = &mut self.diff {
+                        d.cancel_edit();
+                    }
+                    return;
+                }
                 self.diff_pending = Some(edit);
                 self.bridge.send(UiCommand::Lua { code: "return Eshvi.diff_guard(...)".into(), args: vec![RpcValue::Array(paths)] });
             }
