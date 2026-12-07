@@ -102,6 +102,8 @@ fn main() -> anyhow::Result<()> {
             cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
             // Images in Markdown previews (local files only).
             egui_extras::install_image_loaders(&cc.egui_ctx);
+            // (Ahead of its file loader: regular files of a sane size only.)
+            cc.egui_ctx.add_bytes_loader(std::sync::Arc::new(preview::ImageFileGuard));
             Ok(Box::new(app::VimApp::new(cc, opts)?))
         }),
     )
