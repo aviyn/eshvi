@@ -158,8 +158,39 @@ pub fn keeps_ctrl_hjkl(foreground: Option<&str>, keep: &[String]) -> bool {
     keep.iter().any(|k| k == name)
 }
 
+/// What a question from Neovim does to the keyboard, given whether Neovim `asks` now, who
+/// has the keyboard, and who had it when the question came (`back`). Returns the focus
+/// to move to, if any, and the new `back`. The question takes the keyboard for the
+/// editor and remembers who had it; once answered, that one gets it back, unless the
+/// keyboard was moved meanwhile.
+pub fn lend_to_prompt(asks: bool, focus: Focus, back: Option<Focus>) -> (Option<Focus>, Option<Focus>) {
+    match back {
+        None if asks && focus != Focus::Editor => (Some(Focus::Editor), Some(focus)),
+        Some(back) if !asks => ((focus == Focus::Editor).then_some(back), None),
+        _ => (None, back),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_question_from_neovim_borrows_the_keyboard() {
+        // The agent had it: the question takes it, and the agent gets it back.
+        let (to, back) = lend_to_prompt(true, Focus::Agent(2), None);
+        assert_eq!((to, back), (Some(Focus::Editor), Some(Focus::Agent(2))));
+        assert_eq!(lend_to_prompt(true, Focus::Editor, back), (None, back), "still asking: nothing moves");
+        assert_eq!(lend_to_prompt(false, Focus::Editor, back), (Some(Focus::Agent(2)), None));
+        // Every region, the diff view too.
+        for f in [Focus::Side, Focus::Problems, Focus::Terminal(1), Focus::Diff] {
+            assert_eq!(lend_to_prompt(true, f, None), (Some(Focus::Editor), Some(f)));
+        }
+        // The editor had it: nothing to give back.
+        assert_eq!(lend_to_prompt(true, Focus::Editor, None), (None, None));
+        assert_eq!(lend_to_prompt(false, Focus::Editor, None), (None, None));
+        // Moved by hand while asked (a click on a terminal): it stays there.
+        assert_eq!(lend_to_prompt(false, Focus::Terminal(1), Some(Focus::Agent(2))), (None, None));
+    }
+
     use super::*;
 
     const BOTH: Present = Present { side: true, panel: true, agent: false };

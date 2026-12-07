@@ -161,6 +161,9 @@ pub struct VimApp {
     diff_cmd: Option<bool>,
     /// When `:` was sent from the view: the text event of the same key press is not Neovim's again.
     diff_colon: Option<Instant>,
+    /// Neovim asked something while this had the keyboard: it gets it back once answered
+    /// (`follow_prompt`).
+    prompt_return: Option<Focus>,
     /// `[agent] font`: the agent panel's own font, if any.
     agent_font: Option<FontSpec>,
     terminal_font: Option<FontSpec>,
@@ -529,6 +532,7 @@ impl VimApp {
             diff_opened: false,
             diff_cmd: None,
             diff_colon: None,
+            prompt_return: None,
             smooth_scroll: config.smooth_scroll.unwrap_or(true),
             scroll_clock: None,
             scrollbars: crate::scrollbar::Scrollbars::new(config.scrollbar.unwrap_or_default()),
@@ -1031,6 +1035,7 @@ impl eframe::App for VimApp {
         self.tick_terminals(ctx);
         self.tick_agents(ctx);
         self.sync_focus();
+        self.follow_prompt(ctx);
         self.handle_input(ctx);
         let disk_changed = self.explorer.poll(ctx) | std::mem::take(&mut self.saved);
         if disk_changed {

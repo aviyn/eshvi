@@ -623,6 +623,38 @@ impl VimApp {
         }
     }
 
+    /// Neovim waits for an answer: a prompt (`:confirm`, a swap file, "Press ENTER") or a
+    /// command line with a prompt of its own (`input()`, `vim.ui.input`).
+    pub(super) fn neovim_asks(&self) -> bool {
+        self.editor.messages.iter().any(grid::Message::is_prompt) || self.editor.cmdline.iter().any(|c| !c.prompt.is_empty())
+    }
+
+    /// A question from Neovim takes the keyboard from whatever had it (a terminal, the agent,
+    /// the side bar, the diff view, a text field), and gives it back once answered, unless
+    /// it was moved meanwhile. (As the diff view lends it to `:`, `diff_cmd`.)
+    pub(super) fn follow_prompt(&mut self, ctx: &egui::Context) {
+        let (to, back) = crate::focus::lend_to_prompt(self.neovim_asks(), self.focus, self.prompt_return);
+        self.prompt_return = back;
+        let Some(to) = to else { return };
+        // Not `set_focus`, which would give the editor's place to the diff view.
+        self.focus = to;
+        self.explorer.focused = to == Focus::Side;
+        if to == Focus::Editor {
+            // (A text field with the keyboard, or `:EshviTermDebug`'s window, gives it up too.)
+            if let Some(d) = &mut self.term_debug {
+                d.focused = false;
+            }
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        } else {
+            // (Gone meanwhile, a panel or the view: the editor keeps it.)
+            self.sync_focus();
+        }
+    }
+
     /// The focus the panel's current view has.
     pub(super) fn panel_focus(&self) -> Focus {
         match (self.bottom.view, self.bottom.tabs.current, self.bottom.git) {
