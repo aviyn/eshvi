@@ -1185,9 +1185,15 @@ impl VimApp {
         self.show_explorer(ui);
         self.show_agent_column(ui);
         self.sync_focus();
-        self.show_tabline(ui);
+        // The agent panel maximized: it took everything right of the side bar. The editor, its
+        // tab pages and the bottom panel aren't drawn (and Neovim isn't resized); popups
+        // (the picker, messages) go by the panel's area.
+        let maximized = self.agent_maximized();
+        if !maximized {
+            self.show_tabline(ui);
+        }
         // The grid takes what the explorer panel leaves.
-        let rect = ui.available_rect_before_wrap();
+        let rect = if maximized { self.agents.rect.unwrap_or_else(|| ui.available_rect_before_wrap()) } else { ui.available_rect_before_wrap() };
         // A margin before the first column (half a cell, as between windows
         // side by side), so signs and text don't touch the panel's edge.
         let inset = Vec2::new(self.left_inset(), 0.0);
@@ -1196,7 +1202,9 @@ impl VimApp {
         self.show_fullscreen_agent_toggle(&ctx);
         self.show_quit_confirm(&ctx);
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, rgb(self.editor.default_colors.bg));
+        if !maximized {
+            painter.rect_filled(rect, 0.0, rgb(self.editor.default_colors.bg));
+        }
 
         // Switch to newly installed fonts once egui has loaded them.
         if self.pending_fonts.as_ref().is_some_and(|f| f.is_live(&ctx)) {
@@ -1222,13 +1230,15 @@ impl VimApp {
         // rest. With the status bar drawn by the GUI it stays at the window's bottom (below
         // the panel, which sits on its row); else the panel is at the bottom.
         let row = self.renderer.metrics().height;
-        let panel_h = if self.panel_enabled && self.bottom.shown { self.bottom_height(rect.height()) } else { 0.0 };
+        let panel_h = if self.panel_enabled && self.bottom.shown && !maximized { self.bottom_height(rect.height()) } else { 0.0 };
         let status_below = panel_h > 0.0 && self.statusline_gui && (self.laststatus == 3 || self.native_status());
         let panel_rect = (panel_h > 0.0).then(|| {
             let bottom = rect.max.y - if status_below { row } else { 0.0 };
             Rect::from_min_max(Pos2::new(rect.min.x, bottom - panel_h), Pos2::new(rect.max.x, bottom))
         });
-        self.sync_size(&ctx, rect.size() - inset - Vec2::new(0.0, panel_h));
+        if !maximized {
+            self.sync_size(&ctx, rect.size() - inset - Vec2::new(0.0, panel_h));
+        }
         if let Some(error) = &self.start_error {
             let color = ui.visuals().strong_text_color();
             let width = (rect.width() - 64.0).clamp(0.0, 640.0);
@@ -1255,7 +1265,8 @@ impl VimApp {
         self.show_popup_menu(&ctx);
         self.finish_file_drag(&ctx);
         self.float_offsets.clear();
-        for grid in self.editor.draw_order() {
+        let draw_order = if maximized { Vec::new() } else { self.editor.draw_order() };
+        for grid in draw_order {
             if self.editor.windows.get(&grid).is_some_and(|w| self.is_container(w) || self.is_plugin_scrollbar(w))
                 || self.popup_open.as_ref().is_some_and(|p| p.grid == grid)
             {
@@ -1328,7 +1339,7 @@ impl VimApp {
         }
         self.show_external_windows(&ctx);
         // The diff view, over the grid down to the panel (or the status bar).
-        if self.diff.is_some() {
+        if self.diff.is_some() && !maximized {
             let bottom = panel_rect.map_or_else(|| self.status_bar_top(rect, m).map_or(rect.max.y, |t| t.min(rect.max.y)), |r| r.min.y);
             self.show_diff(ui, &ctx, rect, bottom, m);
         }
@@ -1338,7 +1349,7 @@ impl VimApp {
         // The resize cursor over a separator and a little beside it (the
         // press is Neovim's).
         let hover = ctx.input(|i| i.pointer.hover_pos());
-        if let Some((icon, _)) = hover.filter(|p| !self.over_popup(&ctx, *p) && !self.over_bottom_panel(*p)).and_then(|p| self.separator_grab(p)) {
+        if let Some((icon, _)) = hover.filter(|p| !maximized && !self.over_popup(&ctx, *p) && !self.over_bottom_panel(*p)).and_then(|p| self.separator_grab(p)) {
             ctx.set_cursor_icon(icon);
         }
 
@@ -1417,7 +1428,7 @@ impl VimApp {
         ) {
             self.popup_anchor = self.editor.cursor_screen_pos();
         }
-        if picker::editor_popups_shown(self.picker.is_open(), &mut self.lsp) {
+        if !maximized && picker::editor_popups_shown(self.picker.is_open(), &mut self.lsp) {
             let pc = PopupCtx {
                 editor: &self.editor,
                 fonts: &self.grid_fonts,

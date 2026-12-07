@@ -79,6 +79,8 @@ pub(super) struct Strip<'a> {
     pub changes: Option<ChangesChip>,
     /// The dot of a tab that waits for the user: the theme's warning color.
     pub warning: Color32,
+    /// The panel fills the editor's place: the maximize button shows "restore".
+    pub maximized: bool,
 }
 
 /// Where the strip's buttons were drawn, and whether something pulses.
@@ -105,8 +107,11 @@ pub(super) fn paint_strip(painter: &egui::Painter, strip: Rect, model: &Strip, c
 
     let hover = ctx.input(|i| i.pointer.hover_pos()).filter(|p| strip.contains(*p));
     let (icon_w, dot_w) = ((font.size * 0.8).round(), style::button_size(strip.height()));
+    let h0 = strip.height();
     let close = Rect::from_min_max(Pos2::new(strip.max.x - 4.0 - strip.height(), strip.min.y), Pos2::new(strip.max.x - 4.0, strip.max.y));
-    // What the agents changed, left of "×": "+8 −3" (a dot when that
+    // The maximize button, left of "×" (the panel fills the editor's place; again: back).
+    let maximize = Rect::from_min_size(Pos2::new(close.min.x - h0, strip.min.y), Vec2::splat(h0));
+    // What the agents changed, left of the maximize button: "+8 −3" (a dot when that
     // changed unseen); opens the Changes popup. Nothing changed: none.
     // Its room is kept first: long titles (Claude Code names its
     // terminal after the task) or several agents mustn't push it out.
@@ -116,13 +121,13 @@ pub(super) fn paint_strip(painter: &egui::Painter, strip: Rect, model: &Strip, c
         let minus_g = painter.layout_no_wrap(format!("−{}", c.removed), small, c.colors.1);
         let dot_w = if c.unseen { 10.0 } else { 0.0 };
         let w = 10.0 + dot_w + plus_g.size().x + 6.0 + minus_g.size().x + 10.0;
-        let rect = Rect::from_min_max(Pos2::new(close.min.x - 4.0 - w, strip.min.y + 4.0), Pos2::new(close.min.x - 4.0, strip.max.y - 4.0));
+        let rect = Rect::from_min_max(Pos2::new(maximize.min.x - 4.0 - w, strip.min.y + 4.0), Pos2::new(maximize.min.x - 4.0, strip.max.y - 4.0));
         (rect, plus_g, minus_g, dot_w, c.unseen, c.open, c.colors)
     });
     // The tabs share what's left (less "+"); titles too long for their
     // share are cut with "…".
     let buttons = if model.resume { 2.0 } else { 1.0 };
-    let tabs_end = chip.as_ref().map_or(close.min.x, |c| c.0.min.x) - 4.0 - buttons * (strip.height() + 2.0);
+    let tabs_end = chip.as_ref().map_or(maximize.min.x, |c| c.0.min.x) - 4.0 - buttons * (strip.height() + 2.0);
     let fixed = super::tabs::tab_width(icon_w, 0.0, dot_w);
     let share = (tabs_end - strip.min.x) / model.tabs.len().max(1) as f32;
     let title_max = (share - fixed).max(font.size * 1.5);
@@ -183,6 +188,15 @@ pub(super) fn paint_strip(painter: &egui::Painter, strip: Rect, model: &Strip, c
     let plus = Rect::from_min_size(Pos2::new(x + 2.0, strip.min.y), Vec2::splat(h));
     style::glyph_button(&painter, Glyph::Plus, plus.center(), h, chrome, panel, hover.is_some_and(|p| plus.contains(p)));
     out.buttons.push((plus, AgentButton::New));
+    if maximize.min.x > plus.max.x {
+        let on = hover.is_some_and(|p| maximize.contains(p));
+        style::paint_button_fill(&painter, maximize, chrome, panel, on, false);
+        icons.paint_codicon(&painter, if model.maximized { "screen-normal" } else { "screen-full" }, maximize.center(), style::icon_size(h), chrome.text(on));
+        out.buttons.push((maximize, AgentButton::Maximize));
+        if on {
+            super::tabs::show_strip_tooltip(&ctx, maximize, maximize_label(model.maximized));
+        }
+    }
     if close.min.x > plus.max.x {
         style::glyph_button(&painter, Glyph::Cross, close.center(), h, chrome, panel, hover.is_some_and(|p| close.contains(p)));
         out.buttons.push((close, AgentButton::Hide));
@@ -219,7 +233,18 @@ pub(super) enum AgentButton {
     New,
     /// Past conversations (Claude only): the list to resume from.
     Resume,
+    /// Fill the editor's place with the panel, or give it back.
+    Maximize,
     Hide,
+}
+
+/// The maximize button's tooltip (and the menu item's name when it is on).
+pub(super) fn maximize_label(maximized: bool) -> &'static str {
+    if maximized {
+        "Restore Agent Panel"
+    } else {
+        "Maximize Agent Panel"
+    }
 }
 
 #[cfg(test)]
@@ -247,7 +272,7 @@ mod tests {
     }
 
     fn model(tabs: &[StripTab], focused: bool, resume: bool, changes: Option<ChangesChip>) -> Strip<'_> {
-        Strip { tabs, focused, content_bg: Color32::TRANSPARENT, resume, changes, warning: WARNING }
+        Strip { tabs, focused, content_bg: Color32::TRANSPARENT, resume, changes, warning: WARNING, maximized: false }
     }
 
     /// The strip, dark and light: tabs with their dots, the history button, "+", the
@@ -275,6 +300,26 @@ mod tests {
                 harness.snapshot(format!("agent_strip_{name}_{theme}"));
                 results.extend_harness(&mut harness);
             }
+        }
+        results.unwrap();
+    }
+
+    /// The strip while the panel is maximized: the button shows "restore".
+    #[test]
+    fn the_strip_maximized() {
+        use egui_kittest::Harness;
+        let mut results = egui_kittest::SnapshotResults::new();
+        for (theme, chrome, _) in crate::style::tests::themes() {
+            let mut harness = Harness::builder().with_size(Vec2::new(560.0, 28.0)).with_pixels_per_point(2.0).with_render_cursor(false).wgpu().build_ui(move |ui| {
+                let screen = ui.ctx().content_rect();
+                ui.painter().rect_filled(screen, 0.0, chrome.bg);
+                let tabs: Vec<StripTab> = some_tabs().into_iter().take(2).collect();
+                let m = Strip { maximized: true, ..model(&tabs, true, true, Some(chip())) };
+                paint_strip(ui.painter(), screen, &m, &chrome, &FontId::proportional(12.0), &mut IconTextures::default());
+            });
+            harness.run();
+            harness.snapshot(format!("agent_strip_maximized_{theme}"));
+            results.extend_harness(&mut harness);
         }
         results.unwrap();
     }
@@ -336,17 +381,18 @@ mod tests {
         let kinds: Vec<AgentButton> = wide.iter().map(|&(_, b)| b).collect();
         // A tab per agent, then the history button, "+", "×" and the chip.
         assert_eq!(kinds.iter().filter(|b| matches!(b, AgentButton::Tab(_))).count(), 4);
-        for b in [AgentButton::Resume, AgentButton::New, AgentButton::Hide, AgentButton::Changes] {
+        for b in [AgentButton::Resume, AgentButton::New, AgentButton::Maximize, AgentButton::Hide, AgentButton::Changes] {
             assert!(kinds.contains(&b), "{b:?} in {kinds:?}");
         }
         // The buttons don't overlap each other or the tabs.
         let rect = |b: AgentButton| wide.iter().find(|(_, k)| *k == b).unwrap().0;
         let tabs_end = (1..=4).map(|i| rect(AgentButton::Tab(i)).max.x).fold(0.0, f32::max);
         assert!(rect(AgentButton::Resume).min.x >= tabs_end && rect(AgentButton::New).min.x >= rect(AgentButton::Resume).max.x);
-        assert!(rect(AgentButton::Changes).min.x > rect(AgentButton::New).max.x && rect(AgentButton::Hide).min.x >= rect(AgentButton::Changes).max.x);
+        assert!(rect(AgentButton::Changes).min.x > rect(AgentButton::New).max.x && rect(AgentButton::Maximize).min.x >= rect(AgentButton::Changes).max.x);
+        assert!(rect(AgentButton::Hide).min.x >= rect(AgentButton::Maximize).max.x);
         // Without Claude as the default tool there is no history button; with nothing changed, no chip.
         let plain: Vec<AgentButton> = buttons_at(700.0, false, false).iter().map(|&(_, b)| b).collect();
         assert!(!plain.contains(&AgentButton::Resume) && !plain.contains(&AgentButton::Changes));
-        assert!(plain.contains(&AgentButton::New) && plain.contains(&AgentButton::Hide));
+        assert!(plain.contains(&AgentButton::New) && plain.contains(&AgentButton::Hide) && plain.contains(&AgentButton::Maximize));
     }
 }

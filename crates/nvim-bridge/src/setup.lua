@@ -708,6 +708,10 @@ function Eshvi.open_path(path, opts)
     pcall(vim.api.nvim_win_set_cursor, 0, { math.min(opts.line, last), math.max(opts.col or 0, 0) })
     vim.cmd('normal! zz')
   end
+  -- The editor is needed: a maximized agent panel gives its place back (no-op otherwise).
+  if vim.fn.exists(':EshviAgent') == 2 then
+    pcall(vim.cmd, 'EshviAgent reveal_editor')
+  end
   return true
 end
 

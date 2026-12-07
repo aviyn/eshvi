@@ -180,6 +180,7 @@ local actions = {
   git_output = cmd('EshviGitOutput toggle'),
   terminal = cmd('EshviTerminal toggle'),
   agent = cmd('EshviAgent toggle'),
+  agent_maximize = cmd('EshviAgent toggle_maximize'),
   -- The file, or the selected lines, to the agent as context.
   send_to_agent = function()
     if not (Eshvi.ide and Eshvi.ide.send) then
@@ -315,6 +316,7 @@ local menus = {
     { 'Git Output', '⇧⌘U', 'git_output', terminal },
     { 'Terminal', '⌃`', 'terminal', terminal },
     { 'Agent', '⌥⌘B', 'agent', agent },
+    { 'Maximize Agent Panel', '⇧⌥⌘B', 'agent_maximize', agent },
     { 'Send to Agent', '⌥⌘K', 'send_to_agent', agent },
     '-',
     { 'Markdown Preview', '⇧⌘V', 'preview' },

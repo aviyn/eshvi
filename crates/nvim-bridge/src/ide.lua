@@ -337,6 +337,10 @@ function M.open_diff(args)
   if diffs[tab] then
     M.reject_diff(tab)
   end
+  -- The view is in the editor: a maximized agent panel gives its place back.
+  if vim.fn.exists(':EshviAgent') == 2 then
+    pcall(vim.cmd, 'EshviAgent reveal_editor')
+  end
   local path = vim.fs.normalize(args.new_file_path or args.old_file_path)
   local new = args.new_file_contents or ''
   local eol = new:sub(-1) == '\n'

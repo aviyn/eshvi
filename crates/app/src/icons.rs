@@ -81,6 +81,8 @@ pub fn codicon(name: &str) -> Option<&'static str> {
         "history" => Some(include_str!("../../../assets/codicons/history.svg")),
         "filter" => Some(include_str!("../../../assets/codicons/filter.svg")),
         "filter-filled" => Some(include_str!("../../../assets/codicons/filter-filled.svg")),
+        "screen-full" => Some(include_str!("../../../assets/codicons/screen-full.svg")),
+        "screen-normal" => Some(include_str!("../../../assets/codicons/screen-normal.svg")),
         _ => None,
     }
 }

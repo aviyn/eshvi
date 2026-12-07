@@ -10,6 +10,8 @@ impl VimApp {
     pub(super) fn open_diff(&mut self, ctx: &egui::Context, req: Request) {
         let wake = ctx.clone();
         let opts = Options { layout: self.diff_layout, context: self.config.diff.context, max_lines: diff_view::model::MAX_LINES, split: self.diff_split };
+        // (The view is over the editor's place.)
+        self.reveal_editor();
         self.diff = Some(DiffView::new(req, opts, move || wake.request_repaint()));
         self.diff_buffer = self.active_file.clone();
         self.set_focus(Focus::Diff);

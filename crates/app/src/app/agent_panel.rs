@@ -231,6 +231,46 @@ pub(super) fn widths(window: f32, available: f32, cols: u32, agent_cell: f32, ed
     (min, first, max)
 }
 
+/// What changes whether the panel fills the editor's place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Maximize {
+    /// `:EshviAgent maximize`.
+    On,
+    /// `:EshviAgent restore`, the strip's button while maximized.
+    Off,
+    /// The strip's button, a double click on the strip, the View menu, `toggle_maximize`.
+    Toggle,
+    /// A file opened, the diff view opened, ⌃h to the editor: the editor is needed.
+    EditorNeeded,
+    /// The panel was hidden: showing it again is the normal column.
+    Hidden,
+}
+
+/// Whether the panel is maximized after `ev`.
+pub(super) fn maximized_after(was: bool, ev: Maximize) -> bool {
+    match ev {
+        Maximize::On => true,
+        Maximize::Toggle => !was,
+        Maximize::Off | Maximize::EditorNeeded | Maximize::Hidden => false,
+    }
+}
+
+/// A second press close to the first in time and place: a double click (egui's events carry
+/// no count).
+#[derive(Default)]
+pub(super) struct DoubleClick {
+    last: Option<(Instant, Pos2)>,
+}
+
+impl DoubleClick {
+    /// A primary press at `pos`: whether it is the second of a double click.
+    pub fn press(&mut self, now: Instant, pos: Pos2) -> bool {
+        let double = self.last.is_some_and(|(t, p)| now.duration_since(t) <= Duration::from_millis(400) && p.distance(pos) <= 6.0);
+        self.last = if double { None } else { Some((now, pos)) };
+        double
+    }
+}
+
 /// A tab: an agent and what the strip says of it.
 pub(super) struct AgentTab {
     /// The tool as configured: a restart runs this, also for a tab that was resumed.
@@ -304,6 +344,10 @@ pub(super) struct NativeAgents {
     pub force_width: Option<f32>,
     /// The strip's buttons, from the last frame.
     pub buttons: Vec<(Rect, AgentButton)>,
+    /// The panel fills the editor's place (not kept across restarts); `last_width` is the width
+    /// it goes back to.
+    pub maximized: bool,
+    strip_click: DoubleClick,
     /// A press began in the panel: its release is the panel's too.
     pub pressed: bool,
     chooser: Option<Chooser>,
@@ -327,6 +371,8 @@ impl NativeAgents {
             last_width: None,
             force_width: None,
             buttons: Vec::new(),
+            maximized: false,
+            strip_click: DoubleClick::default(),
             pressed: false,
             chooser: None,
             status: None,
@@ -380,6 +426,45 @@ impl VimApp {
         self.config.agent.enabled && self.agents.shown && self.agents.tabs.current.is_some()
     }
 
+    /// The panel fills everything right of the side bar: the editor, its tab pages and the
+    /// bottom panel are not drawn (they keep their state and Neovim its size).
+    pub(super) fn agent_maximized(&self) -> bool {
+        self.config.agent.enabled && self.agents.shown && self.agents.maximized && self.agents.rect.is_some()
+    }
+
+    /// Apply `ev` to the maximized state; going back gives the panel the width it had.
+    pub(super) fn maximize_event(&mut self, ev: Maximize) {
+        let was = self.agents.maximized;
+        let now = maximized_after(was, ev);
+        if was && !now {
+            self.agents.force_width = self.agents.last_width;
+        }
+        self.agents.maximized = now;
+    }
+
+    /// The editor is needed (a file opened, the diff view, ⌃h): the panel goes back to its
+    /// column, and the keyboard to the editor when the panel had it.
+    pub(super) fn reveal_editor(&mut self) {
+        if !self.agents.maximized {
+            return;
+        }
+        self.maximize_event(Maximize::EditorNeeded);
+        if self.focus.in_agent() {
+            self.set_focus(Focus::Editor);
+        }
+    }
+
+    /// Maximize (showing the panel first), restore or toggle; the agent keeps the keyboard.
+    fn maximize_agents(&mut self, ctx: &egui::Context, ev: Maximize) {
+        if maximized_after(self.agents.maximized, ev) {
+            self.show_agents(ctx, true);
+            if let Some(id) = self.agents.tabs.current {
+                self.set_focus(Focus::Agent(id));
+            }
+        }
+        self.maximize_event(ev);
+    }
+
     /// The pointer is over the panel.
     pub(super) fn over_agent(&self, pos: Pos2) -> bool {
         self.config.agent.enabled && self.agents.shown && self.agents.rect.is_some_and(|r| r.contains(pos))
@@ -387,7 +472,8 @@ impl VimApp {
 
     // Commands.
 
-    /// `:EshviAgent [toggle|show|hide|focus|new [name]|resume|next|prev|close [id]|select id|restart]`.
+    /// `:EshviAgent [toggle|show|hide|focus|new [name]|resume|next|prev|close [id]|select id|restart|
+    /// maximize|restore|toggle_maximize]` (and `reveal_editor`, which `Eshvi.open_path` says).
     pub(super) fn agent_command(&mut self, ctx: &egui::Context, args: &[String]) {
         if !self.config.agent.enabled {
             return;
@@ -419,6 +505,10 @@ impl VimApp {
                 }
             }
             "restart" => self.restart_agent(ctx),
+            "maximize" => self.maximize_agents(ctx, Maximize::On),
+            "restore" => self.maximize_agents(ctx, Maximize::Off),
+            "toggle_maximize" => self.maximize_agents(ctx, Maximize::Toggle),
+            "reveal_editor" => self.reveal_editor(),
             other => self.editor.push_message("emsg", &format!("EshviAgent: unknown action {other}")),
         }
     }
@@ -443,6 +533,7 @@ impl VimApp {
 
     pub(super) fn hide_agents(&mut self) {
         self.agents.shown = false;
+        self.maximize_event(Maximize::Hidden);
         self.agents.chooser = None;
         if self.focus.in_agent() {
             self.set_focus(Focus::Editor);
@@ -695,12 +786,16 @@ impl VimApp {
         let agent_cell = crate::renderer::EguiGridRenderer::measure(&ctx, fonts, self.linespace).width;
         let available = ui.available_width();
         let (min, first, max) = widths(ctx.content_rect().width(), available, self.config.agent.width.clamp(20, 400), agent_cell, self.renderer.metrics().width);
+        let maximized = self.agents.maximized;
         let mut panel = egui::Panel::right("eshvi-agent")
-            .resizable(true)
+            .resizable(!maximized)
             .default_size(first)
             .size_range(min..=max)
             .frame(egui::Frame::new().fill(chrome.panel));
-        if let Some(width) = self.agents.force_width.take() {
+        if maximized {
+            // Everything right of the side bar (past the usual largest width).
+            panel = panel.exact_size(available);
+        } else if let Some(width) = self.agents.force_width.take() {
             panel = panel.exact_size(width.clamp(min, max));
         }
         let shown = panel.show(ui, |ui| {
@@ -737,6 +832,7 @@ impl VimApp {
                 resume: self.agents.can_resume(),
                 changes: self.changes_chip(),
                 warning: crate::decorations::DecoColors::from_editor(&self.editor).warning,
+                maximized,
             };
             let out = paint_strip(&painter, strip, &model, &chrome, &font, &mut self.icons);
             self.agents.buttons = out.buttons;
@@ -781,7 +877,10 @@ impl VimApp {
         });
         let rect = shown.response.rect;
         self.agents.rect = Some(rect);
-        self.agents.last_width = Some(rect.width());
+        // (Maximized, the width to go back to stays.)
+        if !maximized {
+            self.agents.last_width = Some(rect.width());
+        }
         self.show_agent_chooser(&ctx);
     }
 
@@ -894,10 +993,15 @@ impl VimApp {
                 self.new_from_button(ctx, at);
             }
             (Some(AgentButton::Resume), PointerButton::Primary) => self.resume_agent(ctx),
+            (Some(AgentButton::Maximize), PointerButton::Primary) => self.maximize_agents(ctx, Maximize::Toggle),
             (Some(AgentButton::Hide), PointerButton::Primary) => self.hide_agents(),
             (Some(_), _) => {}
             // The rest of the strip, and the terminal: the keyboard goes to the shown agent.
             (None, _) if primary || button == PointerButton::Secondary => {
+                // A double click on the strip's empty part maximizes or restores.
+                if primary && self.hits.agent_strip.is_some_and(|s| s.contains(pos)) && self.agents.strip_click.press(Instant::now(), pos) {
+                    return self.maximize_agents(ctx, Maximize::Toggle);
+                }
                 if let Some(id) = self.agents.tabs.current {
                     self.set_focus(Focus::Agent(id));
                 }
@@ -912,7 +1016,7 @@ impl VimApp {
     pub(super) fn agent_session(&self) -> Option<nvim_bridge::gui::AgentSession> {
         self.config.agent.enabled.then(|| nvim_bridge::gui::AgentSession {
             shown: self.agents.shown,
-            width: self.agents.rect.map(|r| r.width()).or(self.agents.last_width).unwrap_or(0.0).round(),
+            width: self.agents.last_width.filter(|_| self.agents.maximized).or(self.agents.rect.map(|r| r.width())).or(self.agents.last_width).unwrap_or(0.0).round(),
         })
     }
 
@@ -953,6 +1057,43 @@ mod tests {
 
     fn claude() -> Tool {
         Tool { name: "claude".into(), cmd: vec!["claude".into()] }
+    }
+
+    #[test]
+    fn maximize_follows_its_events() {
+        use Maximize::*;
+        assert!(maximized_after(false, On) && maximized_after(true, On));
+        assert!(maximized_after(false, Toggle) && !maximized_after(true, Toggle));
+        // Restore, hiding the panel and every need of the editor end it, from either state.
+        for ev in [Off, EditorNeeded, Hidden] {
+            assert!(!maximized_after(true, ev) && !maximized_after(false, ev), "{ev:?}");
+        }
+    }
+
+    #[test]
+    fn a_double_click_is_two_presses_close_in_time_and_place() {
+        let t0 = Instant::now();
+        let at = |x: f32| Pos2::new(x, 10.0);
+        let mut c = DoubleClick::default();
+        assert!(!c.press(t0, at(100.0)));
+        assert!(c.press(t0 + Duration::from_millis(200), at(103.0)));
+        // A third press starts again.
+        assert!(!c.press(t0 + Duration::from_millis(300), at(103.0)));
+        // Too slow, or too far.
+        let mut c = DoubleClick::default();
+        assert!(!c.press(t0, at(100.0)));
+        assert!(!c.press(t0 + Duration::from_millis(900), at(100.0)));
+        let mut c = DoubleClick::default();
+        assert!(!c.press(t0, at(100.0)));
+        assert!(!c.press(t0 + Duration::from_millis(100), at(140.0)));
+    }
+
+    #[test]
+    fn the_maximize_button_says_what_it_does() {
+        assert_eq!(super::super::agent::maximize_label(false), "Maximize Agent Panel");
+        assert_eq!(super::super::agent::maximize_label(true), "Restore Agent Panel");
+        // Its icons are in the bundled set.
+        assert!(crate::icons::codicon("screen-full").is_some() && crate::icons::codicon("screen-normal").is_some());
     }
 
     #[test]

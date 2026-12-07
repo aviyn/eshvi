@@ -1,16 +1,16 @@
 -- The agent panel's Neovim side. The panel is the GUI's own: the agents are processes on a PTY, a tab
 -- each, in a column on the window's right (`app/agent_panel.rs`). :EshviAgent [toggle|show|hide|focus|
--- new [name]|resume|next|prev|close [id]|select id|restart] keeps its arguments but only tells the GUI,
+-- new [name]|resume|next|prev|close [id]|select id|restart|maximize|restore|toggle_maximize] keeps its arguments but only tells the GUI,
 -- as :EshviPanel does. What stays here is what the IDE connection (`ide.lua`) needs: the agents'
 -- environment, the shown agent's process for "send to the agent", and opening files the agent mentions.
 -- Arguments: the GUI's channel and the options table (agent_command, agent_commands, agent_env).
 local chan, opts = ...
 
 _G.Eshvi = _G.Eshvi or {}
-local actions = { 'toggle', 'show', 'hide', 'focus', 'new', 'resume', 'next', 'prev', 'close', 'select', 'restart' }
+local actions = { 'toggle', 'show', 'hide', 'focus', 'new', 'resume', 'next', 'prev', 'close', 'select', 'restart', 'maximize', 'restore', 'toggle_maximize' }
 vim.api.nvim_create_user_command('EshviAgent', function(o)
   local action = o.fargs[1] or 'toggle'
-  if not vim.tbl_contains(actions, action) then
+  if not vim.tbl_contains(actions, action) and action ~= 'reveal_editor' then
     return vim.notify('EshviAgent: unknown action ' .. action, vim.log.levels.ERROR)
   end
   vim.rpcnotify(chan, 'gui_panel', { kind = 'agent', args = o.fargs })

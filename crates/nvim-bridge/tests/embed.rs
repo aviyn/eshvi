@@ -9620,6 +9620,9 @@ fn eshvi_agent_only_notifies_the_gui() {
         ("EshviAgent resume", agent(&["resume"])),
         ("EshviAgent close 7", agent(&["close", "7"])),
         ("EshviAgent restart", agent(&["restart"])),
+        ("EshviAgent maximize", agent(&["maximize"])),
+        ("EshviAgent restore", agent(&["restore"])),
+        ("EshviAgent toggle_maximize", agent(&["toggle_maximize"])),
     ] {
         bridge.send(UiCommand::Command(cmd.into()));
         assert_eq!(wait_gui(&bridge, &mut ed, |g| matches!(g, GuiEvent::Panel { .. })), Some(want), "{cmd}");
@@ -9834,6 +9837,33 @@ fn odd_file_names_open_as_themselves_every_way_lua_opens_a_path() {
         wait_for(&bridge, &mut ed, &is_it, "true");
         clear(&bridge);
     }
+    bridge.send(UiCommand::Command("qa!".into()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Opening a path from Lua (the picker, the agent's `openFile`, the explorer) tells the GUI
+/// that the editor is needed (`EshviAgent reveal_editor`), so a maximized agent panel gives
+/// its place back; a path that fails to open doesn't.
+#[test]
+fn opening_a_path_says_the_editor_is_needed() {
+    use nvim_bridge::gui::GuiEvent;
+    if !nvim_available() || cfg!(windows) {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("eshvi-reveal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = std::fs::canonicalize(&dir).unwrap();
+    let path = dir.join("a.txt");
+    std::fs::write(&path, "text\n").unwrap();
+    let bridge = native_agent_nvim("native-reveal", vec!["--clean".into(), "-n".into()]);
+    let mut ed = Editor::new();
+    wait_for(&bridge, &mut ed, "type(Eshvi.agent_open)", "function");
+    let reveal = GuiEvent::Panel { kind: "agent".into(), args: vec!["reveal_editor".into()] };
+    let lit = lua_str(&path.to_string_lossy());
+    bridge.send(UiCommand::Command(format!("lua Eshvi.agent_open({lit}, 1, 1)")));
+    assert_eq!(wait_gui(&bridge, &mut ed, |g| matches!(g, GuiEvent::Panel { .. })), Some(reveal));
+    wait_for(&bridge, &mut ed, &format!("vim.api.nvim_buf_get_name(0) == {lit}"), "true");
     bridge.send(UiCommand::Command("qa!".into()));
     let _ = std::fs::remove_dir_all(dir);
 }

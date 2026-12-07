@@ -85,7 +85,8 @@ impl VimApp {
     pub(super) fn paint_scrollbars(&mut self, ctx: &egui::Context, painter: &egui::Painter) {
         let m = self.renderer.metrics();
         let (fg, bg) = (rgb(self.editor.default_colors.fg), rgb(self.editor.default_colors.bg));
-        let under_diff = self.diff.is_some();
+        // (The editor is not drawn while the agent panel is maximized: only the terminals' bars.)
+        let under_diff = self.diff.is_some() || self.agent_maximized();
         let mut targets: Vec<crate::scrollbar::Target> = self
             .editor
             .windows
@@ -112,7 +113,7 @@ impl VimApp {
             self.editor
                 .windows
                 .values()
-                .filter(|w| matches!(w.kind, WindowKind::Float { .. }) && !w.hidden)
+                .filter(|w| matches!(w.kind, WindowKind::Float { .. }) && !w.hidden && !self.agent_maximized())
                 .filter(|w| !self.is_container(w) && !self.is_plugin_scrollbar(w))
                 .filter_map(|w| {
                     let v = w.viewport?;
@@ -140,7 +141,7 @@ impl VimApp {
         );
         // The terminals', as the panels drew them this frame.
         targets.append(&mut self.term_bars);
-        if let Some(d) = &self.diff {
+        if let Some(d) = self.diff.as_ref().filter(|_| !self.agent_maximized()) {
             let chrome = crate::style::Chrome::from_editor(&self.editor);
             targets.extend(d.scrollbar_target(chrome.fg, chrome.bg));
         }

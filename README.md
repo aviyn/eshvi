@@ -34,7 +34,7 @@ optional coding agent panel.
 - **Sessions**: each folder's windows and panels come back when you open it again, and
   you can save named ones.
 - **Agent panel** (off unless you turn it on) for Claude Code or another coding agent.
-  Its changes open in the diff view for review.
+  Its changes open in the diff view for review; it can be maximized over the editor.
 - **Native popups** for completion, hover, signature help and diagnostics, a status bar,
   tabs, a macOS menu bar, smooth scrolling and font ligatures.
 - **SystemVerilog design hierarchy and signal trace** with
@@ -138,6 +138,7 @@ Neovim's keys are all yours. Eshvi adds the Mac ones around them:
 | ⇧⌘M | Problems |
 | ⇧⌘U | Git output |
 | ⌥⌘B | agent panel |
+| ⇧⌥⌘B | maximize the agent panel |
 | ⌃h ⌃j ⌃k ⌃l | move between windows and panels |
 | ⌘= / ⌘− | zoom |
 | ⌘, | settings |

@@ -277,6 +277,7 @@ impl VimApp {
                 "git_output" => ItemState::shown(self.bottom.shown && self.bottom.view == bottom_panel::View::Git),
                 "terminal" => ItemState::shown(self.bottom.shown && self.bottom.view == bottom_panel::View::Terminals),
                 "agent" => ItemState::shown(self.agent_shown()),
+                "agent_maximize" => ItemState::shown(self.agent_maximized()),
                 "cut" => ItemState::enabled(selection),
                 "copy" => ItemState::enabled(selection || dialog),
                 "next_terminal" | "prev_terminal" => ItemState::enabled(self.bottom.tabs.tabs.len() > 1),

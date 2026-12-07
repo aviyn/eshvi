@@ -621,6 +621,13 @@ impl VimApp {
                 self.set_focus(Focus::Editor);
             }
         }
+        // The agent panel is maximized: the editor and the bottom panel aren't on screen, so
+        // the keyboard isn't theirs (the side bar's, a question from Neovim and the picker are).
+        if self.agent_maximized() && matches!(self.focus, Focus::Editor | Focus::Terminal(_) | Focus::Problems | Focus::Diff) && !self.neovim_asks() && !self.picker.is_open() {
+            if let Some(id) = self.agents.tabs.current {
+                self.set_focus(Focus::Agent(id));
+            }
+        }
     }
 
     /// Neovim waits for an answer: a prompt (`:confirm`, a swap file, "Press ENTER") or a
@@ -694,7 +701,16 @@ impl VimApp {
     }
 
     fn navigate_region(&mut self, from: Region, dir: Dir) {
-        let Some(to) = focus::neighbour(from, dir, self.present()) else { return };
+        let Some(mut to) = focus::neighbour(from, dir, self.present()) else { return };
+        // The agent panel maximized: from the side bar the next place is the panel, and the
+        // editor (from the panel) is brought back.
+        if self.agent_maximized() && to == Region::Editor {
+            if from == Region::Side {
+                to = Region::Agent;
+            } else {
+                self.reveal_editor();
+            }
+        }
         match to {
             Region::Side => self.set_focus(Focus::Side),
             Region::Panel => {
@@ -1061,7 +1077,8 @@ impl VimApp {
             self.bottom.polled = Instant::now();
         }
         // (Those on screen empty their own events as they draw.)
-        let shown = if self.bottom.shown { self.bottom.shown_terminals() } else { Vec::new() };
+        // (Not drawn while the agent panel is maximized: they run on, and are emptied here.)
+        let shown = if self.bottom.shown && !self.agent_maximized() { self.bottom.shown_terminals() } else { Vec::new() };
         for (id, view) in &self.bottom.views {
             if !shown.contains(id) {
                 crate::terminal_view::drain_hidden(ctx, view.terminal());
