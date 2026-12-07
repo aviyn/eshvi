@@ -888,3 +888,51 @@ fn a_match_inside_a_character_covers_the_whole_character() {
         assert!(cut.text(&h.text).contains('–'));
     }
 }
+
+/// A match in or across multi-byte characters (é, 中, an emoji), from the grep
+/// side (byte-level patterns) and the Lua side (`PickerLine`'s ranges), covers
+/// the whole characters and every consumer slices without a panic.
+#[test]
+fn a_match_in_or_across_wide_characters_is_whole_characters_from_grep_and_from_lua() {
+    // Grep: each pattern starts or ends inside the character(s) it names.
+    for (pattern, whole) in [("(?-u:\\xC3)", "é"), ("(?-u:\\xA9)", "é"), ("(?-u:\\xB8\\xAD)", "中"), ("(?-u:\\xF0)", "😀"), ("(?-u:\\x98\\x80)", "😀"), ("(?-u:\\xA9\\xE4)", "é中")] {
+        let m = grep::matcher(pattern, false).unwrap();
+        for pad in [3, 450] {
+            let line = format!("{}é中😀 end{}", "x".repeat(pad), "y".repeat(pad));
+            let h = grep::hit("a", 1, &line, &m);
+            assert!(!h.ranges.is_empty(), "{pattern}");
+            assert!(h.line_ranges.iter().all(|r| line.is_char_boundary(r.start) && line.is_char_boundary(r.end)), "{pattern}");
+            assert_eq!(&line[h.line_ranges[0].clone()], whole, "{pattern}");
+            assert_eq!(&h.text[h.ranges[0].clone()], whole, "{pattern}");
+            let s = Snippet::new(h.text.clone(), h.ranges.clone(), h.line_ranges.clone());
+            assert_eq!(s.ranges, h.ranges);
+            for budget in [1, 2, 5, 60] {
+                let cut = grep::Cut::of(&s.text, &s.ranges, budget, |_| 1);
+                let _ = (cut.text(&s.text), cut.moved(&s.ranges));
+            }
+        }
+    }
+    // Lua: ranges are meant to be on boundaries, but whatever arrives is put on them
+    // where the snippet is made (a start inside a character down, an end up).
+    let text = "é中😀 end";
+    for (range, whole) in [((1, 2), "é"), ((0, 1), "é"), ((3, 5), "中"), ((1, 4), "é中"), ((6, 8), "😀"), ((4, 6), "中😀")] {
+        let s = Snippet::new(text.into(), vec![range.0..range.1], vec![]);
+        assert_eq!(&text[s.ranges[0].clone()], whole, "{range:?}");
+        let cut = grep::Cut::of(&s.text, &s.ranges, 3, |_| 1);
+        let _ = (cut.text(&s.text), cut.moved(&s.ranges));
+    }
+    // Empty and past-the-end ranges are dropped or clamped, not a panic.
+    let s = Snippet::new("é".into(), vec![2..2, 9..12, 0..9], vec![]);
+    assert_eq!(s.ranges, vec![0..2]);
+    // Through `Items`, from Neovim's message.
+    let line = nvim_bridge::gui::PickerLine { text: text.into(), ranges: vec![(4, 5)], line_ranges: vec![(4, 5)] };
+    let items = Items::new(PathBuf::from("/w"), None, vec![PickerItem { text: "a".into(), path: Some("/w/a".into()), lnum: Some(1), line: Some(line), ..Default::default() }]);
+    let g = items.rows[0].grep.as_ref().unwrap();
+    assert_eq!(&g.text[g.ranges[0].clone()], "中");
+    // The preview's marks on its line (grep's and Lua's) take whole characters too.
+    let marked = pv::runs(text, &[], &[4..5]);
+    let shown: Vec<(&str, bool)> = marked.iter().map(|(r, _, m)| (&text[r.clone()], *m)).collect();
+    assert_eq!(shown, [("é", false), ("中", true), ("😀 end", false)]);
+    let marked = pv::runs(text, &[], &[7..9]);
+    assert_eq!(marked.iter().filter(|r| r.2).map(|r| &text[r.0.clone()]).collect::<String>(), "😀");
+}

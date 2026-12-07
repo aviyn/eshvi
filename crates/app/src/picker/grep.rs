@@ -128,9 +128,12 @@ pub fn hit(path: &str, lnum: usize, line: &str, matcher: &RegexMatcher) -> Hit {
     Hit { path: path.to_owned(), lnum, col, text, ranges, line_ranges }
 }
 
-/// `r` widened to the characters of `text` it touches.
-fn on_chars(text: &str, r: Range<usize>) -> Range<usize> {
-    let (mut start, mut end) = (r.start.min(text.len()), r.end.min(text.len()));
+/// `r` widened to the characters of `text` it touches (and kept inside it).
+/// Every range that comes to the picker passes through here where it is made
+/// (`hit`, `Snippet::new`), so what draws rows can slice at its ends.
+pub fn on_chars(text: &str, r: Range<usize>) -> Range<usize> {
+    let start = r.start.min(text.len());
+    let (mut start, mut end) = (start, r.end.clamp(start, text.len()));
     while !text.is_char_boundary(start) {
         start -= 1;
     }

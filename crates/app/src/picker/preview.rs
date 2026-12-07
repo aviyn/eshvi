@@ -139,7 +139,9 @@ pub struct Style {
 
 /// `text` as runs: byte ranges of one style each, after applying `spans` in
 /// order (a later one wins where they overlap), and whether each is part of
-/// `marked`. Offsets that fall inside a character belong to it.
+/// `marked`. `marked` ranges are of the target line as Neovim or grep gave them
+/// (the line isn't known where they are made), so they are widened to the
+/// characters they touch here; spans' offsets inside a character belong to it.
 pub fn runs(text: &str, spans: &[(Range<usize>, Style)], marked: &[Range<usize>]) -> Vec<(Range<usize>, Style, bool)> {
     // What each byte is: the span that painted it last (+1), and whether it is marked.
     // (Within the text, and never backwards: a span that ends before it starts covers nothing.)
@@ -155,7 +157,7 @@ pub fn runs(text: &str, spans: &[(Range<usize>, Style)], marked: &[Range<usize>]
     }
     let mut mark = vec![false; text.len()];
     for range in marked {
-        for slot in &mut mark[within(range)] {
+        for slot in &mut mark[within(&super::grep::on_chars(text, range.clone()))] {
             *slot = true;
         }
     }

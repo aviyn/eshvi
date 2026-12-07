@@ -167,6 +167,19 @@ pub struct Snippet {
     pub colors: std::cell::OnceCell<Vec<(Range<usize>, preview::Style)>>,
 }
 
+impl Snippet {
+    /// A snippet whose `ranges` are on `text`'s characters, whichever side they
+    /// come from (grep-regex can match half a character, Lua's are rounded
+    /// already), so `Cut` and the painting slice them as they are. Empty ones go.
+    /// `line_ranges` are in a line this doesn't have; the preview, which does,
+    /// puts them on its characters (`preview::runs`).
+    pub fn new(text: String, ranges: Vec<Range<usize>>, line_ranges: Vec<Range<usize>>) -> Self {
+        // (An empty range marks nothing: dropped before rounding would widen it to a character.)
+        let ranges = ranges.into_iter().filter(|r| r.start < r.end).map(|r| grep::on_chars(&text, r)).filter(|r| r.start < r.end).collect();
+        Self { text, ranges, line_ranges, colors: Default::default() }
+    }
+}
+
 /// All the rows, the ones Neovim sent first and the walk's after them, each
 /// file once.
 #[derive(Clone, Debug, Default)]
@@ -212,7 +225,7 @@ impl Items {
                 buf: item.buf,
                 grep: item.line.map(|l| {
                     let ranges = |r: Vec<(usize, usize)>| r.into_iter().map(|(a, b)| a..b).collect();
-                    Box::new(Snippet { text: l.text, ranges: ranges(l.ranges), line_ranges: ranges(l.line_ranges), colors: Default::default() })
+                    Box::new(Snippet::new(l.text, ranges(l.ranges), ranges(l.line_ranges)))
                 }),
                 kind: item.kind,
                 depth: item.depth,
@@ -749,7 +762,7 @@ impl State {
                 text: h.path,
                 lnum: Some(h.lnum),
                 col: Some(h.col),
-                grep: Some(Box::new(Snippet { text: h.text, ranges: h.ranges, line_ranges: h.line_ranges, colors: Default::default() })),
+                grep: Some(Box::new(Snippet::new(h.text, h.ranges, h.line_ranges))),
                 ..Default::default()
             })
             .collect();
