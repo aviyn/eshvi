@@ -1101,6 +1101,18 @@ fn a_name_filter_keeps_the_labels_that_have_the_text_in_any_case_and_the_nodes_a
     assert_eq!(match_ranges("abc", "x"), Vec::<std::ops::Range<usize>>::new());
 }
 
+/// "İ" lower-cases one byte longer, "ẞ" one shorter: the same length in all, but a
+/// match of "ß" would start inside "ẞ" in the label, and slicing there panicked.
+#[test]
+fn a_match_only_marks_the_labels_own_characters() {
+    let label = "İẞx";
+    assert_eq!(label.to_lowercase().len(), label.len());
+    for r in match_ranges(label, "ß") {
+        assert!(label.get(r.clone()).is_some(), "{r:?}");
+    }
+    assert_eq!(match_ranges(label, "x"), vec![label.len() - 1..label.len()]);
+}
+
 #[test]
 fn what_was_open_is_what_is_open_again_when_the_filter_is_cleared() {
     let mut t = tree(fixture());

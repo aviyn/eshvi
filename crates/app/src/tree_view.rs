@@ -139,7 +139,13 @@ fn match_ranges(label: &str, query: &str) -> Vec<std::ops::Range<usize>> {
     if lower.len() != label.len() || query.is_empty() {
         return Vec::new();
     }
-    lower.match_indices(query).map(|(at, m)| at..at + m.len()).collect()
+    // (Two characters can change length in opposite ways and keep the total, "İẞ": a
+    // range must also fall on the label's own characters.)
+    lower
+        .match_indices(query)
+        .map(|(at, m)| at..at + m.len())
+        .filter(|r| label.is_char_boundary(r.start) && label.is_char_boundary(r.end))
+        .collect()
 }
 
 /// A right-click menu being asked for, then shown at `pos`.
