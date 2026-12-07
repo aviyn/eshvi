@@ -192,16 +192,10 @@ impl VimApp {
     }
 
     /// Neovim's 'title' if it sets one, else VS Code style
-    /// "file — project" from the current file and the explorer root.
+    /// "file — project" from the current file and the explorer root. The
+    /// editor's, whatever has the keyboard (as VS Code's title): a focused
+    /// panel shows in the status bar (`focus_label`).
     pub(super) fn display_title(&self) -> String {
-        // A panel has the keyboard: what is in it, "terminal — project".
-        if let Some(label) = self.focus_label() {
-            let project = self.explorer.root().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
-            return match project {
-                Some(p) => format!("{label} — {p}"),
-                None => label,
-            };
-        }
         if !self.title.is_empty() {
             return self.title.clone();
         }

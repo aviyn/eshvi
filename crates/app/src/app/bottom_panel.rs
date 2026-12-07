@@ -1440,7 +1440,7 @@ impl VimApp {
         }
     }
 
-    // The status bar and the window title follow the focus.
+    // The status bar follows the focus (the title stays the editor's, as VS Code's).
 
     /// The focused terminal's tab title, or "Problems" or "Git", while the panel has the keyboard.
     pub(super) fn focus_label(&self) -> Option<String> {
