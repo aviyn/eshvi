@@ -75,6 +75,9 @@ pub struct PopupMenuView {
     doc_max: f32,
     /// How tall its box's text is (a page, for Ctrl-F/B); 0 before shown.
     doc_page: f32,
+    /// Where its text rows end, from the top of the documentation (as last drawn):
+    /// a box too short for it all ends on one of them, not in a row's middle.
+    doc_rows: Vec<f32>,
     /// Documentation shows only on request (`gui_pum_doc`, native
     /// completion): the items' own `info` isn't shown.
     on_request: bool,
@@ -123,6 +126,35 @@ struct DocPlace {
 /// `above` the cursor), else on the wider side after all. Beside a menu over
 /// the cursor it lines up with the menu's bottom and grows up, off the
 /// cursor's line. `frame`: what its frame adds to its text's size.
+/// A box `height` tall for text whose rows end at `rows` (from its top): when the
+/// text is taller, the box ends on the last row that fits whole (unless that
+/// leaves less than half of it).
+fn snap_to_rows(height: f32, rows: &[f32]) -> f32 {
+    if rows.last().is_none_or(|&end| end <= height) {
+        return height;
+    }
+    rows.iter().copied().filter(|&b| b <= height).fold(None, |m: Option<f32>, b| Some(m.map_or(b, |m| m.max(b)))).filter(|&b| b >= height / 2.0).unwrap_or(height)
+}
+
+/// Where the text rows painted on `layer` since shape `start` end, from `top`, in order.
+fn text_row_bottoms(ctx: &egui::Context, layer: egui::LayerId, start: usize, top: f32) -> Vec<f32> {
+    fn collect(shape: &egui::Shape, top: f32, out: &mut Vec<f32>) {
+        match shape {
+            egui::Shape::Text(t) => out.extend(t.galley.rows.iter().map(|r| t.pos.y + r.rect().max.y - top)),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, top, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    ctx.graphics(|g| {
+        if let Some(list) = g.get(layer) {
+            list.all_entries().skip(start).for_each(|c| collect(&c.shape, top, &mut out));
+        }
+    });
+    out.sort_by(f32::total_cmp);
+    out
+}
+
 fn doc_place(area: Rect, menu: Rect, frame: Vec2, above: bool) -> DocPlace {
     let widest = DOC_MAX.x + frame.x;
     let right = area.max.x - menu.max.x - DOC_GAP;
@@ -304,14 +336,17 @@ impl PopupMenuView {
             if self.doc.as_ref().is_none_or(|(text, _)| *text != info) {
                 self.doc = Some((info.clone(), crate::markdown::Rendered::new(&info)));
                 self.doc_offset = 0.0;
+                self.doc_rows.clear();
             }
             let frame = theme.frame().inner_margin(crate::style::POPUP_PAD);
             let place = doc_place(room, menu, frame.total_margin().sum(), anchor_cell.y > menu.min.y);
-            let (pos, pivot, width, height) = (place.pos, place.pivot, place.text.x, place.text.y);
+            let (pos, pivot, width) = (place.pos, place.pivot, place.text.x);
+            let height = snap_to_rows(place.text.y, &self.doc_rows);
             self.doc_page = height;
             let (_, doc) = self.doc.as_mut().unwrap();
             let offset = &mut self.doc_offset;
             let max = &mut self.doc_max;
+            let rows = &mut self.doc_rows;
             let area = egui::Area::new(Id::unique("eshvi-popupmenu-doc"))
                 .order(Order::Foreground)
                 .fixed_pos(pos)
@@ -328,7 +363,12 @@ impl PopupMenuView {
                         let out = egui::ScrollArea::vertical()
                             .max_height(height)
                             .vertical_scroll_offset(*offset)
-                            .show(ui, |ui| doc.show(ui, syntax, fonts, theme.fg));
+                            .show(ui, |ui| {
+                                let (layer, top) = (ui.layer_id(), ui.min_rect().top());
+                                let start = ui.ctx().graphics(|g| g.get(layer).map_or(0, |l| l.next_idx().0));
+                                doc.show(ui, syntax, fonts, theme.fg);
+                                *rows = text_row_bottoms(ui.ctx(), layer, start, top);
+                            });
                         *offset = out.state.clamped_offset().y;
                         *max = (out.content_size.y - out.inner_rect.height()).max(0.0);
                     });
@@ -371,6 +411,19 @@ impl PopupMenuView {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_docs_box_too_short_ends_on_a_whole_row() {
+        let rows = [16.0, 32.0, 48.0, 70.0, 86.0];
+        // Taller text: the box ends where the last whole row does.
+        assert_eq!(snap_to_rows(60.0, &rows), 48.0);
+        assert_eq!(snap_to_rows(70.0, &rows), 70.0);
+        // Text that fits, or not known yet: as asked.
+        assert_eq!(snap_to_rows(90.0, &rows), 90.0);
+        assert_eq!(snap_to_rows(60.0, &[]), 60.0);
+        // Snapping would take more than half the box (a tall code block): as asked.
+        assert_eq!(snap_to_rows(60.0, &[10.0, 200.0]), 60.0);
+    }
+
     use super::*;
 
     #[test]
