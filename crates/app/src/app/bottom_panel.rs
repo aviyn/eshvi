@@ -1429,7 +1429,8 @@ impl VimApp {
             child.set_clip_rect(r.intersect(ui.clip_rect()));
             view.bar_drag = self.scrollbars.dragging();
             view.covered.clone_from(&self.popup_rects);
-            let o = view.show(&mut child, &look, self.focus == Focus::Terminal(*id));
+            // (Not while the quit dialog is up: it has the keyboard.)
+            let o = view.show(&mut child, &look, self.focus == Focus::Terminal(*id) && self.quit_question.is_none());
             out.bars.extend(view.scrollbar_target(&look));
             if o.pressed {
                 out.pressed = Some(*id);

@@ -113,7 +113,7 @@ impl VimApp {
             Pos2::new(tab_rect.max.x - pad * 0.5 - close_w / 2.0, tab_rect.center().y),
             Vec2::splat(close_w),
         );
-        self.winbar_tabs.push((tab_rect, close, w.win, above));
+        self.hits.winbar_tabs.push((tab_rect, close, w.win, above));
         let tab_hovered = hover.is_some_and(|p| tab_rect.contains(p));
         let close_hovered = hover.is_some_and(|p| close.contains(p));
         // Like every strip's current tab: it joins the editor below, with
@@ -166,7 +166,7 @@ impl VimApp {
                 style::paint_button_fill(&painter, r, &chrome, strip_bg, hovered, on);
                 let color = chrome.text(on || hovered);
                 paint_winbar_button(&painter, button, r.center(), (m.height * 0.5).round(), color);
-                self.winbar_buttons.push((r, win, button));
+                self.hits.winbar_buttons.push((r, win, button));
             }
         }
         if !tab.dir.is_empty() {

@@ -1,0 +1,92 @@
+//! Asking before quitting while agents work or terminals run something.
+//!
+//! Neovim's own `confirm qa` knows its buffers, not the GUI's agents and terminals; quitting ends
+//! them. `warning` decides whether to ask and what to say; the dialog is `VimApp::show_quit_confirm`.
+
+use crate::agent_status::AgentState;
+
+/// What would end with the window: each agent that works or waits (its tab's name and state), and
+/// the program each terminal runs besides its shell (an empty name: one that isn't known).
+pub struct Busy<'a> {
+    pub agents: &'a [(String, AgentState)],
+    pub terminals: &'a [String],
+}
+
+/// The question to ask before quitting, or `None` when nothing counts. `agent` and `terminal` are
+/// `[agent] confirm_quit` and `[terminal] confirm_quit`.
+pub fn warning(busy: &Busy, agent: bool, terminal: bool) -> Option<String> {
+    let agents: Vec<&(String, AgentState)> = busy.agents.iter().filter(|(_, s)| *s != AgentState::Idle).collect();
+    let agents = if agent { &agents[..] } else { &[] };
+    let terminals = if terminal { busy.terminals } else { &[] };
+    let mut parts = Vec::new();
+    match agents {
+        [] => {}
+        [(name, AgentState::Waiting)] => parts.push(format!("{name} is waiting for you")),
+        [(name, _)] => parts.push(format!("{name} is still working")),
+        many => parts.push(format!("{} agents are still working", many.len())),
+    }
+    let program = |p: &String| if p.is_empty() { "a program".to_owned() } else { format!("`{p}`") };
+    match terminals {
+        [] => {}
+        [one] => parts.push(format!("1 terminal is running {}", program(one))),
+        many => {
+            let names: Vec<String> = many.iter().map(program).collect();
+            let (last, rest) = names.split_last().unwrap();
+            parts.push(format!("{} terminals are running {} and {last}", many.len(), rest.join(", ")));
+        }
+    }
+    (!parts.is_empty()).then(|| format!("{}. Quit anyway?", parts.join(" and ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn agent(name: &str, state: AgentState) -> (String, AgentState) {
+        (name.to_owned(), state)
+    }
+
+    fn ask(agents: &[(String, AgentState)], terminals: &[&str], a: bool, t: bool) -> Option<String> {
+        let terminals: Vec<String> = terminals.iter().map(|s| s.to_string()).collect();
+        warning(&Busy { agents, terminals: &terminals }, a, t)
+    }
+
+    #[test]
+    fn nothing_busy_asks_nothing() {
+        assert_eq!(ask(&[], &[], true, true), None);
+        // Idle agents don't count.
+        assert_eq!(ask(&[agent("Claude", AgentState::Idle)], &[], true, true), None);
+    }
+
+    #[test]
+    fn one_agent_is_named() {
+        assert_eq!(ask(&[agent("Claude", AgentState::Running)], &[], true, false).unwrap(), "Claude is still working. Quit anyway?");
+        assert_eq!(ask(&[agent("Fix the bug", AgentState::Waiting)], &[], true, false).unwrap(), "Fix the bug is waiting for you. Quit anyway?");
+    }
+
+    #[test]
+    fn several_agents_are_counted() {
+        let two = [agent("Claude", AgentState::Running), agent("Codex", AgentState::Waiting)];
+        assert_eq!(ask(&two, &[], true, false).unwrap(), "2 agents are still working. Quit anyway?");
+        // An idle one among them isn't counted.
+        let one_idle = [agent("Claude", AgentState::Running), agent("Codex", AgentState::Idle)];
+        assert_eq!(ask(&one_idle, &[], true, false).unwrap(), "Claude is still working. Quit anyway?");
+    }
+
+    #[test]
+    fn terminals_count_only_when_asked() {
+        let two = [agent("Claude", AgentState::Running), agent("Codex", AgentState::Running)];
+        assert_eq!(ask(&two, &["cargo test"], true, false).unwrap(), "2 agents are still working. Quit anyway?");
+        assert_eq!(ask(&two, &["cargo test"], true, true).unwrap(), "2 agents are still working and 1 terminal is running `cargo test`. Quit anyway?");
+        assert_eq!(ask(&[], &["cargo"], false, true).unwrap(), "1 terminal is running `cargo`. Quit anyway?");
+        assert_eq!(ask(&[], &["cargo", "npm", ""], false, true).unwrap(), "3 terminals are running `cargo`, `npm` and a program. Quit anyway?");
+        assert_eq!(ask(&[], &["cargo"], true, false), None);
+    }
+
+    #[test]
+    fn agents_off_leaves_them_out() {
+        let one = [agent("Claude", AgentState::Running)];
+        assert_eq!(ask(&one, &[], false, false), None);
+        assert_eq!(ask(&one, &["vim"], false, true).unwrap(), "1 terminal is running `vim`. Quit anyway?");
+    }
+}

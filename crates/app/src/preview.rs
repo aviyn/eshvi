@@ -56,46 +56,12 @@ impl Piece {
     }
 }
 
-/// The largest image file a document may show (bytes).
-const IMAGE_MAX: u64 = 50 * 1024 * 1024;
-
 /// Ahead of egui_extras's `file://` loader, which reads whatever a document names, in
-/// full: only a regular file under `IMAGE_MAX` goes on to it. A README's
-/// `![](file:///dev/zero)` (or `../../dev/zero`) read until memory ran out; a FIFO
-/// blocked a loader thread for good (CODE_REVIEW_2 M2). Says why in the image's place.
+/// full: only what `doc_access::image` allows (a regular file under `IMAGE_MAX`) goes on to
+/// it. A README's `![](file:///dev/zero)` (or `../../dev/zero`) read until memory ran
+/// out; a FIFO blocked a loader thread for good (CODE_REVIEW_2 M2). Says why in the
+/// image's place.
 pub struct ImageFileGuard;
-
-impl ImageFileGuard {
-    /// Why `uri` mustn't be read, if it mustn't. As egui_extras does: the path as
-    /// written, else percent-decoded.
-    pub fn refusal(uri: &str) -> Option<String> {
-        let rest = uri.strip_prefix("file://")?;
-        let decoded = percent_decode(rest);
-        let meta = std::fs::metadata(rest).or_else(|e| decoded.as_deref().map_or(Err(e), std::fs::metadata));
-        match meta {
-            Ok(m) if !m.is_file() => Some("not a file".into()),
-            Ok(m) if m.len() > IMAGE_MAX => Some(format!("larger than {} MB", IMAGE_MAX / (1024 * 1024))),
-            _ => None,
-        }
-    }
-}
-
-/// `s` with its `%XX` escapes decoded, if it has any.
-fn percent_decode(s: &str) -> Option<std::path::PathBuf> {
-    use std::os::unix::ffi::OsStringExt;
-    let (b, mut out, mut i, mut any) = (s.as_bytes(), Vec::with_capacity(s.len()), 0, false);
-    while i < b.len() {
-        let hex = |c: u8| (c as char).to_digit(16);
-        if let (b'%', Some(hi), Some(lo)) = (b[i], b.get(i + 1).and_then(|c| hex(*c)), b.get(i + 2).and_then(|c| hex(*c))) {
-            out.push((hi * 16 + lo) as u8);
-            (i, any) = (i + 3, true);
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    any.then(|| std::ffi::OsString::from_vec(out).into())
-}
 
 impl egui::load::BytesLoader for ImageFileGuard {
     fn id(&self) -> &str {
@@ -103,9 +69,9 @@ impl egui::load::BytesLoader for ImageFileGuard {
     }
 
     fn load(&self, _: &egui::Context, uri: &str) -> egui::load::BytesLoadResult {
-        match Self::refusal(uri) {
-            Some(why) => Err(egui::load::LoadError::Loading(format!("Not shown: {why}"))),
-            None => Err(egui::load::LoadError::NotSupported),
+        match crate::doc_access::image(uri) {
+            crate::doc_access::ImageSource::Refused(why) => Err(egui::load::LoadError::Loading(format!("Not shown: {why}"))),
+            _ => Err(egui::load::LoadError::NotSupported),
         }
     }
 
@@ -1482,24 +1448,9 @@ mod tests {
     }
 
     #[test]
-    fn an_image_is_read_only_from_a_regular_file_of_a_sane_size() {
-        let refusal = ImageFileGuard::refusal;
-        assert_eq!(refusal("file:///dev/zero").as_deref(), Some("not a file"));
-        let dir = std::env::temp_dir().join(format!("eshvi-img {}", std::process::id()));
+    fn the_image_guard_answers_before_egui_extras_for_a_folder() {
+        let dir = std::env::temp_dir().join(format!("eshvi-img-guard {}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let png = dir.join("a.png");
-        std::fs::write(&png, b"not really a png").unwrap();
-        // A folder, as written and percent-encoded; a file is left to egui_extras.
-        assert_eq!(refusal(&format!("file://{}", dir.display())).as_deref(), Some("not a file"));
-        assert_eq!(refusal(&format!("file://{}", dir.display().to_string().replace(' ', "%20"))).as_deref(), Some("not a file"));
-        assert_eq!(refusal(&format!("file://{}", png.display())), None);
-        // Too large (sparse: nothing is written).
-        let big = dir.join("big.png");
-        std::fs::File::create(&big).unwrap().set_len(IMAGE_MAX + 1).unwrap();
-        assert_eq!(refusal(&format!("file://{}", big.display())).as_deref(), Some("larger than 50 MB"));
-        // Not a file URI, or nothing there: not ours to say.
-        assert_eq!(refusal("https://example.com/a.png"), None);
-        assert_eq!(refusal("file:///no/such/file.png"), None);
         // Registered as main.rs does, it answers before egui_extras's file loader
         // (which would start reading: `Pending`).
         let ctx = egui::Context::default();

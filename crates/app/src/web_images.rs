@@ -23,15 +23,6 @@ pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
 }
 
-/// Whether `uri` is one we fetch: `https` with a host. (`http` is refused as VS Code's
-/// strict preview does; `file` is the other loaders'; `data:` isn't supported.)
-pub fn is_fetchable(uri: &str) -> bool {
-    let Some(rest) = uri.get(..8).filter(|s| s.eq_ignore_ascii_case("https://")).map(|_| &uri[8..]) else {
-        return false;
-    };
-    rest.chars().next().is_some_and(|c| !matches!(c, '/' | '?' | '#'))
-}
-
 /// All of `r`, or an error once it holds more than `max` bytes.
 fn read_capped(r: impl Read, max: u64) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
@@ -85,7 +76,7 @@ impl egui::load::BytesLoader for WebImageLoader {
     }
 
     fn load(&self, ctx: &egui::Context, uri: &str) -> BytesLoadResult {
-        if !is_fetchable(uri) {
+        if !matches!(crate::doc_access::image(uri), crate::doc_access::ImageSource::Web(_)) {
             return Err(LoadError::NotSupported);
         }
         if !self.enabled.load(Ordering::Relaxed) {
@@ -145,15 +136,6 @@ impl egui::load::BytesLoader for WebImageLoader {
 mod tests {
     use super::*;
     use egui::load::BytesLoader;
-
-    #[test]
-    fn only_https_with_a_host_is_fetched() {
-        assert!(is_fetchable("https://img.shields.io/badge/a-b-green.svg"));
-        assert!(is_fetchable("HTTPS://example.com/a.png"));
-        for no in ["http://example.com/a.png", "ftp://example.com/a.png", "file:///a.png", "data:image/png;base64,AAAA", "https://", "https:///a.png", "a.png", "", "héllo"] {
-            assert!(!is_fetchable(no), "{no}");
-        }
-    }
 
     #[test]
     fn a_reader_over_the_cap_fails() {

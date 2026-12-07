@@ -71,12 +71,14 @@
 //! middle_click_paste = true     # a middle click in a terminal pastes the clipboard
 //! shell_args = ["-l"]           # its arguments (a login shell, so an app opened from the Dock gets your PATH)
 //! keep_ctrl_hjkl = ["nvim", "vim", "fzf", "lazygit"]  # programs that get ⌃h/j/k/l in a terminal
+//! confirm_quit = false          # true: quitting asks first while a terminal runs a program besides its shell
 //!
 //! [agent]                       # the agent panel on the right: :EshviAgent, a tab per agent
 //! enabled = false               # true: the agent panel, its IDE connection and the agents' Changes
 //! command = ["claude"]          # the agent to run, e.g. ["claude", "--continue"]
 //! width = 80                    # columns of the agent font at first (at most 40% of the window)
 //! font = "SF Mono:h12"          # 'guifont' syntax; default: the editor font
+//! confirm_quit = true           # quitting asks first while an agent works or waits for you
 //! diff = "native"               # a file's diff from Changes: "native" (the GUI's own view over the editor),
 //!                               # "tab" (Neovim's diff mode in a tab page), or "buffer" (as `git diff` prints
 //!                               # it, in a buffer of filetype diff). "float" is the old name of "native".
@@ -390,6 +392,9 @@ pub struct TerminalConfig {
     /// themselves, as vim-tmux-navigator's check does; elsewhere the keys
     /// move to the neighbouring region.
     pub keep_ctrl_hjkl: Vec<String>,
+    /// Quitting asks first while a terminal runs a program besides its
+    /// shell (VS Code's `confirmOnExit`).
+    pub confirm_quit: bool,
 }
 
 impl Default for TerminalConfig {
@@ -407,6 +412,7 @@ impl Default for TerminalConfig {
             middle_click_paste: true,
             native: None,
             keep_ctrl_hjkl: ["nvim", "vim", "fzf", "lazygit"].map(String::from).to_vec(),
+            confirm_quit: false,
         }
     }
 }
@@ -420,6 +426,8 @@ pub struct AgentConfig {
     pub width: u32,
     pub font: Option<String>,
     pub diff: DiffView,
+    /// Quitting asks first while an agent works or waits for the user.
+    pub confirm_quit: bool,
 }
 
 impl Default for AgentConfig {
@@ -433,6 +441,7 @@ impl Default for AgentConfig {
             width: 80,
             font: None,
             diff: DiffView::Native,
+            confirm_quit: true,
         }
     }
 }
@@ -993,6 +1002,11 @@ mod tests {
         assert_eq!((t.shell.as_deref(), t.shell_args), (Some("/opt/homebrew/bin/bash"), vec!["--login".to_string(), "-i".into()]));
         assert!(c.menu.enabled);
         assert_eq!(c.agent.diff, DiffView::Native);
+        // Quitting asks for working agents, not for terminals, unless asked.
+        assert!(c.agent.confirm_quit && !c.terminal.confirm_quit);
+        let q = parse("[agent]\nconfirm_quit = false\n[terminal]\nconfirm_quit = true").unwrap();
+        assert!(!q.agent.confirm_quit && q.terminal.confirm_quit);
+        assert!(parse("[agent]\nconfirm_quit = 1").is_err());
         assert_eq!(parse("[agent]\ndiff = \"tab\"").unwrap().agent.diff, DiffView::Tab);
         // The old "float" is the native view.
         assert_eq!(parse("[agent]\ndiff = \"float\"").unwrap().agent.diff, DiffView::Native);

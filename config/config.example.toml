@@ -108,6 +108,7 @@ shell_args = ["-l"]           # the shell's arguments: a login shell, so the Doc
                               # your PATH. [] for an interactive shell that reads ~/.bashrc
 keep_ctrl_hjkl = ["nvim", "vim", "fzf", "lazygit"]  # programs that keep ⌃h/j/k/l; elsewhere
                                                     # they move to the next panel, as in tmux
+confirm_quit = false          # true: quitting asks first while a terminal runs a program besides its shell
 # shell = "/opt/homebrew/bin/bash"  # default: $SHELL. Not Neovim's 'shell'. Agents start through it
 # font = "SF Mono:h12"        # 'guifont' syntax; default: the editor font
 
@@ -116,6 +117,7 @@ enabled = false               # true: the panel (⌥⌘B), its title bar toggle,
                               # connection and the agents' Changes (restart)
 command = ["claude"]          # the agent to run, e.g. ["claude", "--continue"] (restart)
 width = 80                    # columns at first, at most 40% of the window
+confirm_quit = true           # quitting asks first while an agent works or waits for you
 diff = "native"               # a file's diff from Changes: "native" (Eshvi's diff view over the editor),
                               # or Neovim's: "tab" or "buffer" (as `git diff` prints it)
 # font = "SF Mono:h12"        # default: [terminal] font, else the editor font

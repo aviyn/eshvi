@@ -26,7 +26,7 @@ impl VimApp {
     /// drawn over it there (the changes diff, a picker): the wheel and
     /// presses are that float's, not the preview's behind it.
     pub(super) fn preview_at(&self, pos: Pos2) -> Option<i64> {
-        let (_, win) = self.preview_rects.iter().find(|(r, _)| r.contains(pos))?;
+        let (_, win) = self.hits.preview_rects.iter().find(|(r, _)| r.contains(pos))?;
         self.top_window_at(pos).is_none_or(|top| top == *win).then_some(*win)
     }
 
@@ -97,29 +97,14 @@ impl VimApp {
             painter.with_clip_rect(rect.intersect(painter.clip_rect())).extend(marks);
         }
         self.follow_preview_scroll(ui.ctx());
-        self.preview_rects.push((rect, w.win));
+        self.hits.preview_rects.push((rect, w.win));
         // Links: egui opens URLs; a file link (relative, or file:) opens
         // the file instead.
         let Some(dir) = self.preview.win(w.win).and_then(|p| std::path::Path::new(&p.path).parent().map(|d| d.to_path_buf()))
         else {
             return;
         };
-        let mut files = Vec::new();
-        ui.ctx().output_mut(|o| {
-            o.commands.retain(|c| match c {
-                egui::OutputCommand::OpenUrl(open) if link_kind(&open.url) == LinkKind::File => {
-                    files.extend(link_file(&dir, &open.url));
-                    false
-                }
-                _ => true,
-            })
-        });
-        for file in files {
-            match file {
-                Ok(path) => self.bridge.send(UiCommand::OpenFile { path, split: false }),
-                Err(message) => self.editor.push_message("emsg", &message),
-            }
-        }
+        self.open_doc_links(ui.ctx(), &dir, false);
     }
 }
 
@@ -130,86 +115,37 @@ impl VimApp {
     /// `smb://`, an app's own) is not opened, and said so: a document must
     /// not be able to start whatever handles it with a click.
     pub(super) fn filter_links(&mut self, ctx: &egui::Context) {
-        let mut others = Vec::new();
+        self.open_doc_links(ctx, std::path::Path::new("/"), true);
+    }
+
+    /// Takes the clicked links `doc_access::link` says the editor handles (files, anchors,
+    /// missing files) out of egui's output, relative to `dir`, and with `refuse` the
+    /// refused ones too; web and mail links stay for the OS.
+    fn open_doc_links(&mut self, ctx: &egui::Context, dir: &std::path::Path, refuse: bool) {
+        use crate::doc_access::{link, LinkTarget};
+        let mut taken = Vec::new();
         ctx.output_mut(|o| {
             o.commands.retain(|c| match c {
-                egui::OutputCommand::OpenUrl(open) if link_kind(&open.url) != LinkKind::Web => {
-                    others.push(open.url.clone());
-                    false
-                }
+                egui::OutputCommand::OpenUrl(open) => match link(&open.url, dir) {
+                    LinkTarget::Web(_) | LinkTarget::Mail(_) => true,
+                    LinkTarget::Refused(_) if !refuse => true,
+                    target => {
+                        taken.push((open.url.clone(), target));
+                        false
+                    }
+                },
                 _ => true,
             })
         });
-        for url in others {
-            match (link_kind(&url), link_file(std::path::Path::new("/"), &url)) {
-                (LinkKind::File, Some(Ok(path))) => self.bridge.send(UiCommand::OpenFile { path, split: false }),
-                (LinkKind::File, Some(Err(message))) => self.editor.push_message("emsg", &message),
-                (LinkKind::File, None) => {}
-                _ => self.editor.push_message("wmsg", &format!("Not opened: {url} (only http, https and mailto links are)")),
+        for (url, target) in taken {
+            match target {
+                LinkTarget::File(path, _) => self.bridge.send(UiCommand::OpenFile { path, split: false }),
+                LinkTarget::Missing(name) => self.editor.push_message("emsg", &format!("File not found: {name}")),
+                LinkTarget::Refused(why) => self.editor.push_message("wmsg", &format!("Not opened: {url} ({why})")),
+                _ => {}
             }
         }
     }
-}
-
-#[derive(Debug, PartialEq)]
-pub(super) enum LinkKind {
-    /// http, https, mailto: the OS opens it.
-    Web,
-    /// No scheme (a path), or `file:`.
-    File,
-    /// Any other scheme.
-    Other,
-}
-
-pub(super) fn link_kind(url: &str) -> LinkKind {
-    let scheme = url.split_once(':').map(|(s, _)| s).filter(|s| {
-        // (One letter is a Windows drive, not a scheme.)
-        s.len() > 1 && s.starts_with(|c: char| c.is_ascii_alphabetic()) && s.chars().all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
-    });
-    match scheme.map(str::to_ascii_lowercase).as_deref() {
-        None | Some("file") => LinkKind::File,
-        Some("http" | "https" | "mailto") => LinkKind::Web,
-        Some(_) => LinkKind::Other,
-    }
-}
-
-/// `%20` and the like as the bytes they stand for.
-fn percent_decoded(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let hex = (bytes[i] == b'%').then(|| text.get(i + 1..i + 3)).flatten().and_then(|h| u8::from_str_radix(h, 16).ok());
-        match hex {
-            Some(b) => {
-                out.push(b);
-                i += 3;
-            }
-            None => {
-                out.push(bytes[i]);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-/// The file a preview's link to a file (relative, or `file:`) opens, or what to
-/// say if it isn't there; nothing for a link within the page.
-fn link_file(dir: &std::path::Path, url: &str) -> Option<Result<std::path::PathBuf, String>> {
-    let target = url.strip_prefix("file://").or_else(|| url.strip_prefix("file:")).unwrap_or(url);
-    let target = target.split('#').next().unwrap_or(target);
-    if target.is_empty() {
-        return None;
-    }
-    // As written first (a name may hold a real `%`), then with its escapes read.
-    let path = dir.join(target);
-    if path.exists() {
-        return Some(Ok(path));
-    }
-    let decoded = percent_decoded(target);
-    let path = dir.join(&decoded);
-    Some(if path.exists() { Ok(path) } else { Err(format!("File not found: {decoded}")) })
 }
 
 /// The text color for a window whose background is `bg`: its NormalNC's (its
@@ -227,48 +163,7 @@ fn window_fg(editor: &grid::Editor, bg: egui::Color32, current: bool) -> egui::C
 
 #[cfg(test)]
 mod tests {
-    use super::{link_file, link_kind, window_fg, LinkKind};
-
-    #[test]
-    fn only_web_and_mail_links_go_to_the_os() {
-        for url in ["https://example.com/a", "HTTP://example.com", "mailto:x@y.org"] {
-            assert_eq!(link_kind(url), LinkKind::Web, "{url}");
-        }
-        for url in ["b.md", "../a/b.md#part", "file:///tmp/a.md", "#part", "C:\\notes\\a.md", "notes/12:30.md"] {
-            assert_eq!(link_kind(url), LinkKind::File, "{url}");
-        }
-        for url in ["vscode://file/x", "smb://host/share", "javascript:alert(1)", "x-apple.systempreferences:com.apple"] {
-            assert_eq!(link_kind(url), LinkKind::Other, "{url}");
-        }
-    }
-
-    #[test]
-    fn escapes_in_a_file_link_are_read() {
-        let dir = std::env::temp_dir().join(format!("eshvi-preview-escapes-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("my notes.md"), "# N\n").unwrap();
-        std::fs::write(dir.join("100%25.md"), "# P\n").unwrap();
-        assert_eq!(link_file(&dir, "my%20notes.md#top"), Some(Ok(dir.join("my notes.md"))));
-        // A name that really holds "%25" is itself.
-        assert_eq!(link_file(&dir, "100%25.md"), Some(Ok(dir.join("100%25.md"))));
-        assert_eq!(link_file(&dir, "no%20such.md"), Some(Err("File not found: no such.md".to_owned())));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_broken_link_says_so_instead_of_opening() {
-        let dir = std::env::temp_dir().join(format!("eshvi-preview-links-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("b.md"), "# B\n").unwrap();
-        assert_eq!(link_file(&dir, "b.md"), Some(Ok(dir.join("b.md"))));
-        assert_eq!(link_file(&dir, "b.md#part"), Some(Ok(dir.join("b.md"))));
-        let absolute = format!("file://{}", dir.join("b.md").display());
-        assert_eq!(link_file(&dir, &absolute), Some(Ok(dir.join("b.md"))));
-        assert_eq!(link_file(&dir, "nope.md#part"), Some(Err("File not found: nope.md".to_owned())));
-        assert_eq!(link_file(&dir, "#part"), None);
-        std::fs::remove_file(dir.join("b.md")).unwrap();
-        std::fs::remove_dir(&dir).unwrap();
-    }
+    use super::window_fg;
 
     #[test]
     fn a_previews_text_takes_the_color_of_the_group_with_its_background() {

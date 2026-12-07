@@ -740,7 +740,7 @@ impl VimApp {
             };
             let out = paint_strip(&painter, strip, &model, &chrome, &font, &mut self.icons);
             self.agents.buttons = out.buttons;
-            self.agent_strip = Some(strip);
+            self.hits.agent_strip = Some(strip);
             if out.animating {
                 ctx.request_repaint_after(Duration::from_millis(50));
             }
@@ -767,7 +767,8 @@ impl VimApp {
             // it doesn't start a selection.
             let grab = ctx.global_style().interaction.resize_grab_radius_side;
             view.covered.push(Rect::from_min_max(Pos2::new(rect.min.x - grab, rect.min.y), Pos2::new(rect.min.x + grab, rect.max.y)));
-            let o = view.show(&mut child, &look, self.focus == Focus::Agent(id));
+            // (Not while the quit dialog is up: it has the keyboard, and its Esc isn't the agent's.)
+            let o = view.show(&mut child, &look, self.focus == Focus::Agent(id) && self.quit_question.is_none());
             let dir = view.link_dir();
             self.term_bars.extend(view.scrollbar_target(&look));
             if o.pressed {

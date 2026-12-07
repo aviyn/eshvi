@@ -175,7 +175,7 @@ impl VimApp {
             let lit = style::hovered(&painter, r);
             style::paint_button_fill(&painter, r, &chrome, chrome.panel, lit, on);
             paint_winbar_button(&painter, button, r.center(), (h * 0.5).round(), chrome.text(on || lit));
-            self.winbar_buttons.push((r, w.win, button));
+            self.hits.winbar_buttons.push((r, w.win, button));
         }
         let close = Rect::from_center_size(Pos2::new(rect.max.x - pad / 2.0 - close_w / 2.0, rect.center().y), Vec2::splat(close_w));
         if slot {
@@ -187,7 +187,7 @@ impl VimApp {
             }
         }
         // A press on the name focuses the window; on "×" (or a middle click) closes it.
-        self.winbar_tabs.push((rect, if slot { close } else { Rect::NOTHING }, w.win, true));
+        self.hits.winbar_tabs.push((rect, if slot { close } else { Rect::NOTHING }, w.win, true));
     }
 }
 

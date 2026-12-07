@@ -39,6 +39,7 @@ mod layout;
 mod markdown_preview;
 mod outline;
 mod picker;
+mod route;
 mod session;
 mod scm;
 mod settings;
@@ -104,6 +105,8 @@ pub struct VimApp {
     old_folders_note: Option<String>,
     /// Closing the window while Neovim doesn't answer.
     close_ask: CloseAsk,
+    /// The question of the quit dialog while it is up (`quit_confirm::warning`).
+    quit_question: Option<String>,
     pending_start: Option<SpawnOptions>,
     /// Why Neovim didn't start, or how it ended when it didn't quit, shown
     /// in the window instead of the grid.
@@ -128,8 +131,6 @@ pub struct VimApp {
     sidebar_font: Option<FontSpec>,
     /// `ui_font`.
     ui_font: Option<FontSpec>,
-    /// The agent panel's tab strip, from the last frame (the Changes popup hangs from it).
-    agent_strip: Option<Rect>,
     /// Smooth scrolling (`smooth_scroll`), and when it was last moved along
     /// while scrolled text is gliding.
     smooth_scroll: bool,
@@ -139,9 +140,10 @@ pub struct VimApp {
     term_bars: Vec<crate::scrollbar::Target>,
     /// Sizes asked for external windows' grids (grid, cols, rows).
     external_resized: Vec<(u64, usize, usize)>,
-    /// What the agents changed, and the Changes popup (and where it was).
+    /// What the agents changed, and the Changes popup.
     changes: crate::changes::Changes,
-    changes_rect: Option<Rect>,
+    /// Last frame's click targets.
+    hits: FrameHits,
     /// The diff view, while it's open over the editor; the layout it was left
     /// in (kept for the session), where it was drawn, the file Neovim had
     /// when it opened (another one closes it), and a press on it is held.
@@ -225,14 +227,6 @@ pub struct VimApp {
     /// A progress bar from OSC 9;4 (|Progress| events): `Some(None)` has
     /// no known amount.
     tty_progress: Option<Option<u8>>,
-    /// Window file tabs and pills from the last frame: the tab, its "×", and
-    /// the window.
-    /// Whether a press on it is ours, to focus the window: a tab in the
-    /// separator row above the window (see `tab_in_separator`), or a pill.
-    winbar_tabs: Vec<(Rect, Rect, i64, bool)>,
-    /// Buttons at the right of a window's file-tab row (a Markdown file's
-    /// previews), by window.
-    winbar_buttons: Vec<(Rect, i64, tabs::WinbarButton)>,
     /// `[terminal] enabled`: the bottom panel (terminals, Problems) exists.
     panel_enabled: bool,
     /// The native menu bar (`[menu] enabled`, macOS).
@@ -244,9 +238,6 @@ pub struct VimApp {
     popup_open: Option<actions::OpenPopup>,
     /// Markdown previews (`:EshviPreview`), drawn over their windows.
     preview: crate::preview::Previews,
-    /// Where they were drawn (last frame), by window: the mouse there is
-    /// theirs (the wheel scrolls them, a press focuses the window).
-    preview_rects: Vec<(Rect, i64)>,
     /// A press the GUI took (opening or closing that menu): its release
     /// isn't Neovim's.
     swallow_release: Option<egui::PointerButton>,
@@ -307,6 +298,31 @@ pub struct VimApp {
     bottom: bottom_panel::BottomPanel,
     /// The agent panel (`[agent]`).
     agents: agent_panel::NativeAgents,
+}
+
+/// The click targets the last frame's painting made, so the input that comes before the next
+/// frame knows what is under the pointer. All are made again each frame (`clear`, at its start).
+#[derive(Default)]
+struct FrameHits {
+    /// The agent panel's tab strip (the Changes popup hangs from it).
+    agent_strip: Option<Rect>,
+    /// Where the Changes popup was.
+    changes_rect: Option<Rect>,
+    /// Window file tabs and pills: the tab, its "×", and the window, and whether a press
+    /// on it is ours, to focus the window: a tab in the separator row above the window
+    /// (see `tab_in_separator`), or a pill.
+    winbar_tabs: Vec<(Rect, Rect, i64, bool)>,
+    /// Buttons at the right of a window's file-tab row (a Markdown file's previews), by window.
+    winbar_buttons: Vec<(Rect, i64, tabs::WinbarButton)>,
+    /// Where the Markdown previews were drawn, by window: the mouse there is theirs (the
+    /// wheel scrolls them, a press focuses the window).
+    preview_rects: Vec<(Rect, i64)>,
+}
+
+impl FrameHits {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
 }
 
 /// Cursor blinking per 'guicursor' (blinkwait/blinkon/blinkoff).
@@ -509,6 +525,7 @@ impl VimApp {
             config_error: opts.config_error,
             old_folders_note: crate::config::old_folders_note(),
             close_ask: CloseAsk::default(),
+            quit_question: None,
             pending_start,
             start_error: None,
             grid_fonts,
@@ -522,12 +539,11 @@ impl VimApp {
             config_font,
             sidebar_font,
             ui_font: ui_font.clone(),
-            agent_strip: None,
+            hits: FrameHits::default(),
             changes: {
                 let ctx = ctx.clone();
                 crate::changes::Changes::new(move || ctx.request_repaint())
             },
-            changes_rect: None,
             diff: None,
             diff_layout: config.diff.layout,
             diff_split: 0.5,
@@ -583,14 +599,11 @@ impl VimApp {
             tty: Default::default(),
             lsp_progress: None,
             tty_progress: None,
-            winbar_tabs: Vec::new(),
-            winbar_buttons: Vec::new(),
             panel_enabled: config.terminal.enabled,
             menu_bar: menu_enabled.then(|| crate::menu::MenuBar::new(&cc.egui_ctx)),
             popup_menu: None,
             popup_open: None,
             preview: Default::default(),
-            preview_rects: Vec::new(),
             swallow_release: None,
             config_modified: crate::config::modified(),
             config_checked: Some(Instant::now()),
@@ -664,6 +677,15 @@ impl VimApp {
     /// Quit in the menu). One that doesn't answer is said so the second time
     /// and left behind the third (`CloseAsk`).
     pub(super) fn request_quit(&mut self, ctx: &egui::Context) {
+        // Working agents (and, if asked, running terminals) end with the window: ask first.
+        // Asked again with the dialog up (a second ⌘Q, the window's close button), it is Quit.
+        if self.quit_question.take().is_none() {
+            if let Some(question) = self.quit_warning() {
+                self.quit_question = Some(question);
+                ctx.request_repaint();
+                return;
+            }
+        }
         match self.close_ask.request(Instant::now()) {
             CloseStep::Ask => self.bridge.send(UiCommand::Command("confirm qa".into())),
             CloseStep::Warn => self.editor.push_message(
@@ -676,6 +698,60 @@ impl VimApp {
                 self.exited = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
+        }
+    }
+
+    /// What quitting would end, as a question; `None` when nothing counts.
+    fn quit_warning(&self) -> Option<String> {
+        let agents: Vec<(String, crate::agent_status::AgentState)> = self
+            .agents
+            .data
+            .values()
+            .filter(|t| !t.exited)
+            .map(|t| (t.shown_title().to_owned(), t.activity.state))
+            .collect();
+        let terminals: Vec<String> = self
+            .bottom
+            .tabs
+            .tabs
+            .iter()
+            .filter(|t| !t.exited)
+            .filter_map(|t| t.foreground.clone())
+            .collect();
+        let busy = crate::quit_confirm::Busy { agents: &agents, terminals: &terminals };
+        crate::quit_confirm::warning(&busy, self.config.agent.confirm_quit, self.config.terminal.confirm_quit)
+    }
+
+    /// The quit dialog, in the look of the explorer's and Source Control's confirmations
+    /// (`style::dialog`): Enter and the button quit, Esc and Cancel go back.
+    fn show_quit_confirm(&mut self, ctx: &egui::Context) {
+        let Some(question) = self.quit_question.clone() else { return };
+        let theme = crate::popup::PopupTheme::from_editor(&self.editor);
+        let theme = &theme;
+        let modal = style::dialog(ctx, egui::Id::unique("eshvi-quit-confirm"), theme, 340.0, |ui| {
+            style::dialog_title(ui, theme, &question);
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new("Unsaved files are asked about next.").small());
+            ui.add_space(10.0);
+            let mut quit = None;
+            ui.horizontal(|ui| {
+                if style::dialog_button(ui, theme, "Quit", true).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    quit = Some(true);
+                }
+                if style::dialog_button(ui, theme, "Cancel", false).clicked() {
+                    quit = Some(false);
+                }
+            });
+            quit
+        });
+        match modal.inner {
+            // `request_quit` takes the question down and goes on to `confirm qa`.
+            Some(true) => {
+                self.request_quit(ctx);
+            }
+            Some(false) => self.quit_question = None,
+            None if modal.should_close() => self.quit_question = None,
+            None => {}
         }
     }
 
@@ -1091,9 +1167,7 @@ impl VimApp {
             _ => {}
         });
         // Click targets are re-made by this frame's painting.
-        self.agent_strip = None;
-        self.winbar_tabs.clear();
-        self.winbar_buttons.clear();
+        self.hits.clear();
         // egui's menus and tooltips in the popups' look (again when the
         // colorscheme changes).
         let theme = crate::popup::PopupTheme::from_editor(&self.editor);
@@ -1120,6 +1194,7 @@ impl VimApp {
         self.origin = rect.min + inset;
         self.grid_area = rect;
         self.show_fullscreen_agent_toggle(&ctx);
+        self.show_quit_confirm(&ctx);
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, rgb(self.editor.default_colors.bg));
 
@@ -1179,7 +1254,6 @@ impl VimApp {
         // grid so floats above it cover it, as in the TUI.
         self.show_popup_menu(&ctx);
         self.finish_file_drag(&ctx);
-        self.preview_rects.clear();
         self.float_offsets.clear();
         for grid in self.editor.draw_order() {
             if self.editor.windows.get(&grid).is_some_and(|w| self.is_container(w) || self.is_plugin_scrollbar(w))
@@ -1269,14 +1343,13 @@ impl VimApp {
         }
 
         self.popup_rects.clear();
-        self.changes_rect = None;
         if self.changes.popup {
-            match self.agent_strip {
+            match self.hits.agent_strip {
                 Some(strip) => {
                     let font_size = self.status_font_size + 1.0;
                     let (r, action) = crate::changes_popup::show(&ctx, &self.editor, &self.changes, strip, font_size);
                     self.popup_rects.push(r);
-                    self.changes_rect = Some(r);
+                    self.hits.changes_rect = Some(r);
                     match action {
                         Some(crate::changes_popup::Action::ReviewAll) => {
                             if let Some(req) = self.changes_request(None) {

@@ -1,6 +1,7 @@
 //! Keyboard and mouse input: what goes to Neovim and what the GUI takes.
 
 use super::*;
+use super::route::{route_first, route_rest, Route, RouteState};
 use crate::scrollbar::Bar;
 
 /// Rows a mouse's wheel notch scrolls ('mousescroll''s default).
@@ -167,6 +168,48 @@ impl VimApp {
         });
     }
 
+    /// What the guards of `route_rest` ask of the app for `ev`.
+    fn route_state(&self, ctx: &egui::Context, ev: &Event, dialog_open: bool) -> RouteState {
+        let mut st = RouteState {
+            dialog_open,
+            changes_popup: self.changes.popup,
+            menu_bar: self.menu_bar.is_some(),
+            explorer_enabled: self.explorer_enabled,
+            side_wants_keyboard: self.side_wants_keyboard(ctx) || ctx.memory(|m| m.has_focus(problems_filter_id())),
+            focus_side: self.focus == Focus::Side,
+            explorer_focused: self.explorer.focused,
+            side_is_explorer: self.side == SideView::Explorer,
+            completion_doc_scrolls: self.editor.popupmenu.is_some() && self.pum.doc_scrolls(),
+            in_place_preview_focused: self.in_place_preview_focused().is_some(),
+            popup_menu_open: self.popup_open.is_some(),
+            mouse_enabled: self.editor.mouse_enabled,
+            ..RouteState::default()
+        };
+        match ev {
+            Event::Key { key, modifiers, .. } => st.navigation = self.takes_navigation(*key, *modifiers).is_some(),
+            Event::PointerButton { pos, pressed, button, .. } => {
+                let pos = *pos;
+                st.over_popup_menu = self.over_popup_menu(pos);
+                st.swallowing = self.swallow_release == Some(*button);
+                st.over_winbar_button = self.hits.winbar_buttons.iter().any(|(r, ..)| r.contains(pos));
+                st.over_winbar_close = self.hits.winbar_tabs.iter().any(|&(tab, close, _, _)| match button {
+                    PointerButton::Primary => close.contains(pos),
+                    PointerButton::Middle => tab.contains(pos),
+                    _ => false,
+                });
+                st.over_any_winbar_close = self.hits.winbar_tabs.iter().any(|&(_, close, _, _)| close.contains(pos));
+                st.over_own_tab = self.hits.winbar_tabs.iter().any(|&(tab, _, _, own)| own && tab.contains(pos));
+                st.over_problems = self.problems_rect.is_some_and(|r| r.contains(pos));
+                st.over_branch = self.branch_rect.is_some_and(|r| r.contains(pos));
+                st.over_popup = self.over_popup(ctx, pos);
+                st.over_preview =
+                    self.preview_at(pos).is_some() && if *pressed { self.separator_grab(pos).is_none() } else { self.drag.is_none() };
+            }
+            _ => {}
+        }
+        st
+    }
+
     pub(super) fn handle_input(&mut self, ctx: &egui::Context) {
         let events = ctx.input(|i| i.events.clone());
         let mut keys = String::new();
@@ -182,10 +225,16 @@ impl VimApp {
         self.keys.begin();
         let dialog_open = crate::messages::MessageView::dialog_open(&self.editor);
         for ev in events {
+            // The quit dialog has the keyboard and the mouse (it reads them itself).
             // The picker has the keyboard and the mouse: nothing reaches Neovim
             // (or anything else) while it is open. A press outside it closes
-            // it, and is only that.
-            if self.picker.is_open() {
+            // it, and is only that. (The order is `route.rs`'s.)
+            let state = RouteState { quit_open: self.quit_question.is_some(), picker_open: self.picker.is_open(), ..RouteState::default() };
+            let first = route_first(&state, crate::picker::takes_input(&ev));
+            if first == Route::QuitDialog {
+                continue;
+            }
+            if first == Route::Picker {
                 match &ev {
                     Event::PointerButton { pos, pressed: true, button, .. } => {
                         if !self.picker.rect().is_some_and(|r| r.contains(*pos)) {
@@ -199,9 +248,7 @@ impl VimApp {
                     }
                     _ => {}
                 }
-                if crate::picker::takes_input(&ev) {
-                    continue;
-                }
+                continue;
             }
             // The terminal window (`:EshviTermDebug`): its keys and, over it, the
             // pointer are its own, drawn by its view. A press away from it ends
@@ -292,7 +339,9 @@ impl VimApp {
             }
             // The message dialog copies this frame, in `MessageView::show`:
             // not a key that would close it first.
-            if dialog_open && crate::messages::is_copy(&ev) {
+            let st = self.route_state(ctx, &ev, dialog_open);
+            let route = route_rest(&ev, &st);
+            if route == Route::MessageCopy {
                 continue;
             }
             // The Changes popup closes on a click elsewhere (the click
@@ -300,25 +349,22 @@ impl VimApp {
             if self.changes.popup {
                 match &ev {
                     Event::PointerButton { pos, pressed: true, .. }
-                        if !self.changes_rect.is_some_and(|r| r.contains(*pos))
-                            && !self.agent_strip.is_some_and(|r| r.contains(*pos)) =>
+                        if !self.hits.changes_rect.is_some_and(|r| r.contains(*pos))
+                            && !self.hits.agent_strip.is_some_and(|r| r.contains(*pos)) =>
                     {
                         self.changes.popup = false;
                     }
-                    Event::Key { key: egui::Key::Escape, pressed: true, .. } => {
+                    _ if route == Route::ChangesEsc => {
                         self.changes.popup = false;
                         continue;
                     }
                     _ => {}
                 }
             }
-            match ev {
+            match (route, ev) {
                 // (With the menu bar its View items take ⌘=, ⌘- and ⌘0 and
                 // ⌘B, unless mapped in Neovim, which then gets them.)
-                Event::Key { key, pressed: true, modifiers, .. }
-                    if (modifiers.ctrl || (modifiers.mac_cmd && self.menu_bar.is_none()))
-                        && matches!(key, egui::Key::Equals | egui::Key::Plus | egui::Key::Minus | egui::Key::Num0) =>
-                {
+                (Route::Zoom, Event::Key { key, .. }) => {
                     let zoom = match key {
                         egui::Key::Minus => self.zoom - 1.0,
                         egui::Key::Num0 => 0.0,
@@ -328,46 +374,33 @@ impl VimApp {
                 }
                 // VS Code shortcuts: Cmd+B toggles the side bar, Cmd+Shift+E
                 // focuses the explorer.
-                Event::Key { key: egui::Key::B, pressed: true, modifiers, .. }
-                    if modifiers.mac_cmd && !modifiers.shift && self.explorer_enabled && self.menu_bar.is_none() =>
-                {
+                (Route::ToggleSideBar, _) => {
                     self.explorer_command("toggle");
                 }
-                Event::Key { key: egui::Key::E, pressed: true, modifiers, .. }
-                    if modifiers.mac_cmd && modifiers.shift && self.explorer_enabled =>
-                {
+                (Route::FocusExplorer, _) => {
                     let focused = self.explorer.focused && self.explorer.visible && self.side == SideView::Explorer;
                     self.explorer_command(if focused { "hide" } else { "focus" });
                 }
                 // Ctrl+Shift+G does the same for Source Control (with the
                 // menu bar, its View item does).
-                Event::Key { key: egui::Key::G, pressed: true, modifiers, .. }
-                    if modifiers.ctrl
-                        && modifiers.shift
-                        && !modifiers.mac_cmd
-                        && !modifiers.alt
-                        && self.explorer_enabled
-                        && self.menu_bar.is_none() =>
-                {
+                (Route::FocusGit, _) => {
                     let focused = self.explorer.focused && self.explorer.visible && self.side == SideView::Git;
                     self.git_command(if focused { "hide" } else { "focus" });
                 }
                 // While the explorer has focus, keys navigate it.
                 // An inline name field or a dialog in the explorer is being
                 // used: keys go to it (egui), not to Neovim.
-                Event::Key { .. } | Event::Text(_) | Event::Ime(_) | Event::Paste(_)
-                    if self.side_wants_keyboard(ctx) || ctx.memory(|m| m.has_focus(problems_filter_id())) =>
-                {
+                (Route::SideField, ev) => {
                     side_typed |= matches!(ev, Event::Key { pressed: true, .. } | Event::Text(_));
                 }
                 // ⌃h/j/k/l in the side bar: to the next region.
-                Event::Key { key, pressed, modifiers, .. } if self.focus == Focus::Side && self.takes_navigation(key, modifiers).is_some() => {
+                (Route::SideNavigate, Event::Key { key, pressed, modifiers, .. }) => {
                     if let (true, Some(dir)) = (pressed, self.takes_navigation(key, modifiers)) {
                         self.navigate(dir);
                     }
                     side_typed |= pressed;
                 }
-                Event::Key { key, pressed: true, modifiers, .. } if self.explorer.focused => {
+                (Route::SideKey, Event::Key { key, modifiers, .. }) => {
                     // (A message waiting for a key is closed by this one, as
                     // Esc does everywhere.)
                     side_typed = true;
@@ -389,33 +422,29 @@ impl VimApp {
                     }
                 }
                 // ⌘C in the explorer: its selection on the clipboard, as the Finder copies files.
-                Event::Copy if self.explorer.focused && self.side == SideView::Explorer => {
+                (Route::SideCopy, _) => {
                     side_typed = true;
                     let paths = self.explorer.selection();
                     if !paths.is_empty() {
                         crate::file_clipboard::set_files(&paths);
                     }
                 }
-                Event::Text(_) | Event::Ime(_) | Event::Paste(_) if self.focus == Focus::Side => side_typed = true,
+                (Route::SideText, _) => side_typed = true,
                 // Ctrl+F/B scroll a completion item's documentation while
                 // it is taller than its popup (as nvim-cmp and blink.cmp do).
-                Event::Key { key: key @ (egui::Key::F | egui::Key::B), pressed: true, modifiers, .. }
-                    if modifiers.ctrl && !modifiers.shift && self.editor.popupmenu.is_some() && self.pum.doc_scrolls() =>
-                {
+                (Route::CompletionDoc, Event::Key { key, .. }) => {
                     self.pum.scroll_doc(if key == egui::Key::F { 1.0 } else { -1.0 });
                     ctx.request_repaint();
                 }
                 // Esc in a Markdown preview shown in place: a search marked
                 // there goes (:nohlsearch); else back to the text.
-                Event::Key { key: egui::Key::Escape, pressed: true, modifiers, .. }
-                    if !modifiers.any() && self.in_place_preview_focused().is_some() =>
-                {
+                (Route::PreviewEscape, _) => {
                     flush_keys(&mut keys, &self.bridge);
                     let searched = self.in_place_preview_focused().is_some_and(|p| p.search.is_some());
                     let action = if searched { "nohlsearch" } else { "off" };
                     self.bridge.send(UiCommand::Command(format!("EshviPreview {action}")));
                 }
-                Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
+                (Route::Key, Event::Key { key, physical_key, modifiers, .. }) => {
                     if key == egui::Key::Escape {
                         // Dismissed: not shown again where the cursor is.
                         if self.lsp.has_diagnostics() {
@@ -430,38 +459,34 @@ impl VimApp {
                         keys.push_str(&s);
                     }
                 }
-                Event::Text(text) => {
+                (Route::Text, Event::Text(text)) => {
                     if let Some(s) = self.keys.text(&text) {
                         keys.push_str(&s);
                     }
                 }
-                Event::Ime(ImeEvent::Commit(text)) => keys.push_str(&input::escape_text(&text)),
-                Event::Copy => keys.push_str("<D-c>"),
-                Event::Cut => keys.push_str("<D-x>"),
-                Event::Paste(text) if text.is_empty() => {}
-                Event::Paste(text) => {
+                (Route::ImeCommit, Event::Ime(ImeEvent::Commit(text))) => keys.push_str(&input::escape_text(&text)),
+                (Route::Copy, _) => keys.push_str("<D-c>"),
+                (Route::Cut, _) => keys.push_str("<D-x>"),
+                (Route::PasteEmpty, _) => {}
+                (Route::Paste, Event::Paste(text)) => {
                     flush_keys(&mut keys, &self.bridge);
                     self.bridge.send(UiCommand::Paste(text));
                 }
                 // A press away from Neovim's right-click menu closes it
                 // (Neovim's waits for a choice: Esc), and is only that.
-                Event::PointerButton { pos, pressed: true, button, .. }
-                    if self.popup_open.is_some() && !self.over_popup_menu(pos) =>
-                {
+                (Route::PopupMenuClose, Event::PointerButton { button, .. }) => {
                     flush_keys(&mut keys, &self.bridge);
                     self.popup_open = None;
                     self.swallow_release = Some(button);
                     self.bridge.send(UiCommand::Input("<Esc>".into()));
                 }
-                Event::PointerButton { button, pressed: false, .. } if self.swallow_release == Some(button) => {
+                (Route::SwallowRelease, _) => {
                     self.swallow_release = None;
                     self.drag = None;
                 }
                 // A Markdown file's preview buttons: for that window.
-                Event::PointerButton { pos, pressed, button: PointerButton::Primary, .. }
-                    if self.winbar_buttons.iter().any(|(r, ..)| r.contains(pos)) =>
-                {
-                    if let (true, Some(&(_, win, b))) = (pressed, self.winbar_buttons.iter().find(|(r, ..)| r.contains(pos))) {
+                (Route::WinbarButton, Event::PointerButton { pos, pressed, .. }) => {
+                    if let (true, Some(&(_, win, b))) = (pressed, self.hits.winbar_buttons.iter().find(|(r, ..)| r.contains(pos))) {
                         flush_keys(&mut keys, &self.bridge);
                         self.set_focus(Focus::Editor);
                         let command = b.command();
@@ -472,62 +497,46 @@ impl VimApp {
                 }
                 // A window file tab's "×", or a middle click on the tab:
                 // close the window, as :q.
-                Event::PointerButton { pos, pressed: true, button, .. }
-                    if self.winbar_tabs.iter().any(|&(tab, close, _, _)| match button {
-                        PointerButton::Primary => close.contains(pos),
-                        PointerButton::Middle => tab.contains(pos),
-                        _ => false,
-                    }) =>
-                {
+                (Route::WinbarClose, Event::PointerButton { pos, .. }) => {
                     flush_keys(&mut keys, &self.bridge);
-                    if let Some(&(_, _, win, _)) = self.winbar_tabs.iter().find(|(tab, ..)| tab.contains(pos)) {
+                    if let Some(&(_, _, win, _)) = self.hits.winbar_tabs.iter().find(|(tab, ..)| tab.contains(pos)) {
                         self.bridge.send(UiCommand::Command(format!("lua Eshvi.close_window({win})")));
                     }
                 }
-                Event::PointerButton { pos, pressed: false, .. }
-                    if self.winbar_tabs.iter().any(|&(_, close, _, _)| close.contains(pos)) => {}
+                (Route::WinbarCloseRelease, _) => {}
                 // A tab in a separator row, or a pill, focuses its window
                 // (elsewhere in that row, a press is Neovim's: dragging resizes).
-                Event::PointerButton { pos, pressed, button: PointerButton::Primary, .. }
-                    if self.winbar_tabs.iter().any(|&(tab, _, _, own)| own && tab.contains(pos)) =>
-                {
+                (Route::WinbarTab, Event::PointerButton { pos, pressed, .. }) => {
                     if pressed {
                         flush_keys(&mut keys, &self.bridge);
                         self.set_focus(Focus::Editor);
-                        if let Some(&(_, _, win, _)) = self.winbar_tabs.iter().find(|(tab, ..)| tab.contains(pos)) {
+                        if let Some(&(_, _, win, _)) = self.hits.winbar_tabs.iter().find(|(tab, ..)| tab.contains(pos)) {
                             self.bridge.send(UiCommand::Command(format!("lua pcall(vim.api.nvim_set_current_win, {win})")));
                         }
                     }
                 }
                 // The status bar's problems indicator toggles the panel's
                 // Problems view (or, without the panel, opens the list).
-                Event::PointerButton { pos, pressed: true, button: PointerButton::Primary, .. }
-                    if self.problems_rect.is_some_and(|r| r.contains(pos)) =>
-                {
+                (Route::ProblemsPress, _) => {
                     flush_keys(&mut keys, &self.bridge);
                     self.set_focus(Focus::Editor);
                     let command =
                         if self.panel_enabled { "EshviProblems toggle" } else { "lua vim.diagnostic.setqflist()" };
                     self.bridge.send(UiCommand::Command(command.into()));
                 }
-                Event::PointerButton { pos, pressed: false, .. } if self.problems_rect.is_some_and(|r| r.contains(pos)) => {}
+                (Route::ProblemsRelease, _) => {}
                 // The native status bar's branch shows Source Control.
-                Event::PointerButton { pos, pressed: true, button: PointerButton::Primary, .. }
-                    if self.branch_rect.is_some_and(|r| r.contains(pos)) =>
-                {
+                (Route::BranchPress, _) => {
                     flush_keys(&mut keys, &self.bridge);
                     self.git_command("show");
                 }
-                Event::PointerButton { pos, pressed: false, .. } if self.branch_rect.is_some_and(|r| r.contains(pos)) => {}
-                Event::PointerButton { pos, pressed: true, .. } if self.over_popup(ctx, pos) => {}
+                (Route::BranchRelease, _) => {}
+                (Route::PopupPress, _) => {}
                 // A Markdown preview: egui takes the mouse (links, text);
                 // a press also makes its window the current one.
                 // (Not a separator's reach, which is Neovim's, nor the end of a
                 // drag, wherever it ends.)
-                Event::PointerButton { pos, pressed, button, .. }
-                    if self.preview_at(pos).is_some()
-                        && if pressed { self.separator_grab(pos).is_none() } else { self.drag.is_none() } =>
-                {
+                (Route::Preview, Event::PointerButton { pos, pressed, button, .. }) => {
                     if let (true, PointerButton::Primary, Some(win)) = (pressed, button, self.preview_at(pos)) {
                         flush_keys(&mut keys, &self.bridge);
                         self.set_focus(Focus::Editor);
@@ -535,10 +544,10 @@ impl VimApp {
                     }
                 }
                 // Clicking the editor gives it keyboard focus back.
-                Event::PointerButton { pressed: true, .. } if self.focus == Focus::Side => {
+                (Route::FocusEditor, _) => {
                     self.set_focus(Focus::Editor);
                 }
-                Event::PointerButton { pos, button, pressed, modifiers } if self.editor.mouse_enabled => {
+                (Route::Mouse, Event::PointerButton { pos, button, pressed, modifiers }) => {
                     flush_keys(&mut keys, &self.bridge);
                     let name = match button {
                         PointerButton::Primary => "left",
@@ -573,7 +582,7 @@ impl VimApp {
                         }
                     }
                 }
-                Event::PointerMoved(pos) => {
+                (Route::PointerMoved, Event::PointerMoved(pos)) => {
                     let Some((grid, shift)) = self.drag.as_ref().filter(|d| !d.still).map(|d| (d.grid, d.shift)) else { continue };
                     let cell = self.cell_in(grid, pos + shift);
                     if let Some(d) = self.drag.as_mut().filter(|d| d.cell != cell) {
@@ -584,7 +593,7 @@ impl VimApp {
                         self.send_mouse(button, "drag", mods, grid, cell.0, cell.1);
                     }
                 }
-                Event::MouseWheel { unit, delta, modifiers, .. } if self.editor.mouse_enabled => {
+                (Route::Wheel, Event::MouseWheel { unit, delta, modifiers, .. }) => {
                     flush_keys(&mut keys, &self.bridge);
                     let m = self.renderer.metrics();
                     let lines = match unit {

@@ -776,9 +776,21 @@ fn path_value(path: &std::path::Path) -> Value {
     }
 }
 
+/// Runs one `UiCommand` against Neovim. How a variant is sent decides its order and whether it
+/// can hold up the keys behind it (CODE_REVIEW.md, H1), so there are three ways and one rule:
+///
+/// 1. **Awaited here, on the input task:** only the "fast" calls, `nvim_input` and
+///    `nvim_input_mouse`, which return even while Neovim runs `:!cmd` or waits at a prompt.
+///    Keys are in order because nothing else is awaited on this task.
+/// 2. **The lane** (`start_lane`): everything else. It keeps the order of the calls sent through
+///    it and lets go of one that is still waiting after `LANE_PATIENCE`, so a slow call never
+///    holds up the keys or the calls after it.
+/// 3. **A spawned task:** only a call known to prompt or block for long (a stale swap file, a
+///    buffer reload), which the lane would let go of anyway but whose order against the others
+///    doesn't matter. Each such variant says why where it is.
+///
+/// A new variant is the lane's unless it is a fast call.
 async fn handle_command(nvim: &Nvim, lane: &UnboundedSender<LaneCall>, cmd: UiCommand) {
-    // Input goes through in order on this task. `nvim_input` and friends
-    // are "fast" calls that return even while Neovim waits for input.
     let res = match cmd {
         UiCommand::Input(keys) => nvim.input(&keys).await.map(|_| ()),
         UiCommand::InputMouse { button, action, modifier, grid, row, col } => {
@@ -872,8 +884,10 @@ async fn handle_command(nvim: &Nvim, lane: &UnboundedSender<LaneCall>, cmd: UiCo
             Ok(())
         }
         UiCommand::PickerPreview { req, path, buf, lnum } => {
-            // Off this task: reading and parsing a file takes a while, and
-            // only the preview waits for it.
+            // An exception to the rule (it doesn't prompt): off this task because reading and
+            // parsing a file takes a while, and only the preview waits for it. Not the lane:
+            // a slow one there would be let go of anyway, and a preview must not queue
+            // behind the picker's other calls.
             let nvim = nvim.clone();
             tokio::spawn(async move {
                 let target = match (buf, path) {
@@ -937,8 +951,10 @@ async fn handle_command(nvim: &Nvim, lane: &UnboundedSender<LaneCall>, cmd: UiCo
         UiCommand::Renamed { from, to } => file_op(nvim, "rename", &[&from, &to]),
         UiCommand::Deleted(path) => file_op(nvim, "delete", &[&path]),
         UiCommand::Paste(text) => {
-            // Awaited here so the keys after it stay behind it, but only for a
-            // moment: it doesn't return while Neovim runs a command.
+            // An exception to the rule: not the lane, not left running. `nvim_paste` is not fast
+            // (it doesn't return while Neovim runs a command) yet the keys after it must stay
+            // behind it, so it is waited for here, for `LANE_PATIENCE` at most. The lane would
+            // not do: the keys don't go through it, so the paste would land after them.
             let nvim = nvim.clone();
             let task = tokio::spawn(async move {
                 if let Err(e) = nvim.paste(&text, true, -1).await {
@@ -1043,7 +1059,8 @@ fn clipboard_set(args: &[Value]) {
     }
 }
 
-/// Run `file_ops.lua` off the input task (buffer reloads can prompt).
+/// Run `file_ops.lua` on a task of its own, by the rule's third way: buffer reloads can prompt,
+/// and these follow a change on disk that nothing sent after them depends on.
 fn file_op(nvim: &Nvim, op: &str, paths: &[&std::path::Path]) -> Result<(), Box<nvim_rs::error::CallError>> {
     let nvim = nvim.clone();
     let mut args = vec![Value::from(op)];

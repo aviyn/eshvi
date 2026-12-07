@@ -108,8 +108,8 @@ impl VimApp {
             .collect();
         let cell = |row: i64, col: i64| Rect::from_min_size(self.origin + Vec2::new(col as f32 * m.width, row as f32 * m.height), Vec2::new(m.width, m.height));
         let taken = |p: Pos2| {
-            self.winbar_tabs.iter().any(|(tab, ..)| tab.contains(p))
-                || self.winbar_buttons.iter().any(|(r, ..)| r.contains(p))
+            self.hits.winbar_tabs.iter().any(|(tab, ..)| tab.contains(p))
+                || self.hits.winbar_buttons.iter().any(|(r, ..)| r.contains(p))
         };
         let reach = SEPARATOR_REACH;
         let (icon, snapped) = separators(&wins).into_iter().find_map(|sep| match sep {
