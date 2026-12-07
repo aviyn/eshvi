@@ -16,7 +16,7 @@ use grid::Editor;
 use nvim_bridge::gui::PickerPreview;
 
 use crate::fonts::GridFonts;
-use crate::popup::{mix, PopupTheme};
+use crate::popup::{contrast, mix, with_contrast, PopupTheme, MIN_CONTRAST};
 use crate::renderer::{rgb, CellMetrics};
 use crate::style;
 
@@ -86,6 +86,18 @@ impl CodeTheme {
         }
     }
 
+    /// These colors for text on `fill` (a selected row): a match whose fill can hardly
+    /// be told from it (nordfox's `Search` on the picker's selection) is drawn with
+    /// `accent` mixed into the fill instead, its text kept readable on that.
+    pub fn on_fill(self, fill: Color32, accent: Color32) -> Self {
+        if contrast(self.search_bg, fill) >= MATCH_CONTRAST {
+            return self;
+        }
+        let search_bg = with_contrast(mix(fill, accent, style::TINT), fill, accent, MATCH_CONTRAST);
+        let toward = if contrast(Color32::WHITE, search_bg) >= contrast(Color32::BLACK, search_bg) { Color32::WHITE } else { Color32::BLACK };
+        Self { search_bg, search_fg: with_contrast(self.search_fg, search_bg, toward, MIN_CONTRAST), ..self }
+    }
+
     pub fn from_editor(editor: &Editor, accent: Color32) -> Self {
         let d = &editor.default_colors;
         let group = |name: &str| {
@@ -105,6 +117,9 @@ impl CodeTheme {
         }
     }
 }
+
+/// The least contrast a match's fill has on a selected row's fill (`CodeTheme::on_fill`).
+pub const MATCH_CONTRAST: f32 = 1.3;
 
 /// What the preview is drawn with.
 pub struct PreviewLook<'a> {

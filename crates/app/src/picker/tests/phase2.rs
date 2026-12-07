@@ -851,3 +851,21 @@ fn a_big_tree_is_grepped_fast_enough_to_type_into() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A match on the selected row stays visible when the colorscheme's `Search` fill is
+/// about the selection's (nordfox: both its `sel1`); elsewhere `Search` is kept.
+#[test]
+fn a_match_on_the_selected_row_is_told_from_the_selection() {
+    use crate::popup::contrast;
+    let (bg, fg, accent) = (Color32::from_rgb(0x2e, 0x34, 0x40), Color32::from_rgb(0xcd, 0xce, 0xcf), Color32::from_rgb(0x81, 0xa1, 0xc1));
+    let sel = Color32::from_rgb(0x4f, 0x60, 0x74);
+    let nordfox = CodeTheme { search_bg: sel, search_fg: fg, ..CodeTheme::new(bg, fg, accent) };
+    let on = nordfox.on_fill(sel, accent);
+    assert_ne!(on.search_bg, nordfox.search_bg);
+    assert!(contrast(on.search_bg, sel) >= pv::MATCH_CONTRAST, "{:?} on {sel:?}", on.search_bg);
+    assert!(contrast(on.search_fg, on.search_bg) >= crate::popup::MIN_CONTRAST);
+    // Only the match changes; and a `Search` already apart from the fill stays.
+    assert_eq!(CodeTheme { search_bg: nordfox.search_bg, search_fg: nordfox.search_fg, ..on }, nordfox);
+    let distinct = CodeTheme { search_bg: Color32::from_rgb(0xeb, 0xcb, 0x8b), ..nordfox };
+    assert_eq!(distinct.on_fill(sel, accent), distinct);
+}

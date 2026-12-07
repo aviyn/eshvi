@@ -1662,6 +1662,7 @@ fn paint_row(ui: &mut egui::Ui, rect: Rect, p: &RowPaint, look: &Look, font: &Fo
         let (ranges, spans): (Vec<_>, Vec<_>) = colors.iter().map(|(r, s)| (r.clone(), *s)).unzip();
         let spans: Vec<_> = cut.moved(&ranges).into_iter().zip(spans).collect();
         let code = CodeTheme { fg, ..*look.code };
+        let code = if p.selected { code.on_fill(theme.sel_bg, theme.accent) } else { code };
         let plook = PreviewLook { theme, code: &code, fonts: look.fonts, metrics: look.metrics };
         draw(first_end + gap, preview::line_job(&cut.text(&g.text), &spans, &cut.moved(&g.ranges), &plook));
         return;
