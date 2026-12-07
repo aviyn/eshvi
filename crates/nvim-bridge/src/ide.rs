@@ -54,8 +54,16 @@ struct State {
     /// Diff views waiting for the user, by the `openDiff` call that opened
     /// each (not by tab name: a second call with the same name closes the
     /// first view, and that answer is the first call's).
-    diffs: HashMap<u64, oneshot::Sender<Json>>,
+    diffs: HashMap<u64, Pending>,
     next_diff: u64,
+}
+
+/// A diff view waiting for the user: the agent that asked (its views close when it
+/// goes away), its tab, and where the answer goes.
+struct Pending {
+    client: u64,
+    tab: String,
+    tx: oneshot::Sender<Json>,
 }
 
 struct Client {
@@ -158,8 +166,8 @@ impl Ide {
     /// The user decided on a diff view (from Lua): `result` is the tool
     /// result's content, for the `openDiff` call `id` that opened the view.
     pub fn diff_done(&self, id: u64, result: Json) {
-        if let Some(tx) = self.inner.state.lock().unwrap().diffs.remove(&id) {
-            let _ = tx.send(result);
+        if let Some(p) = self.inner.state.lock().unwrap().diffs.remove(&id) {
+            let _ = p.tx.send(result);
         }
     }
 
@@ -235,7 +243,17 @@ impl Ide {
                 _ => {}
             }
         }
-        self.inner.state.lock().unwrap().clients.remove(&id);
+        // Its diff views close: nobody waits for their answer any more, and a save there
+        // would write the file for an agent that has gone.
+        let tabs: Vec<String> = {
+            let mut state = self.inner.state.lock().unwrap();
+            state.clients.remove(&id);
+            let mine: Vec<u64> = state.diffs.iter().filter(|(_, p)| p.client == id).map(|(k, _)| *k).collect();
+            mine.into_iter().filter_map(|k| state.diffs.remove(&k)).map(|p| p.tab).collect()
+        };
+        for tab in tabs {
+            let _ = self.lua("close_diff", vec![json!(tab)]).await;
+        }
         writer.abort();
         log::info!("ide client {id} disconnected");
         Ok(())
@@ -276,7 +294,7 @@ impl Ide {
                 let name = msg["params"]["name"].as_str().unwrap_or_default().to_owned();
                 let args = msg["params"]["arguments"].clone();
                 tokio::spawn(async move {
-                    let result = match ide.call(&name, args).await {
+                    let result = match ide.call(client, &name, args).await {
                         Ok(content) => json!({ "content": content }),
                         Err(e) => json!({ "content": [{ "type": "text", "text": e }], "isError": true }),
                     };
@@ -289,7 +307,7 @@ impl Ide {
     }
 
     /// Run a tool; the result is MCP content (a list of text items).
-    async fn call(&self, name: &str, args: Json) -> Result<Json, String> {
+    async fn call(&self, client: u64, name: &str, args: Json) -> Result<Json, String> {
         let text = |s: String| json!([{ "type": "text", "text": s }]);
         match name {
             "openDiff" => {
@@ -298,7 +316,8 @@ impl Ide {
                     let mut state = self.inner.state.lock().unwrap();
                     state.next_diff += 1;
                     let id = state.next_diff;
-                    state.diffs.insert(id, tx);
+                    let tab = args["tab_name"].as_str().unwrap_or("diff").to_owned();
+                    state.diffs.insert(id, Pending { client, tab, tx });
                     id
                 };
                 // The view answers with this id (`eshvi_ide_diff`).

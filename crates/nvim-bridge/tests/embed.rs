@@ -1444,7 +1444,16 @@ fn claude_code_connects_and_gets_selection_mentions_and_diagnostics() {
         bridge.send(UiCommand::Input(":w<CR>".into()));
         let r = next_matching(&mut ws, |v| v["id"] == 11).await;
         assert_eq!(r["result"]["content"][0]["text"], "FILE_SAVED", "{r}");
+
+        // The agent goes away with a proposal up (its tab closed): the view closes too.
+        ws.send(diff(12, "gone")).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        ws.close(None).await.unwrap();
+        drop(ws);
     });
+    // (Closed by the server: none left for "close all" to close. Asked once: it closes them.)
+    pump_for(&bridge, &mut ed, Duration::from_millis(700), |_| false);
+    assert_eq!(ask(&bridge, &mut ed, "Eshvi.ide.close_all_diffs()"), "0");
     bridge.send(UiCommand::Command("qa!".into()));
     // The lock file goes with eshvi.
     assert!((0..100).any(|_| {
