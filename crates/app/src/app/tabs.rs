@@ -244,8 +244,6 @@ impl VimApp {
         let tabs = self.editor.tabs.clone();
         let current = self.editor.current_tab;
         let focused = self.focused && matches!(self.focus, Focus::Editor | Focus::Diff);
-        // Unsaved changes are known for the window with the cursor: the current tab's.
-        let modified = self.editor.windows.get(&self.editor.cursor.grid).is_some_and(|w| self.win_modified.contains(&w.win));
         let mut command = None;
         let mut icons = Vec::new();
         let mut tab_painter = None;
@@ -280,7 +278,7 @@ impl VimApp {
                         Vec2::new(tab_width(icon_w, title.size().x, style::button_size(height)), strip.height()),
                     );
                     x = rect.max.x;
-                    let dot = (is_current && modified).then_some(color);
+                    let dot = self.tabs_modified.contains(tab).then_some(color);
                     let hit = paint_tab(&painter, &look, rect, is_current, title, color, icon_w, hover, dot, &mut |_, icon, _| {
                         icons.push((icon, std::path::PathBuf::from(name)));
                     });

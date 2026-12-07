@@ -216,6 +216,54 @@ impl VimApp {
         self.titlebar.is_some() && !ctx.input(|i| i.viewport().fullscreen).unwrap_or(false)
     }
 
+    /// While the agent panel is hidden, its toggle carries a dot for the most urgent state
+    /// of the agents: waiting (the warning color), running (pulsing), or one idle and unseen.
+    fn agent_dot(&self, ctx: &egui::Context, chrome: &Chrome) -> Option<egui::Color32> {
+        let signal = (!self.agent_shown()).then(|| self.agents.signal()).flatten()?;
+        let accent = chrome.accent;
+        Some(match signal {
+            super::agent::Signal::Waiting => crate::decorations::DecoColors::from_editor(&self.editor).warning,
+            super::agent::Signal::Running => {
+                ctx.request_repaint_after(Duration::from_millis(50));
+                accent.gamma_multiply(0.55 + 0.45 * (ctx.input(|i| i.time) as f32 * 4.0).sin())
+            }
+            super::agent::Signal::Unseen => accent,
+        })
+    }
+
+    /// Full screen hides the title bar and its toggles: while an agent's dot would show on
+    /// the agent toggle, that toggle (with its dot) is drawn over the editor's top right
+    /// corner instead. A click shows the panel.
+    pub(super) fn show_fullscreen_agent_toggle(&mut self, ctx: &egui::Context) {
+        let fullscreen = ctx.input(|i| i.viewport().fullscreen).unwrap_or(false);
+        if !fullscreen || !self.config.agent.enabled || !self.grid_area.is_finite() {
+            return;
+        }
+        let chrome = Chrome::from_editor(&self.editor);
+        let Some(dot) = self.agent_dot(ctx, &chrome) else { return };
+        let height = self.tab_height();
+        let size = Vec2::new((height * 0.85).round(), style::button_size(height));
+        let r = Rect::from_min_size(Pos2::new(self.grid_area.max.x - size.x - 6.0, self.grid_area.min.y + 4.0), size);
+        let clicked = egui::Area::new(egui::Id::unique("eshvi-fullscreen-agent"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(r.min)
+            .show(ctx, |ui| {
+                let (r, resp) = ui.allocate_exact_size(size, egui::Sense::CLICK);
+                let resp = resp.on_hover_text(LayoutToggle::Agent.tooltip());
+                let p = ui.painter();
+                p.rect_filled(r, style::RADIUS, chrome.panel);
+                style::paint_button_fill(p, r, &chrome, chrome.panel, resp.hovered(), false);
+                let s = (height * 0.5).round();
+                paint_layout_toggle(p, LayoutToggle::Agent, r.center(), s, false, chrome.text(resp.hovered()));
+                paint_agent_dot(p, r.center(), s, chrome.panel, dot);
+                resp.clicked()
+            })
+            .inner;
+        if clicked {
+            self.bridge.send(UiCommand::Command("EshviAgent toggle".into()));
+        }
+    }
+
     pub(super) fn show_titlebar(&mut self, ui: &mut egui::Ui) {
         let Some(height) = self.titlebar else { return };
         if ui.ctx().input(|i| i.viewport().fullscreen).unwrap_or(false) {
@@ -267,19 +315,7 @@ impl VimApp {
         .filter(|(_, enabled, _)| *enabled)
         .map(|(t, _, on)| (t, on))
         .collect();
-        // While the panel is hidden, its toggle carries a dot for the most urgent state of the
-        // agents: waiting (the warning color), running (pulsing), or one idle and unseen.
-        let agent_dot = (!self.agent_shown()).then(|| self.agents.signal()).flatten().map(|signal| {
-            let accent = chrome.accent;
-            match signal {
-                super::agent::Signal::Waiting => (crate::decorations::DecoColors::from_editor(&self.editor).warning, false),
-                super::agent::Signal::Running => (accent.gamma_multiply(0.55 + 0.45 * (ui.ctx().input(|i| i.time) as f32 * 4.0).sin()), true),
-                super::agent::Signal::Unseen => (accent, false),
-            }
-        });
-        if agent_dot.is_some_and(|(_, pulsing)| pulsing) {
-            ui.ctx().request_repaint_after(Duration::from_millis(50));
-        }
+        let agent_dot = self.agent_dot(ui.ctx(), &chrome);
         let mut clicked = None;
         let mut tab_command = None;
         let mut icons = Vec::new();
@@ -332,12 +368,8 @@ impl VimApp {
                     style::paint_button_fill(ui.painter(), r, &chrome, panel, resp.hovered(), false);
                     let color = chrome.text(on || resp.hovered());
                     paint_layout_toggle(ui.painter(), toggle, r.center(), (height * 0.5).round(), on, color);
-                    if let (LayoutToggle::Agent, Some((dot, _))) = (toggle, agent_dot) {
-                        // At the icon's top right corner, ringed in the bar's color to stand off it.
-                        let s = (height * 0.5).round();
-                        let at = r.center() + Vec2::new(s * 0.575, -s * 0.5);
-                        ui.painter().circle_filled(at, 4.0, panel);
-                        ui.painter().circle_filled(at, 3.0, dot);
+                    if let (LayoutToggle::Agent, Some(dot)) = (toggle, agent_dot) {
+                        paint_agent_dot(ui.painter(), r.center(), (height * 0.5).round(), panel, dot);
                     }
                     if resp.clicked() {
                         clicked = Some(toggle);
@@ -507,6 +539,14 @@ impl LayoutToggle {
 /// A layout toggle's icon, `s` points tall, around `c`: the window with its
 /// sidebar, bottom panel or right panel, filled while shown (VS Code's
 /// layout icons).
+/// The agents' dot on the agent toggle's icon (`s` its size, centred on `c`): at its top
+/// right corner, ringed in `ring` (what it's drawn on) to stand off it.
+fn paint_agent_dot(p: &egui::Painter, c: Pos2, s: f32, ring: egui::Color32, dot: egui::Color32) {
+    let at = c + Vec2::new(s * 0.575, -s * 0.5);
+    p.circle_filled(at, 4.0, ring);
+    p.circle_filled(at, 3.0, dot);
+}
+
 pub(super) fn paint_layout_toggle(p: &egui::Painter, toggle: LayoutToggle, c: Pos2, s: f32, on: bool, color: egui::Color32) {
     let stroke = egui::Stroke::new(style::STROKE, color);
     let frame = Rect::from_center_size(c, Vec2::new(s * 1.15, s)).shrink(0.5);

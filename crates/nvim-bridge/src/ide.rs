@@ -386,6 +386,12 @@ fn lock_dir() -> PathBuf {
     }
 }
 
+/// `remove_stale_locks` in Claude Code's lock folder: run when an agent starts, as well as
+/// when an Eshvi does, so the agent's `/ide` doesn't list one killed since.
+pub fn remove_stale_ide_locks() {
+    remove_stale_locks(&lock_dir());
+}
+
 /// Remove the lock files of Eshvis that are gone (killed: one that quits
 /// removes its own), so Claude Code's `/ide` doesn't list them. Only ours,
 /// and only when the process that wrote one no longer exists.

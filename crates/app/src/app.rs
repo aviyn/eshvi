@@ -210,6 +210,8 @@ pub struct VimApp {
     win_paths: HashMap<i64, std::path::PathBuf>,
     /// Windows whose file has unsaved changes (from the same report).
     win_modified: HashSet<i64>,
+    /// The tab pages whose current window has unsaved changes (`gui_tabs_modified`).
+    tabs_modified: HashSet<i64>,
     /// Neovim wrote a file since the last frame (counts as a disk change).
     saved: bool,
     /// Root whose git status was last requested.
@@ -573,6 +575,7 @@ impl VimApp {
             git_details: false,
             win_paths: HashMap::new(),
             win_modified: HashSet::new(),
+            tabs_modified: HashSet::new(),
             saved: false,
             git_root: None,
             problems_rect: None,
@@ -934,6 +937,7 @@ impl eframe::App for VimApp {
                     }
                 }
                 BridgeEvent::Gui(GuiEvent::DiffEdit { op, path, ok, message }) => self.diff_edit_done(&op, &path, ok, &message),
+                BridgeEvent::Gui(GuiEvent::TabsModified(tabs)) => self.tabs_modified = tabs.into_iter().collect(),
                 BridgeEvent::Gui(GuiEvent::Windows(wins)) => {
                     self.win_modified = wins.iter().filter(|(_, _, m)| *m).map(|(w, _, _)| *w).collect();
                     self.win_paths = wins.into_iter().map(|(w, p, _)| (w, std::path::PathBuf::from(p))).collect();
@@ -1114,6 +1118,7 @@ impl VimApp {
         let inset = Vec2::new(self.left_inset(), 0.0);
         self.origin = rect.min + inset;
         self.grid_area = rect;
+        self.show_fullscreen_agent_toggle(&ctx);
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, rgb(self.editor.default_colors.bg));
 

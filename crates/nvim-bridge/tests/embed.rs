@@ -886,6 +886,34 @@ fn swap_file_prompt_when_opening_from_explorer_can_be_answered() {
 }
 
 #[test]
+fn every_tab_pages_unsaved_changes_are_reported() {
+    use nvim_bridge::gui::GuiEvent;
+    if !nvim_available() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("eshvi-tabmod-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (a, b) = (dir.join("a.txt"), dir.join("b.txt"));
+    std::fs::write(&a, "a\n").unwrap();
+    std::fs::write(&b, "b\n").unwrap();
+    let bridge = spawn(&["--clean", "-n", "-p", &a.to_string_lossy(), &b.to_string_lossy()], 60, 10);
+    let mut ed = Editor::new();
+    assert!(wait_gui(&bridge, &mut ed, |g| matches!(g, GuiEvent::Windows(w) if !w.is_empty())).is_some());
+    // The first tab page's file changed, then the second one current: the first keeps its dot.
+    bridge.send(UiCommand::Command("1tabnext | call setline(1, 'changed') | 2tabnext".into()));
+    let got = wait_gui(&bridge, &mut ed, |g| matches!(g, GuiEvent::TabsModified(t) if t.len() == 1));
+    let Some(GuiEvent::TabsModified(tabs)) = got else { panic!("no gui_tabs_modified") };
+    assert_eq!(ask(&bridge, &mut ed, "vim.api.nvim_list_tabpages()[1]"), tabs[0].to_string());
+    assert_eq!(ask(&bridge, &mut ed, "vim.fn.tabpagenr()"), "2");
+    // Saved: none.
+    bridge.send(UiCommand::Command("1tabnext | write".into()));
+    assert!(wait_gui(&bridge, &mut ed, |g| matches!(g, GuiEvent::TabsModified(t) if t.is_empty())).is_some());
+    bridge.send(UiCommand::Command("qa!".into()));
+    std::thread::sleep(Duration::from_millis(200));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn diagnostics_summary_and_window_files_are_reported() {
     use nvim_bridge::gui::GuiEvent;
     if !nvim_available() {

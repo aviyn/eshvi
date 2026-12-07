@@ -602,6 +602,7 @@ vim.api.nvim_create_autocmd('DiagnosticChanged', {
 
 -- Which file each window shows (tabs use real paths, not winbar text).
 local last_windows = nil
+local last_tabs = nil
 local function report_windows()
   local wins = {}
   for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
@@ -618,8 +619,21 @@ local function report_windows()
     last_windows = key
     vim.rpcnotify(chan, 'gui_windows', { wins = wins })
   end
+  -- Every tab page's: the strip shows each one's current window's file.
+  local tabs = {}
+  for _, t in ipairs(vim.api.nvim_list_tabpages()) do
+    local buf = vim.api.nvim_win_get_buf(vim.api.nvim_tabpage_get_win(t))
+    if vim.bo[buf].modified and vim.bo[buf].buftype == '' then
+      table.insert(tabs, t)
+    end
+  end
+  local tkey = table.concat(tabs, ',')
+  if tkey ~= last_tabs then
+    last_tabs = tkey
+    vim.rpcnotify(chan, 'gui_tabs_modified', { tabs = tabs })
+  end
 end
-vim.api.nvim_create_autocmd({ 'BufWinEnter', 'WinNew', 'WinClosed', 'TabEnter', 'BufFilePost', 'VimEnter', 'BufModifiedSet' }, {
+vim.api.nvim_create_autocmd({ 'BufWinEnter', 'WinNew', 'WinClosed', 'TabEnter', 'TabClosed', 'BufFilePost', 'VimEnter', 'BufModifiedSet' }, {
   group = explorer_group,
   callback = function()
     vim.schedule(report_windows)

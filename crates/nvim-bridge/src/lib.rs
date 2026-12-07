@@ -3,6 +3,7 @@
 
 pub mod gui;
 mod ide;
+pub use ide::remove_stale_ide_locks;
 pub mod parse;
 
 use std::collections::VecDeque;

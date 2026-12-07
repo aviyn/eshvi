@@ -499,6 +499,8 @@ impl VimApp {
 
     /// The terminal of an agent and its tab (`title`: kept by a restart).
     fn spawn_agent(&mut self, ctx: &egui::Context, tool: &Tool, extra: &[String], title: Option<String>) -> Option<(u64, AgentTab)> {
+        // (Claude Code lists the Eshvis it can connect to from their lock files.)
+        nvim_bridge::remove_stale_ide_locks();
         // Through the terminals' shell, so the agent gets what the user's startup files set
         // (PATH from .bashrc, as in a terminal they'd start it from), not only Eshvi's own
         // environment.

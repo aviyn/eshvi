@@ -109,6 +109,9 @@ pub enum GuiEvent {
     Navigate(String),
     /// The file shown in each window: `(window handle, full path, modified)`.
     Windows(Vec<(i64, String, bool)>),
+    /// The tab pages whose current window's buffer has unsaved changes (their handles):
+    /// the tab strip's dots, for every tab page (Neovim's windows are the current one's).
+    TabsModified(Vec<i64>),
     /// A buffer was written to this file (full path).
     Saved(String),
     /// A file was saved with its Changes diff on screen: the end of undoing
@@ -995,6 +998,7 @@ pub fn parse(name: &str, args: &[Value]) -> Option<GuiEvent> {
                 })
                 .collect(),
         ),
+        "gui_tabs_modified" => GuiEvent::TabsModified(list(p, "tabs").iter().filter_map(Value::as_i64).collect()),
         "gui_diff_saved" => GuiEvent::DiffSaved(p.as_str().unwrap_or_default().to_owned()),
         "gui_diff_edit" => GuiEvent::DiffEdit {
             op: string(p, "op"),
@@ -1204,6 +1208,12 @@ mod tests {
             parse("gui_diff_edit", &[ev]),
             Some(GuiEvent::DiffEdit { op: "revert".into(), path: "/r/a.txt".into(), ok: false, message: "a.txt has unsaved changes".into() })
         );
+    }
+
+    #[test]
+    fn parses_the_modified_tab_pages() {
+        let ev = parse("gui_tabs_modified", &[map(vec![("tabs", Value::Array(vec![Value::from(1), Value::from(3)]))])]);
+        assert_eq!(ev, Some(GuiEvent::TabsModified(vec![1, 3])));
     }
 
     #[test]
