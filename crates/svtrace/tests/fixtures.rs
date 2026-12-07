@@ -30,3 +30,29 @@ fn every_dump_was_made_from_its_source_as_it_is() {
     }
     assert!(checked >= 4, "found only {checked} fixtures");
 }
+
+/// The dumps are of one slang release, the one the build pins (`commit=` in scripts/build-slang.sh):
+/// another release can name or lay out things differently, and the tests would go on passing on dumps
+/// the shipped slang no longer makes. `scripts/svtrace-fixtures.sh` records `slang --version` in
+/// tests/data/slang.version.
+#[test]
+fn the_dumps_are_from_the_slang_the_build_pins() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let script = fs::read_to_string(root.join("scripts/build-slang.sh")).expect("scripts/build-slang.sh");
+    let pinned = script
+        .lines()
+        .find_map(|line| line.strip_prefix("commit="))
+        .map(str::trim)
+        .filter(|commit| commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()))
+        .expect("scripts/build-slang.sh has no `commit=<40 hex digits>` line: this test reads the pin from it");
+    let recorded = fs::read_to_string(root.join("crates/svtrace/tests/data/slang.version"))
+        .expect("tests/data/slang.version is missing: run scripts/svtrace-fixtures.sh to regenerate the fixtures");
+    // (`slang --version` prints "slang version 12.1.0+42710c788": the first nine hex digits of the commit.)
+    let made_with = recorded.trim().rsplit_once('+').map(|(_, commit)| commit);
+    assert!(
+        made_with.is_some_and(|commit| commit.len() >= 7 && pinned.starts_with(commit)),
+        "the fixtures were made with {:?}, but scripts/build-slang.sh pins slang commit {pinned}: build that slang and \
+         run scripts/svtrace-fixtures.sh to regenerate the fixtures (tests/data/*.json, slang.version)",
+        recorded.trim()
+    );
+}

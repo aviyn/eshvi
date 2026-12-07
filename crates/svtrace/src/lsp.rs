@@ -45,6 +45,13 @@ pub fn slang_timeout() -> Duration {
         .map_or(DEFAULT_TIMEOUT, Duration::from_secs_f64)
 }
 
+/// The commands the server says it answers (`executeCommandProvider`).
+pub fn commands() -> Vec<&'static str> {
+    let mut commands: Vec<&'static str> = trace::COMMANDS.to_vec();
+    commands.extend([RELOAD, STATUS, LIST_SIGNALS, USE_BUILD, hier::GET_SCOPE, hier::GET_SCOPES]);
+    commands
+}
+
 /// Serves LSP on `connection` until the client exits. `slang` is the slang to run.
 pub fn serve(connection: Connection, slang: PathBuf) -> Result<()> {
     serve_with(connection, slang, slang_timeout())
@@ -60,11 +67,7 @@ pub fn serve_with(connection: Connection, slang: PathBuf, timeout: Duration) -> 
             "experimental": { "svtrace": { "paths": true } },
             "textDocumentSync": { "openClose": false, "change": 0, "save": { "includeText": false } },
             "executeCommandProvider": {
-                "commands": [
-                    trace::COMMANDS[0], trace::COMMANDS[1], trace::COMMANDS[2], trace::COMMANDS[3], trace::COMMANDS[4], trace::COMMANDS[5],
-                    RELOAD, STATUS, LIST_SIGNALS, USE_BUILD,
-                    hier::GET_SCOPE, hier::GET_SCOPES,
-                ],
+                "commands": commands(),
             },
         },
         "serverInfo": { "name": "svtrace", "version": env!("CARGO_PKG_VERSION") },

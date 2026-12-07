@@ -2,7 +2,8 @@
 # Regenerates the checked-in AST dumps (crates/svtrace/tests/data/*.json) that svtrace's tests read,
 # one per fixture .sv, with the slang that svtrace is pinned to (v12.1). Run it after editing a
 # fixture or moving to another slang release. It records a hash of each source in sources.fnv; the
-# tests fail when a .sv no longer matches it.
+# tests fail when a .sv no longer matches it. It also records the slang that made them (what `slang
+# --version` prints) in slang.version, which a test compares to the commit scripts/build-slang.sh pins.
 #   scripts/svtrace-fixtures.sh              all fixtures
 #   scripts/svtrace-fixtures.sh cone_test    the named ones
 set -eu
@@ -18,6 +19,7 @@ fi
 # Run from the fixture folder so the dump's file names are relative, as svtrace sees them. The
 # flags are the ones svtrace passes (see elaborate.rs).
 cd "$data"
+"$slang" --version > slang.version
 # (A dump indents a level per nesting level, so the deeply nested ones are written without indentation,
 # with the patched slang's flag: they would be tens of megabytes otherwise.)
 compact=" deep "
