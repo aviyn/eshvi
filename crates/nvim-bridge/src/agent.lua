@@ -51,7 +51,7 @@ function Eshvi.agent_open(path, line, col)
     end
     full = vim.fs.joinpath(shown.cwd or root, full)
   end
-  if vim.fn.filereadable(full) ~= 1 then
+  if vim.fn.filereadable(full) ~= 1 or not Eshvi.path_ok(full) then
     return false
   end
   local win = Eshvi.editor_window and Eshvi.editor_window()

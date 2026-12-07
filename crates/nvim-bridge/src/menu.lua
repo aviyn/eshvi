@@ -256,6 +256,9 @@ function Eshvi.menu(name)
 end
 
 function Eshvi.save_as(path)
+  if not Eshvi.path_ok(path) then
+    return
+  end
   in_editor(cmd('saveas ' .. vim.fn.fnameescape(path)))
 end
 

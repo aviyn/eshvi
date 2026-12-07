@@ -3,6 +3,9 @@
 -- to the file's window if it is already open; `split` opens it beside the current
 -- one.
 local path, split, win = ...
+if not Eshvi.path_ok(path) then
+  return
+end
 if win and vim.api.nvim_win_is_valid(win) then
   vim.api.nvim_set_current_win(win)
 end

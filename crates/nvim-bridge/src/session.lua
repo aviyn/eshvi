@@ -257,6 +257,16 @@ end
 -- file has none) and put back before this returns when `restore`; nothing redraws in
 -- between. (The panels are the GUI's, not windows: the GUI's part of the session holds them.)
 local function capture(restore)
+  -- A name with a control character would go into the `.vim` file as it is, and a
+  -- newline in it would run what follows as a command when the session is loaded.
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_get_name(b):find('%c') then
+      return nil, "a buffer's name has a control character"
+    end
+  end
+  if vim.fn.getcwd():find('%c') then
+    return nil, "the folder's name has a control character"
+  end
   local tabs = vim.api.nvim_list_tabpages()
   local cur_tab, cur_win, mode = vim.api.nvim_get_current_tabpage(), vim.api.nvim_get_current_win(), vim.fn.mode()
   local geo = geometry()

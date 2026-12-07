@@ -557,6 +557,9 @@ end
 -- `before`, if given, runs in the window the file opens in, before it does
 -- (the jumplist and the tag stack are that window's).
 local function open_path(path, how, lnum, col, before)
+  if not Eshvi.path_ok(path) then
+    return
+  end
   enter_editor()
   if before then
     before()

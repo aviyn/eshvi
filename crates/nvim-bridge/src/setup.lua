@@ -638,6 +638,18 @@ vim.api.nvim_create_autocmd('BufWritePost', {
 
 _G.Eshvi = _G.Eshvi or {}
 
+-- Whether `path` may go into an Ex command (`vim.cmd('drop ' .. vim.fn.fnameescape(path))`).
+-- A control character can't: fnameescape turns a newline into backslash-newline, and
+-- vim.cmd runs the next line as a command of its own, so a file named
+-- "x\nlua(os.execute)(...)" would run code when opened. Says why when it can't.
+function Eshvi.path_ok(path)
+  if type(path) == 'string' and not path:find('%c') then
+    return true
+  end
+  vim.notify(('Eshvi: not opening %s: its name has a control character'):format(vim.inspect(path)), vim.log.levels.WARN)
+  return false
+end
+
 -- A completion item's documentation as Markdown (an LSP item: `detail` in a
 -- code block, `---`, `documentation`), for blink_docs.lua and completion.lua.
 function Eshvi.item_markdown(item)

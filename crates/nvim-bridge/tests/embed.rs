@@ -9621,3 +9621,37 @@ fn a_mouse_selection_in_the_editor_is_copied_without_a_yank() {
     assert_eq!(wait_gui(&bridge, &mut ed, |g| matches!(g, GuiEvent::Copy(_))), None);
     bridge.send(UiCommand::Command("qa!".into()));
 }
+
+/// A file whose name holds a newline and, after it, a command: opening it (the explorer,
+/// a preview link, the diff view) runs nothing and says why it isn't opened. `vim.cmd`
+/// ran the line after the newline as a command of its own (CODE_REVIEW_2 C1).
+#[test]
+fn a_file_name_with_a_newline_runs_nothing_when_opened() {
+    if !nvim_available() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("eshvi-newline-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // "touch pwned", as Lua that needs none of the characters fnameescape escapes.
+    let touch = "touch pwned".bytes().map(|b| b.to_string()).collect::<Vec<_>>().join(",");
+    let file = dir.join(format!("docs\nlua(os.execute)(string.char({touch}))"));
+    std::fs::write(&file, "text\n").unwrap();
+    let bridge = spawn(&["--clean", "-n"], 80, 20);
+    let mut ed = Editor::new();
+    assert!(pump(&bridge, &mut ed, |ed| ed.windows.values().any(|w| w.kind == grid::WindowKind::Normal)));
+    bridge.send(UiCommand::Input(format!(":cd {}<CR>", dir.display())));
+    wait_for(&bridge, &mut ed, "vim.fn.getcwd():find('eshvi%-newline') ~= nil", "true");
+    let refused = |ed: &Editor| ed.messages.iter().filter(|m| m.text().contains("control character")).count();
+
+    bridge.send(UiCommand::OpenFile { path: file.clone(), split: false });
+    assert!(pump(&bridge, &mut ed, |ed| refused(ed) >= 1), "{:?}", ed.messages.iter().map(|m| m.text()).collect::<Vec<_>>());
+    let args = vec![nvim_bridge::RpcValue::from(file.to_string_lossy().as_ref()), nvim_bridge::RpcValue::from(1)];
+    bridge.send(UiCommand::Lua { code: "return Eshvi.open_at(...)".into(), args });
+    assert!(pump(&bridge, &mut ed, |ed| refused(ed) >= 2), "{:?}", ed.messages.iter().map(|m| m.text()).collect::<Vec<_>>());
+    // Nothing ran, nothing opened.
+    wait_for(&bridge, &mut ed, "vim.fn.filereadable('pwned')", "0");
+    wait_for(&bridge, &mut ed, "vim.api.nvim_buf_get_name(0):find('docs') == nil", "true");
+    bridge.send(UiCommand::Command("qa!".into()));
+    let _ = std::fs::remove_dir_all(dir);
+}

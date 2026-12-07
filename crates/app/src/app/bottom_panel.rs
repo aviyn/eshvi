@@ -1114,6 +1114,7 @@ impl VimApp {
     /// opens files), at a line and column (from 1; line 0: where the file has the cursor).
     pub(super) fn open_file_at(&self, path: &std::path::Path, line: usize, col: usize) {
         let code = "local path, line, col = ...
+            if not Eshvi.path_ok(path) then return end
             local win = Eshvi.editor_window()
             if win then vim.api.nvim_set_current_win(win) end
             vim.cmd('drop ' .. vim.fn.fnameescape(path))
