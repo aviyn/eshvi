@@ -9227,6 +9227,11 @@ fn started_from_the_dock_the_latest_session_comes_back() {
     let cwd = ask(&bridge, &mut ed, "vim.fn.getcwd()");
     assert_eq!(std::fs::canonicalize(&cwd).unwrap(), std::fs::canonicalize(&two).unwrap(), "{cwd}");
     quit(&bridge);
+    // `/` asked for (`eshvi /`, File › New Window): it is that folder, not the latest session.
+    let (bridge, mut ed) = session_nvim(&sessions, std::path::Path::new("/"), &["--cmd", "let g:eshvi_folder_given = 1"], true);
+    pump_for(&bridge, &mut ed, Duration::from_millis(500), |_| false);
+    assert_eq!(ask(&bridge, &mut ed, "vim.fn.expand('%:t') .. vim.fn.getcwd()"), "/");
+    quit(&bridge);
     // `/` gets no session of its own: still the two folders'.
     let autos = std::fs::read_dir(sessions.join("auto")).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().ends_with(".vim")).count();
     assert_eq!(autos, 2);

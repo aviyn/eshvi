@@ -544,6 +544,10 @@ local function restore_auto()
   local dir = cwd()
   local base
   if is_home_or_root(dir) then
+    -- (Started from the Dock: the latest session. Given the folder: its own, none.)
+    if vim.g.eshvi_folder_given == 1 then
+      return
+    end
     base = latest_auto()
   else
     base = auto_base(dir)

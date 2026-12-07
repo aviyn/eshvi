@@ -73,10 +73,19 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    // `eshvi <folder>`: start there, as if run from there.
+    // A relative `--nvim` is from where Eshvi was started: made absolute before the
+    // folder argument moves it, so it holds there and in New Window's, which start
+    // elsewhere too.
+    if let Ok(here) = std::env::current_dir() {
+        opts.nvim = new_window::absolute_program(&opts.nvim, &here);
+    }
+
+    // `eshvi <folder>`: start there, as if run from there. Neovim is told it was asked
+    // for (`g:eshvi_folder_given`): the home folder, given, isn't "started from the
+    // Dock", which restores the latest session of any folder.
     if let Some(folder) = new_window::folder_arg(&opts.nvim_args) {
         if std::env::set_current_dir(&folder).is_ok() {
-            opts.nvim_args.clear();
+            opts.nvim_args = vec!["--cmd".into(), "let g:eshvi_folder_given = 1".into()];
         }
     }
 

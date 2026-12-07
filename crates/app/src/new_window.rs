@@ -13,6 +13,17 @@ pub fn folder_arg(nvim_args: &[String]) -> Option<PathBuf> {
     }
 }
 
+/// `program` as a path from `dir` when it is a relative path (`./build/bin/nvim`, not
+/// `nvim`, which is looked up on PATH wherever it starts).
+pub fn absolute_program(program: &str, dir: &Path) -> String {
+    let path = Path::new(program);
+    if program.contains('/') && path.is_relative() {
+        dir.join(path).to_string_lossy().into_owned()
+    } else {
+        program.to_owned()
+    }
+}
+
 /// The command that starts a new Eshvi on `folder`: same `--nvim` and
 /// `--font-size` as this one, no files, detached from this process.
 pub fn command(exe: &Path, folder: &Path, nvim: &str, font_size: Option<f32>, pos: Option<[f32; 2]>) -> Command {
@@ -77,6 +88,15 @@ pub fn activate_if_asked(activate: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relative_nvim_is_from_where_eshvi_started() {
+        let here = Path::new("/work");
+        assert_eq!(absolute_program("./build/bin/nvim", here), "/work/./build/bin/nvim");
+        assert_eq!(absolute_program("build/nvim", here), "/work/build/nvim");
+        assert_eq!(absolute_program("/opt/nvim", here), "/opt/nvim");
+        assert_eq!(absolute_program("nvim", here), "nvim", "on PATH");
+    }
 
     #[test]
     fn folder_arg_rule() {
