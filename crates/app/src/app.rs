@@ -164,6 +164,9 @@ pub struct VimApp {
     /// Neovim asked something while this had the keyboard: it gets it back once answered
     /// (`follow_prompt`).
     prompt_return: Option<Focus>,
+    /// The status bar's held widths for the progress and the position, and the file
+    /// and font size they are for (`status::Bar::held`).
+    status_held: ((String, u32), [f32; 2]),
     /// `[agent] font`: the agent panel's own font, if any.
     agent_font: Option<FontSpec>,
     terminal_font: Option<FontSpec>,
@@ -533,6 +536,7 @@ impl VimApp {
             diff_cmd: None,
             diff_colon: None,
             prompt_return: None,
+            status_held: Default::default(),
             smooth_scroll: config.smooth_scroll.unwrap_or(true),
             scroll_clock: None,
             scrollbars: crate::scrollbar::Scrollbars::new(config.scrollbar.unwrap_or_default()),

@@ -185,6 +185,9 @@ pub(super) struct Bar {
     pub filetype: Option<(String, String)>,
     pub progress: String,
     pub position: String,
+    /// The widths the progress and the position have had (for this file): they
+    /// don't shrink, so the items before them stay put as the numbers change.
+    pub held: [f32; 2],
 }
 
 /// The bar's colors.
@@ -214,6 +217,8 @@ pub(super) struct Hits {
     /// them is free).
     pub left_end: f32,
     pub right_start: f32,
+    /// The widths the progress and the position were given (`Bar::held` next time).
+    pub held: [f32; 2],
 }
 
 /// The error and warning counts' size: an icon, the number, and the next.
@@ -286,9 +291,15 @@ pub(super) fn paint(p: &Painter, rect: Rect, bar: &Bar, pal: &Palette, font: &Fo
     if let Some((name, _)) = &bar.filetype {
         right.push(whole(Slot::Filetype, icon + icon_gap + text(name, pal.fg).size().x));
     }
-    for (slot, s) in [(Slot::Progress, &bar.progress), (Slot::Position, &bar.position)] {
+    // Numbers measured in the widest digit, and never narrower than before: the
+    // proportional font's digits differ in width, and "9" to "10" adds one.
+    let widest = ('0'..='9').max_by(|a, b| text(&a.to_string(), pal.fg).size().x.total_cmp(&text(&b.to_string(), pal.fg).size().x)).unwrap_or('0');
+    let numbers_w = |s: &str| text(&s.chars().map(|c| if c.is_ascii_digit() { widest } else { c }).collect::<String>(), pal.fg).size().x;
+    let mut held = [0.0; 2];
+    for (i, (slot, s)) in [(Slot::Progress, &bar.progress), (Slot::Position, &bar.position)].into_iter().enumerate() {
         if !s.is_empty() {
-            right.push(whole(slot, text(s, pal.fg).size().x));
+            held[i] = numbers_w(s).max(bar.held[i]);
+            right.push(whole(slot, held[i]));
         }
     }
 
@@ -297,7 +308,7 @@ pub(super) fn paint(p: &Painter, rect: Rect, bar: &Bar, pal: &Palette, font: &Fo
     let fill_rect = |x: f32, w: f32| {
         Rect::from_x_y_ranges((x - HOVER_PAD)..=(x + w + HOVER_PAD), (rect.min.y + style::HAIRLINE + style::GAP / 2.0)..=(rect.max.y - style::GAP / 2.0))
     };
-    let mut hits = Hits { left_end: rect.min.x + EDGE, right_start: rect.max.x - EDGE, ..Hits::default() };
+    let mut hits = Hits { left_end: rect.min.x + EDGE, right_start: rect.max.x - EDGE, held, ..Hits::default() };
     // `text` cut to `width` with "…".
     let cut = |s: &str, width: f32, color: Color32| {
         let mut job = egui::text::LayoutJob::single_section(s.to_owned(), egui::TextFormat::simple(font.clone(), color));
@@ -348,9 +359,10 @@ pub(super) fn paint(p: &Painter, rect: Rect, bar: &Bar, pal: &Palette, font: &Fo
         p.galley(centered(x + icon + icon_gap, &g), g, pal.fg);
         hits.right_start = hits.right_start.min(x);
     }
+    // Right-aligned in their room, so their right edges stay put too.
     for (slot, s) in [(Slot::Progress, &bar.progress), (Slot::Position, &bar.position)] {
-        if let Some((x, _)) = at(slot) {
-            p.text(Pos2::new(x, cy), Align2::LEFT_CENTER, s, font.clone(), pal.fg);
+        if let Some((x, w)) = at(slot) {
+            p.text(Pos2::new(x + w, cy), Align2::RIGHT_CENTER, s, font.clone(), pal.fg);
             hits.right_start = hits.right_start.min(x);
         }
     }
@@ -432,8 +444,17 @@ impl VimApp {
             filetype,
             progress: view.map_or_else(String::new, |v| progress_text(v.curline + 1, v.line_count)),
             position: view.map_or_else(String::new, |v| position_text(v.curline + 1, v.curcol + 1, &self.status)),
+            held: {
+                // Held per file and font size; another one starts over.
+                let key = (self.status.path.clone(), font.size.to_bits());
+                if self.status_held.0 != key {
+                    self.status_held = (key, [0.0; 2]);
+                }
+                self.status_held.1
+            },
         };
         let hits = paint(painter, bar_rect, &bar, &pal, &font, &mut self.icons);
+        self.status_held.1 = hits.held;
         self.native_bar_rect = Some(bar_rect);
         self.branch_rect = hits.branch;
         self.problems_rect = hits.counts;
@@ -642,7 +663,38 @@ mod tests {
             filetype: Some(("rust".into(), IconTheme::get().file_icon("a.rs").to_owned())),
             progress: progress_text(40, 100),
             position: "40:13".into(),
+            held: [0.0; 2],
         }
+    }
+
+    /// The items before the position stay put as its numbers change width: the
+    /// widths it has had are held, and the digits are measured as the widest.
+    #[test]
+    fn the_right_items_stay_put_as_the_numbers_change() {
+        use egui_kittest::Harness;
+        let chrome = crate::style::tests::themes()[0].1;
+        let hits_of = |bar: Bar| {
+            let hits = std::rc::Rc::new(std::cell::Cell::new(Hits::default()));
+            let out = hits.clone();
+            let mut icons = IconTextures::default();
+            let mut harness = Harness::builder().with_size(Vec2::new(770.0, 124.0)).build_ui(move |ui| {
+                let rect = Rect::from_min_size(Pos2::new(5.0, 100.0), Vec2::new(760.0, 24.0));
+                let pal = Palette::new(None, chrome);
+                out.set(paint(ui.painter(), rect, &bar, &pal, &FontId::proportional(12.0), &mut icons));
+            });
+            harness.run();
+            hits.get()
+        };
+        let at = |line: &str, held: [f32; 2]| hits_of(Bar { position: format!("{line}:1"), held, ..sample() });
+        // Same number of digits: the same room, whichever digits.
+        let one = at("1", [0.0; 2]);
+        assert_eq!(one.right_start, at("8", [0.0; 2]).right_start);
+        // One more digit: wider unless held; held, the room stays what it grew to.
+        let ten = at("10", one.held);
+        assert!(ten.right_start < one.right_start);
+        let back = at("9", ten.held);
+        assert_eq!(back.right_start, ten.right_start, "back to one digit, nothing moves");
+        assert_eq!(back.held, ten.held);
     }
 
     /// The bar in dark and light, wide and narrow, with the pointer on the
