@@ -11,6 +11,7 @@ pub mod keys;
 pub mod mouse;
 mod palette;
 pub mod proc;
+mod progress;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -30,6 +31,7 @@ use alacritty_terminal::tty::{self, Shell};
 
 pub use crate::core::{CursorDraw, Dims, Snapshot, Span, ViKey, ViOutcome};
 pub use crate::palette::Palette;
+pub use crate::progress::{Progress, Report};
 
 /// Where a terminal's view is in its scrollback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,6 +180,8 @@ pub enum Event {
     ClipboardStore(String),
     /// The cursor starts or stops blinking.
     CursorBlinking,
+    /// OSC 9;4: the program reports its progress (or that it has none to show).
+    Progress(Progress),
     /// The process ended: its exit code, or the signal that ended it.
     Exit { code: Option<i32>, signal: Option<i32> },
 }
@@ -199,6 +203,8 @@ struct Shared {
     interrupts: AtomicU64,
     /// Set once the event loop exists: how the terminal answers the program.
     sender: OnceLock<EventLoopSender>,
+    /// The latest OSC 9;4 report, if the program ever made one.
+    progress: Mutex<Option<Report>>,
     wake: Option<Wake>,
 }
 
@@ -228,6 +234,21 @@ struct Proxy {
 }
 
 impl Proxy {
+    /// A progress report was read from the program's output.
+    fn progress(&self, progress: Progress) {
+        let at = std::time::SystemTime::now();
+        {
+            let mut latest = self.shared.progress.lock().unwrap();
+            let was_running = latest.is_some_and(|r| r.progress.is_running());
+            let started = match *latest {
+                Some(r) if was_running || !progress.is_running() => r.started,
+                _ => progress.is_running().then_some(at),
+            };
+            *latest = Some(Report { seq: latest.map_or(1, |r| r.seq + 1), progress, at, started });
+        }
+        self.send(Event::Progress(progress));
+    }
+
     fn send(&self, event: Event) {
         let _ = self.events.send(event);
         self.shared.wake();
@@ -361,6 +382,7 @@ impl Terminal {
             typed: AtomicU64::new(0),
             interrupts: AtomicU64::new(0),
             sender: OnceLock::new(),
+            progress: Mutex::new(None),
             wake: opts.wake,
         });
         let (tx, rx) = channel();
@@ -373,6 +395,7 @@ impl Terminal {
             ..Config::default()
         };
         let term = Arc::new(FairMutex::new(Term::new(config, &Dims { cols: size.cols as usize, rows: size.rows as usize }, proxy.clone())));
+        let pty = progress::TappedPty::new(pty, proxy.clone())?;
         let event_loop = EventLoop::new(term.clone(), proxy, pty, true, false)?;
         let sender = event_loop.channel();
         let _ = shared.sender.set(sender.clone());
@@ -409,6 +432,7 @@ impl Terminal {
             typed: AtomicU64::new(0),
             interrupts: AtomicU64::new(0),
             sender: OnceLock::new(),
+            progress: Mutex::new(None),
             wake,
         });
         let (tx, rx) = channel();
@@ -522,6 +546,11 @@ impl Terminal {
     pub fn at_shell_prompt(&self) -> bool {
         use std::os::fd::AsRawFd;
         self.master.as_ref().is_some_and(|m| proc::foreground_pgid(m.as_raw_fd() as RawFd) == Some(self.pid))
+    }
+
+    /// The program's latest OSC 9;4 report (none until it made one).
+    pub fn progress(&self) -> Option<Report> {
+        *self.shared.progress.lock().unwrap()
     }
 
     /// What happened since the last call.
@@ -925,6 +954,33 @@ mod tests {
         assert!(seen.contains(&Event::ClipboardStore("hi".into())));
         assert_eq!(seen.iter().filter(|e| matches!(e, Event::ClipboardStore(_))).count(), 1);
         assert_eq!(t.bells(), 1);
+    }
+
+    #[test]
+    fn progress_reports_arrive_as_events_and_as_the_latest_report() {
+        let t = sh("printf 'a\\033]9;4;3;0\\007b\\033]9;4;0;0\\033\\\\c'; sleep 0.3; printf '\\033]9;4;1;50\\007\\033]9;note\\007'; sleep 5", 30, 5);
+        let mut seen = Vec::new();
+        wait_for("the reports", || {
+            seen.extend(t.events());
+            seen.iter().filter(|e| matches!(e, Event::Progress(_))).count() == 3
+        });
+        let got: Vec<_> = seen.iter().filter_map(|e| if let Event::Progress(p) = e { Some(*p) } else { None }).collect();
+        assert_eq!(got, [Progress::Indeterminate, Progress::None, Progress::Normal(50)]);
+        let r = t.progress().unwrap();
+        assert_eq!((r.seq, r.progress), (3, Progress::Normal(50)));
+        assert!(r.started.unwrap() > r.at - std::time::Duration::from_secs(5) && r.started.unwrap() <= r.at);
+        assert_eq!(screen(&t), ["abc"], "the sequences are not shown");
+    }
+
+    #[test]
+    fn a_terminal_has_no_conemu_variable_unless_given() {
+        let t = sh("printf \"[$ConEmuANSI]\"; sleep 5", 20, 3);
+        wait_for("the output", || screen(&t).first().is_some_and(|r| r.starts_with('[')));
+        assert!(std::env::var_os("ConEmuANSI").is_some() || screen(&t) == ["[]"], "not set by the terminal itself");
+        let mut o = SpawnOptions::new(vec!["/bin/sh".into(), "-c".into(), "printf \"[$ConEmuANSI]\"; sleep 5".into()], size(20, 3));
+        o.env = vec![("ConEmuANSI".into(), "ON".into())];
+        let t = Terminal::spawn(o).unwrap();
+        wait_for("the output", || screen(&t) == ["[ON]"]);
     }
 
     #[test]

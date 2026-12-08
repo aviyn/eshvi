@@ -9,3 +9,4 @@ publish = false
 alacritty_terminal = "0.26"
 log.workspace = true
 libc = "0.2"
+polling = "3"
