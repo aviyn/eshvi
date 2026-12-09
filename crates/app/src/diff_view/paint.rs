@@ -164,6 +164,7 @@ impl DiffView {
         let body = Rect::from_min_max(find_bar.left_bottom(), rect.max);
         self.viewport_h = body.height();
         self.body = body;
+        self.resized(body.height());
         self.focused = focused;
         self.ptr = ui.input(|i| i.pointer.hover_pos());
         self.prepare();
@@ -183,7 +184,9 @@ impl DiffView {
             }
         }
         if self.pin.is_none() {
-            self.scroll = self.scroll.clamp(0.0, self.max_scroll());
+            let (scroll, rest) = super::keep_top(self.scroll, self.rest, self.max_scroll(), false);
+            self.scroll = scroll;
+            self.rest = rest;
         }
         // The row the pointer is on (its change shows its buttons: also while the
         // pointer is on one of them, which are over the rows and take the hover).
@@ -383,10 +386,13 @@ impl DiffView {
         if self.divider(ui, resp, body, hits) {
             return;
         }
-        let (pressed, down, pos, shift) =
-            ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.interact_pos(), i.modifiers.shift));
+        let (pressed, down, pos, shift, origin) =
+            ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.interact_pos(), i.modifiers.shift, i.pointer.press_origin()));
         let Some(pos) = pos else { return };
-        if pressed && resp.hovered() && !self.bar_drag {
+        // (A press is where it was made: the pointer may have moved on in the same frame.)
+        let origin = origin.filter(|_| pressed).unwrap_or(pos);
+        if pressed && resp.hovered() && !self.bar_drag && super::takes_press(origin, body, &self.covered, self.busy) {
+            let pos = origin;
             self.anchor = self.anchor.filter(|_| shift);
             match hits.at(pos) {
                 Some(Hit::Header(i)) => {

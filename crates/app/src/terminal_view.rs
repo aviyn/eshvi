@@ -298,6 +298,53 @@ struct Find {
     forward: bool,
 }
 
+/// The least time between two resizes of a grid (window resizes make many).
+const RESIZE_EVERY: Duration = Duration::from_millis(100);
+
+/// What to do about the grid's size this frame.
+#[derive(Debug, PartialEq)]
+enum Step<T> {
+    /// Resize to this now.
+    Apply(T),
+    /// Not yet: look again after this long (it is the last change that counts).
+    Wait(Duration),
+    /// Nothing to do.
+    Idle,
+}
+
+/// When a grid takes the size the room has: the first time at once; never while the user is
+/// dragging a panel's edge (it would redraw the program at each step: the shell repaints its
+/// prompt as the text reflows, and the two don't agree); else at most once per `every`, the
+/// last size always.
+struct ResizeGate<T> {
+    applied: Option<T>,
+    at: Option<Instant>,
+    every: Duration,
+}
+
+impl<T: Copy + PartialEq> ResizeGate<T> {
+    fn new(every: Duration) -> Self {
+        Self { applied: None, at: None, every }
+    }
+
+    /// The size the grid has.
+    fn applied(&self) -> Option<T> {
+        self.applied
+    }
+
+    fn step(&mut self, now: Instant, target: T, holding: bool) -> Step<T> {
+        if self.applied == Some(target) || (holding && self.applied.is_some()) {
+            return Step::Idle;
+        }
+        if let Some(wait) = self.at.and_then(|at| self.every.checked_sub(now.saturating_duration_since(at))).filter(|w| !w.is_zero()) {
+            return Step::Wait(wait);
+        }
+        self.applied = Some(target);
+        self.at = Some(now);
+        Step::Apply(target)
+    }
+}
+
 /// One terminal and how it is drawn.
 pub struct TerminalView {
     term: Terminal,
@@ -330,6 +377,9 @@ pub struct TerminalView {
     /// What the app draws over the view (its popups, as of the last frame): the pointer
     /// there is theirs.
     pub covered: Vec<Rect>,
+    /// A panel's edge is being dragged (the app says): the grid keeps its size until it ends.
+    pub hold_size: bool,
+    gate: ResizeGate<term::Size>,
 }
 
 impl TerminalView {
@@ -354,6 +404,8 @@ impl TerminalView {
             rect: Rect::ZERO,
             bar_drag: false,
             covered: Vec::new(),
+            hold_size: false,
+            gate: ResizeGate::new(RESIZE_EVERY),
         }
     }
 
@@ -435,11 +487,22 @@ impl TerminalView {
         let area = rect.shrink2(Vec2::new(style::GAP, style::GAP / 2.0));
         let cols = ((area.width() / cw).floor() as usize).clamp(2, u16::MAX as usize);
         let rows = ((area.height() / ch).floor() as usize).clamp(1, u16::MAX as usize);
-        self.origin = area.min;
-        self.grid = (cols, rows);
         self.rect = rect;
         let ppp = ctx.pixels_per_point();
-        self.term.resize(term::Size { cols: cols as u16, rows: rows as u16, cell_w: (cw * ppp) as u16, cell_h: (ch * ppp) as u16 });
+        // The grid changes size when the room has settled: not at every frame of a drag of
+        // the panel's edge (the program redraws at each, and the text reflows in between).
+        let target = term::Size { cols: cols as u16, rows: rows as u16, cell_w: (cw * ppp) as u16, cell_h: (ch * ppp) as u16 };
+        match self.gate.step(Instant::now(), target, self.hold_size) {
+            Step::Apply(size) => self.term.resize(size),
+            Step::Wait(wait) => ctx.request_repaint_after(wait),
+            Step::Idle => {}
+        }
+        // (What is drawn is the grid it has: anchored at the bottom when it is taller than the room.)
+        let have = self.gate.applied().unwrap_or(target);
+        self.grid = (have.cols as usize, have.rows as usize);
+        let grid_h = have.rows as f32 * ch;
+        let top = if grid_h > area.height() { area.max.y - grid_h } else { area.min.y };
+        self.origin = Pos2::new(area.min.x, top);
         self.term.set_key_options(KeyOptions { option_as_meta: look.option_as_meta });
         self.term.set_palette(look.palette());
         if focused != self.focused {
@@ -1127,6 +1190,37 @@ pub fn drain_hidden(ctx: &egui::Context, term: &term::Terminal) {
 mod tests {
     use super::*;
     use term::SpawnOptions;
+
+    #[test]
+    fn the_grid_takes_its_first_size_at_once_then_holds_while_a_panel_edge_is_dragged() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut g = ResizeGate::new(Duration::from_millis(100));
+        assert_eq!(g.step(t0, 10, true), Step::Apply(10));
+        // Dragging: no resize at any step, however long it takes.
+        for (i, size) in [11, 12, 13, 14].into_iter().enumerate() {
+            assert_eq!(g.step(ms(500 * (i as u64 + 1)), size, true), Step::Idle);
+        }
+        // Let go: the one resize, at once (it has been long since the last).
+        assert_eq!(g.step(ms(3000), 14, false), Step::Apply(14));
+        assert_eq!(g.step(ms(3001), 14, false), Step::Idle);
+        assert_eq!(g.applied(), Some(14));
+    }
+
+    #[test]
+    fn a_window_resize_makes_at_most_one_resize_per_interval_and_ends_on_the_last_size() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut g = ResizeGate::new(Duration::from_millis(100));
+        assert_eq!(g.step(t0, 1, false), Step::Apply(1));
+        assert_eq!(g.step(ms(20), 2, false), Step::Wait(Duration::from_millis(80)));
+        assert_eq!(g.step(ms(60), 3, false), Step::Wait(Duration::from_millis(40)));
+        assert_eq!(g.applied(), Some(1));
+        // The wait is over: the last size is the one that is taken.
+        assert_eq!(g.step(ms(100), 3, false), Step::Apply(3));
+        // Back to the size it has: nothing.
+        assert_eq!(g.step(ms(110), 3, false), Step::Idle);
+    }
 
     #[test]
     fn hit_testing_finds_the_cell_and_its_half() {

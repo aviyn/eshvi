@@ -1654,3 +1654,82 @@ fn dragging_the_scroll_bar_scrolls_the_view_and_a_click_on_its_track_jumps() {
     assert!(s.view.scroll < max / 4.0, "{}", s.view.scroll);
     s.bars.release();
 }
+
+#[test]
+fn a_press_is_the_rows_only_where_nothing_else_is() {
+    let body = egui::Rect::from_min_max(egui::pos2(0.0, 30.0), egui::pos2(500.0, 400.0));
+    let edge = egui::Rect::from_min_max(egui::pos2(0.0, 396.0), egui::pos2(500.0, 404.0));
+    let at = |x: f32, y: f32, busy: bool| takes_press(egui::pos2(x, y), body, std::slice::from_ref(&edge), busy);
+    assert!(at(100.0, 200.0, false));
+    // On the panel's edge, where it reaches into the body.
+    assert!(!at(100.0, 398.0, false));
+    // Made outside (the pointer dragged in).
+    assert!(!at(100.0, 450.0, false));
+    assert!(!at(-5.0, 200.0, false));
+    // Something else has the pointer.
+    assert!(!at(100.0, 200.0, true));
+}
+
+#[test]
+fn the_top_line_stays_when_the_room_changes_height() {
+    let r = repo("resize", 20, &[3]);
+    let mut v = view(&r, 20);
+    v.viewport_h = 400.0;
+    settle(&mut v);
+    v.resized(400.0);
+    let end = v.max_scroll();
+    v.scroll = end - 40.0;
+    // (The cursor is somewhere else: not what keeps the view.)
+    v.cursor = Cursor { section: 0, row: None };
+    let top = v.scroll;
+    // The room grows past the end: the top line stays put (it would be pulled up by the clamp).
+    v.viewport_h = 600.0;
+    v.resized(600.0);
+    assert_eq!(v.scroll, v.max_scroll());
+    assert!(v.rest.is_some());
+    let (s, _) = keep_top(v.scroll, v.rest, v.max_scroll(), false);
+    assert_eq!(s, v.scroll);
+    // And back where it was as the room shrinks again.
+    v.viewport_h = 400.0;
+    v.resized(400.0);
+    let (s, _) = keep_top(v.scroll, v.rest, v.max_scroll(), false);
+    assert_eq!(s, top);
+}
+
+#[test]
+fn keep_top_remembers_the_want_only_while_the_scroll_is_where_it_was_put() {
+    // Pushed up by the end of the files at a height change.
+    let (s, rest) = keep_top(500.0, None, 300.0, true);
+    assert_eq!((s, rest), (300.0, Some((500.0, 300.0))));
+    // Frames on, the same: it stays remembered; the room shrinks and the want is met.
+    assert_eq!(keep_top(300.0, rest, 300.0, false), (300.0, rest));
+    assert_eq!(keep_top(300.0, rest, 520.0, false), (500.0, None));
+    // The user scrolled in between: that is what is wanted now.
+    assert_eq!(keep_top(120.0, rest, 520.0, false), (120.0, None));
+    // Without a height change, a clamp is just a clamp.
+    assert_eq!(keep_top(500.0, None, 300.0, false), (300.0, None));
+}
+
+#[test]
+fn a_cursor_that_was_in_view_is_kept_in_it_when_the_room_shrinks() {
+    let r = repo("resize2", 20, &[]);
+    let mut v = view(&r, 20);
+    v.viewport_h = 800.0;
+    settle(&mut v);
+    v.resized(800.0);
+    v.scroll = 0.0;
+    // A header low in the view.
+    let tops = v.tops();
+    let i = tops.iter().position(|t| *t > 500.0 && *t < 700.0).expect("a section there");
+    v.cursor = Cursor { section: i, row: None };
+    v.viewport_h = 300.0;
+    v.resized(300.0);
+    let (y, h) = v.y_of(v.cursor);
+    assert!(y >= v.scroll && y + h <= v.scroll + 300.0, "{y} in {}..{}", v.scroll, v.scroll + 300.0);
+    // One that wasn't in view stays out of it, and the top line stays.
+    v.scroll = 0.0;
+    v.cursor = Cursor { section: 15, row: None };
+    v.viewport_h = 200.0;
+    v.resized(200.0);
+    assert_eq!(v.scroll, 0.0);
+}

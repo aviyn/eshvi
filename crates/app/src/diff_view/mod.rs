@@ -249,6 +249,16 @@ pub struct DiffView {
     body: egui::Rect,
     /// The scroll bar is being dragged: its press and drag are not the rows'.
     pub bar_drag: bool,
+    /// Where the app has something else to press (a panel's edge reaches into the view, a
+    /// popup is over it): a press there isn't the rows'.
+    pub covered: Vec<egui::Rect>,
+    /// Something else has the pointer (a panel's edge is being dragged): no press is the rows'.
+    pub busy: bool,
+    /// The height of the rows' room as of the last frame.
+    last_h: f32,
+    /// Where the scroll was before a change of height made it give way (the room grew past
+    /// the end), and where it was put: it goes back as the room shrinks again.
+    rest: Option<(f32, f32)>,
     /// A file whose header is to stay at the top while the files around it
     /// are read (their sizes move it): from opening at a file, or jumping to one.
     pin: Option<usize>,
@@ -278,6 +288,27 @@ pub struct DiffView {
     pub find: Option<Find>,
 }
 
+/// The scroll, as it is wanted: `scroll`, unless it is past `max` (the end of the files, with the
+/// room as it is) or `rest` (an earlier want, with where it was put) says it was pushed there by
+/// the room's height. Returns the scroll and what to remember. `resizing`: the room changed height.
+pub(crate) fn keep_top(scroll: f32, rest: Option<(f32, f32)>, max: f32, resizing: bool) -> (f32, Option<(f32, f32)>) {
+    // Moved by something else since it was put: that is what is wanted now.
+    let rest = rest.filter(|&(_, put)| (scroll - put).abs() < 0.01);
+    let want = rest.map_or(scroll, |(want, _)| want);
+    let put = want.clamp(0.0, max);
+    if want > max && (resizing || rest.is_some()) {
+        (put, Some((want, put)))
+    } else {
+        (put, None)
+    }
+}
+
+/// Whether a press at `origin` (where it was made) is the rows': it is inside the body, not over
+/// what the app has there for something else, and nothing else has the pointer.
+pub(crate) fn takes_press(origin: egui::Pos2, body: egui::Rect, covered: &[egui::Rect], busy: bool) -> bool {
+    !busy && body.contains(origin) && !covered.iter().any(|r| r.contains(origin))
+}
+
 impl DiffView {
     pub fn new(req: Request, opts: Options, wake: impl Fn() + Send + Sync + 'static) -> Self {
         let worker = Worker::new(wake);
@@ -299,6 +330,10 @@ impl DiffView {
             scroll_x: 0.0,
             body: egui::Rect::ZERO,
             bar_drag: false,
+            covered: Vec::new(),
+            busy: false,
+            last_h: 0.0,
+            rest: None,
             pin: None,
             cursor: Cursor { section: 0, row: None },
             anchor: None,
@@ -569,6 +604,27 @@ impl DiffView {
 
     pub fn max_scroll(&self) -> f32 {
         (self.content_height() - self.viewport_h).max(0.0)
+    }
+
+    /// The rows' room is `h` high now (it was `last_h`): the top line stays where it is, even
+    /// when the room grows past the end of the files (and again where it was when it shrinks
+    /// back), unless the cursor would leave the view: then it is brought in.
+    pub fn resized(&mut self, h: f32) {
+        let was = std::mem::replace(&mut self.last_h, h);
+        if was <= 0.0 || (was - h).abs() < 0.5 || self.pin.is_some() {
+            return;
+        }
+        let in_view = |v: &Self, bottom: f32| {
+            let (y, hh) = v.y_of(v.cursor);
+            y >= v.scroll && y + hh <= v.scroll + bottom
+        };
+        let seen = !self.sections.is_empty() && in_view(self, was);
+        let (scroll, rest) = keep_top(self.scroll, self.rest, self.max_scroll(), true);
+        self.scroll = scroll;
+        self.rest = rest;
+        if seen && !in_view(self, h) {
+            self.reveal(false);
+        }
     }
 
     pub fn scroll_by(&mut self, dy: f32) {

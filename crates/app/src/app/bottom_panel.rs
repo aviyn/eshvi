@@ -549,6 +549,12 @@ impl VimApp {
         self.panel_enabled && self.bottom.shown && self.bottom.rect.is_some_and(|r| r.contains(pos))
     }
 
+    /// A panel's edge (the bottom panel's, the agent's or the side bar's) is being dragged:
+    /// the terminals keep their size until it ends, and the diff view isn't a press's.
+    pub(super) fn dragging_edge(&self, ctx: &egui::Context) -> bool {
+        self.bottom.resize.is_some() || ctx.dragged_id().is_some()
+    }
+
     /// The band along the strip's top edge that resizes the panel.
     pub(super) fn bottom_resize_zone(&self) -> Option<Rect> {
         let strip = self.bottom.hits.strip.filter(|_| self.panel_enabled && self.bottom.shown)?;
@@ -1436,6 +1442,7 @@ impl VimApp {
             copy_on_select: self.config.terminal.copy_on_select,
             middle_click_paste: self.config.terminal.middle_click_paste,
         };
+        let hold = self.dragging_edge(ui.ctx());
         let ids = self.bottom.shown_terminals();
         let width = if ids.len() == 2 { ((content.width() - style::HAIRLINE) / 2.0).floor() } else { content.width() };
         for (n, id) in ids.iter().enumerate() {
@@ -1445,6 +1452,7 @@ impl VimApp {
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
             child.set_clip_rect(r.intersect(ui.clip_rect()));
             view.bar_drag = self.scrollbars.dragging();
+            view.hold_size = hold;
             view.covered.clone_from(&self.popup_rects);
             // (Not while the quit dialog is up: it has the keyboard.)
             let o = view.show(&mut child, &look, self.focus == Focus::Terminal(*id) && self.quit_question.is_none());

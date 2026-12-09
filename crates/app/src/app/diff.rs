@@ -135,6 +135,24 @@ impl VimApp {
         }
     }
 
+    /// The handles the panels around the view are resized by, as far as they reach into
+    /// the editor's room: the bottom panel's top edge, and the side bar's and the agent
+    /// panel's inner ones.
+    fn panel_edges(&self, ctx: &egui::Context) -> Vec<Rect> {
+        let grab = ctx.global_style().interaction.resize_grab_radius_side;
+        let mut edges = Vec::new();
+        if let Some(zone) = self.bottom_resize_zone() {
+            edges.push(zone);
+        }
+        if let Some(r) = self.explorer_rect.filter(|_| self.explorer.visible) {
+            edges.push(Rect::from_min_max(Pos2::new(r.max.x - grab, r.min.y), Pos2::new(r.max.x + grab, r.max.y)));
+        }
+        if let Some(r) = self.agents.rect.filter(|_| self.config.agent.enabled && self.agents.shown) {
+            edges.push(Rect::from_min_max(Pos2::new(r.min.x - grab, r.min.y), Pos2::new(r.min.x + grab, r.max.y)));
+        }
+        edges
+    }
+
     /// What the view asked for.
     pub(super) fn diff_action(&mut self, action: Action) {
         match action {
@@ -292,6 +310,10 @@ impl VimApp {
         let code = |bold: bool, italic: bool| fonts.font_id(bold, italic);
         let look = Look { chrome, colors: DiffColors::from_editor(&self.editor), ui: ui_font, code: &code, row_h: m.height, char_w: m.width, bar_h: self.tab_height() };
         view.bar_drag = self.scrollbars.dragging();
+        view.busy = self.dragging_edge(ctx);
+        // The panels' resize handles reach into the view: a press there resizes.
+        view.covered.clone_from(&self.popup_rects);
+        view.covered.extend(self.panel_edges(ctx));
         let actions = view.show(ui, area, &look, self.focus == Focus::Diff);
         self.diff = Some(view);
         for action in actions {

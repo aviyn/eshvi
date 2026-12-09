@@ -942,10 +942,12 @@ impl VimApp {
                 copy_on_select: self.config.terminal.copy_on_select,
                 middle_click_paste: self.config.terminal.middle_click_paste,
             };
+            let hold = self.dragging_edge(&ctx);
             let Some(view) = self.agents.views.get_mut(&id) else { return };
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content));
             child.set_clip_rect(content.intersect(ui.clip_rect()));
             view.bar_drag = self.scrollbars.dragging();
+            view.hold_size = hold;
             view.covered.clone_from(&self.popup_rects);
             // The panel's resize handle reaches into the terminal: a press there resizes,
             // it doesn't start a selection.
