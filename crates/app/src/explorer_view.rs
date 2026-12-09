@@ -109,8 +109,21 @@ fn valid_name(name: &str, allow_nested: bool) -> bool {
         && parts.iter().all(|p| !p.is_empty() && *p != "." && *p != "..")
 }
 
+/// A tree left by a tab switch (another folder shown), with its selection.
+struct CachedTree {
+    tree: Tree,
+    selected: Option<PathBuf>,
+    multi: Vec<PathBuf>,
+}
+
+/// How many folders' trees are kept for coming back to.
+const KEEP_TREES: usize = 8;
+
 pub struct ExplorerView {
     tree: Option<Tree>,
+    /// Trees of other folders, oldest first: a tab page's folder shows as it was left
+    /// (the scroll position is per root too: the list's id).
+    cache: Vec<CachedTree>,
     watcher: Option<TreeWatcher>,
     /// Changed directories waiting to be read again (`poll`).
     settle: crate::explorer::Settle,
@@ -184,6 +197,7 @@ impl ExplorerView {
     pub fn new(visible: bool, show_ignored: bool, font_size: f32) -> Self {
         Self {
             tree: None,
+            cache: Vec::new(),
             watcher: None,
             settle: Default::default(),
             visible,
@@ -231,9 +245,40 @@ impl ExplorerView {
         self.watcher = TreeWatcher::new(&root, move || ctx.request_repaint())
             .map_err(|e| log::warn!("explorer: cannot watch {}: {e}", root.display()))
             .ok();
+        self.edit = None;
+        self.confirm_delete = None;
+        let left = self.tree.take().map(|tree| CachedTree {
+            tree,
+            selected: self.selected.take(),
+            multi: std::mem::take(&mut self.multi),
+        });
+        self.cache.extend(left);
+        if self.cache.len() > KEEP_TREES {
+            self.cache.remove(0);
+        }
+        // A folder seen before comes back as it was left, read again: it wasn't
+        // watched meanwhile.
+        if let Some(i) = self.cache.iter().position(|c| c.tree.root == root) {
+            let CachedTree {
+                mut tree,
+                selected,
+                multi,
+            } = self.cache.remove(i);
+            tree.show_ignored = self.show_ignored;
+            tree.nesting = self.nesting;
+            for dir in tree.loaded_dirs() {
+                tree.refresh(&dir);
+            }
+            self.tree = Some(tree);
+            self.selected = selected;
+            self.multi = multi;
+            self.sync_watched();
+            return;
+        }
         let mut tree = Tree::new(root, self.show_ignored);
         tree.nesting = self.nesting;
         self.tree = Some(tree);
+        self.selected = None;
         if let Some(active) = self.active.clone() {
             self.reveal(&active);
         }
@@ -948,7 +993,7 @@ impl ExplorerView {
         let rest = ui.available_height();
         let body = if self.outline_enabled && self.outline_open { pane_body(rest, row_h, self.outline_height) } else { 0.0 };
         let lists = if self.outline_enabled { (rest - row_h - body).max(row_h * 2.0) } else { rest };
-        ScrollArea::vertical().max_height(lists).auto_shrink([false, false]).show(ui, |ui| {
+        ScrollArea::vertical().id_salt(self.root().map(Path::to_path_buf)).max_height(lists).auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             for (i, row) in rows.iter().enumerate() {
                 if let Some((at, depth)) = new_at {
@@ -1517,6 +1562,78 @@ mod tests {
         let mut v = ExplorerView::new(true, true, 13.0);
         v.tree = Some(Tree::new(root.to_path_buf(), true));
         v
+    }
+
+    fn folder(name: &str, dirs: &[&str]) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("eshvi-cache-{}-{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in dirs {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::create_dir_all(&root).unwrap();
+        root.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn a_folder_seen_before_comes_back_as_it_was_left() {
+        let ctx = egui::Context::default();
+        let (a, b) = (folder("a", &["src/deep", "docs"]), folder("b", &["lib"]));
+        let mut v = ExplorerView::new(true, true, 13.0);
+        v.set_root(a.clone(), &ctx);
+        v.set_dir(&a.join("src"), true);
+        v.set_dir(&a.join("src/deep"), true);
+        v.selected = Some(a.join("src"));
+        v.set_root(b.clone(), &ctx);
+        assert_eq!(v.root(), Some(b.as_path()));
+        assert!(v.expanded_dirs().is_empty() && v.selected.is_none());
+        v.set_dir(&b.join("lib"), true);
+        // The folder changed while it was away: the open folders are read again.
+        std::fs::create_dir_all(a.join("src/new")).unwrap();
+        v.set_root(a.clone(), &ctx);
+        assert_eq!(v.expanded_dirs(), [a.join("src"), a.join("src/deep")]);
+        assert_eq!(v.selected, Some(a.join("src")));
+        assert!(v
+            .tree
+            .as_ref()
+            .unwrap()
+            .rows()
+            .iter()
+            .any(|r| r.path == a.join("src/new")));
+        // The watcher is on the shown one.
+        std::fs::write(a.join("src/x.txt"), "x").unwrap();
+        let w = v.watcher.as_ref().unwrap();
+        assert!(w
+            .changed
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_ok());
+        v.set_root(b.clone(), &ctx);
+        assert_eq!(v.expanded_dirs(), [b.join("lib")]);
+        for d in [a, b] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn only_the_latest_trees_are_kept() {
+        let ctx = egui::Context::default();
+        let dirs: Vec<PathBuf> = (0..KEEP_TREES + 3)
+            .map(|i| folder(&format!("many{i}"), &["x"]))
+            .collect();
+        let mut v = ExplorerView::new(true, true, 13.0);
+        for d in &dirs {
+            v.set_root(d.clone(), &ctx);
+            v.set_dir(&d.join("x"), true);
+        }
+        assert_eq!(v.cache.len(), KEEP_TREES);
+        // The oldest is gone (comes back closed), a recent one kept its open folder.
+        v.set_root(dirs[0].clone(), &ctx);
+        assert!(v.expanded_dirs().is_empty());
+        v.set_root(dirs[dirs.len() - 2].clone(), &ctx);
+        assert_eq!(v.expanded_dirs(), [dirs[dirs.len() - 2].join("x")]);
+        for d in dirs {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 
     #[test]

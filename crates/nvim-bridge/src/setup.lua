@@ -379,14 +379,36 @@ else
   vim.api.nvim_create_autocmd('VimEnter', { once = true, callback = report_term_colors })
 end
 
--- Native explorer: report explicit working directory changes (`:cd`, not
--- 'autochdir' following windows) and the current file, and provide
+-- Native explorer: report the current tab page's working directory (its `:tcd`,
+-- else the global one: not a window's `:lcd`, and not 'autochdir' following
+-- windows) and the current file, and provide
 -- :EshviExplorer [toggle|focus|reveal|show|hide] (and :EshviGit below).
+-- The last global directory reported (a `:cd`): what a tab without a directory of its
+-- own shows under 'autochdir', where the global directory is just the current file's.
+local workspace
 local function report_cwd()
-  if vim.v.event.changed_window then
+  if vim.v.event and vim.v.event.changed_window then
     return
   end
-  vim.rpcnotify(chan, 'gui_cwd', { cwd = vim.fn.getcwd(-1, -1) })
+  local cwd = vim.fn.getcwd(-1, 0)
+  if vim.fn.haslocaldir(-1, 0) ~= 1 then
+    workspace = cwd
+  end
+  vim.rpcnotify(chan, 'gui_cwd', { cwd = cwd })
+end
+-- Another tab page became current: its directory. Under 'autochdir' the global one
+-- follows the windows, so a tab without a `:tcd` shows the workspace last reported.
+local function report_tab_cwd()
+  if vim.o.autochdir and vim.fn.haslocaldir(-1, 0) ~= 1 then
+    if workspace then
+      vim.rpcnotify(chan, 'gui_cwd', { cwd = workspace })
+    end
+    return
+  end
+  if vim.fn.haslocaldir(-1, 0) == 1 then
+    workspace = workspace or vim.fn.getcwd(-1, -1)
+  end
+  report_cwd()
 end
 local function report_buffer()
   -- Not a buffer loaded in the background (bufload(), a plugin's preview):
@@ -404,7 +426,8 @@ local function report_buffer()
   end
 end
 local explorer_group = vim.api.nvim_create_augroup('eshvi_explorer', { clear = true })
-vim.api.nvim_create_autocmd('DirChanged', { group = explorer_group, pattern = 'global', callback = report_cwd })
+vim.api.nvim_create_autocmd('DirChanged', { group = explorer_group, pattern = { 'global', 'tabpage' }, callback = report_cwd })
+vim.api.nvim_create_autocmd({ 'TabEnter', 'TabClosed' }, { group = explorer_group, callback = report_tab_cwd })
 vim.api.nvim_create_autocmd({ 'VimEnter', 'BufEnter', 'BufFilePost', 'FileType' }, { group = explorer_group, callback = report_buffer })
 report_buffer()
 vim.api.nvim_create_user_command('EshviExplorer', function(o)

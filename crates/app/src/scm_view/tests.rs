@@ -1114,3 +1114,44 @@ fn dialog_snapshots() {
     }
     results.unwrap();
 }
+
+#[test]
+fn each_repositorys_state_comes_back_with_its_tab() {
+    let (a, b) = (
+        fixture(),
+        Repo {
+            top: "/work/other".into(),
+            ..fixture()
+        },
+    );
+    let mut v = view_with(Some(a.clone()));
+    v.message = "fix the thing".into();
+    v.collapsed.insert(Section::Staged);
+    v.selected = Some(RowKey {
+        section: Section::Changes,
+        path: a.changes[0].path.clone(),
+    });
+    v.set_repo(Some(b.clone()));
+    // The other repository starts clean.
+    assert!(v.message.is_empty() && v.collapsed.is_empty() && v.selected.is_none());
+    v.message = "other".into();
+    // No repository in between (a folder that is none) loses nothing.
+    v.set_repo(None);
+    v.set_repo(Some(a.clone()));
+    assert_eq!(v.message, "fix the thing");
+    assert!(v.collapsed.contains(&Section::Staged));
+    assert_eq!(
+        v.selected.as_ref().map(|k| &k.path),
+        Some(&a.changes[0].path)
+    );
+    v.set_repo(Some(b));
+    assert_eq!(v.message, "other");
+    // Only the latest are kept.
+    for i in 0..KEEP_REPOS + 2 {
+        v.set_repo(Some(Repo {
+            top: format!("/work/r{i}").into(),
+            ..fixture()
+        }));
+    }
+    assert_eq!(v.saved.len(), KEEP_REPOS);
+}

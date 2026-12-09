@@ -218,6 +218,9 @@ pub struct VimApp {
     saved: bool,
     /// Root whose git status was last requested.
     git_root: Option<std::path::PathBuf>,
+    /// The current tab page's directory, as Neovim last reported it (the explorer's
+    /// root follows it; Source Control uses it when there is no explorer).
+    tab_dir: Option<std::path::PathBuf>,
     /// The status bar's problems indicator (click: diagnostics list).
     problems_rect: Option<Rect>,
     /// Reads `ui_send` data (image protocol, queries, progress bars).
@@ -595,6 +598,7 @@ impl VimApp {
             tabs_modified: HashSet::new(),
             saved: false,
             git_root: None,
+            tab_dir: None,
             problems_rect: None,
             tty: Default::default(),
             lsp_progress: None,
@@ -830,6 +834,16 @@ impl VimApp {
         }
     }
 
+    /// The folder git status is read in: the explorer's root, or the tab page's
+    /// directory when the explorer is off.
+    pub(super) fn git_dir(&self) -> Option<std::path::PathBuf> {
+        git_folder(
+            self.explorer_enabled,
+            self.explorer.root(),
+            self.tab_dir.as_deref(),
+        )
+    }
+
     /// Keep git status current: right away when files change on disk or the
     /// root changes, otherwise every few seconds while the window has focus.
     fn refresh_git(&mut self, ctx: &egui::Context, disk_changed: bool) {
@@ -857,7 +871,7 @@ impl VimApp {
         if disk_changed {
             self.changes.refresh();
         }
-        let Some(root) = self.explorer.root().map(|p| p.to_path_buf()) else { return };
+        let Some(root) = self.git_dir() else { return };
         const PERIOD: std::time::Duration = scm::GIT_PERIOD;
         // (`self.focused` is brought up to date after this: a window that has
         // just gained focus still reads as unfocused here.)
@@ -920,6 +934,29 @@ impl VimApp {
     }
 }
 
+/// The folder Source Control, the status bar's branch and the git decorations follow.
+fn git_folder(
+    explorer: bool,
+    root: Option<&std::path::Path>,
+    tab_dir: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    if explorer { root } else { tab_dir }.map(std::path::Path::to_path_buf)
+}
+
+#[cfg(test)]
+mod git_folder_tests {
+    use super::git_folder;
+    use std::path::Path;
+
+    #[test]
+    fn git_follows_the_explorer_or_else_the_tab() {
+        let (root, tab) = (Path::new("/a"), Path::new("/b"));
+        assert_eq!(git_folder(true, Some(root), Some(tab)), Some("/a".into()));
+        assert_eq!(git_folder(false, None, Some(tab)), Some("/b".into()));
+        assert_eq!(git_folder(false, None, None), None);
+    }
+}
+
 impl eframe::App for VimApp {
     /// ⌘V with an image and no text on the clipboard is an empty paste: a
     /// terminal sends it, and a program like Claude Code then reads the image.
@@ -956,8 +993,12 @@ impl eframe::App for VimApp {
                 BridgeEvent::Gui(GuiEvent::DiffColors(colors)) => self.editor.diff_theme = colors.into_iter().collect(),
                 BridgeEvent::Gui(GuiEvent::TermColors(colors)) => self.editor.term_colors = colors,
                 BridgeEvent::Gui(GuiEvent::Copy(text)) => ctx.copy_text(text),
-                BridgeEvent::Gui(GuiEvent::Cwd(cwd)) if self.explorer_enabled => {
-                    self.explorer.set_root(cwd.into(), ctx);
+                BridgeEvent::Gui(GuiEvent::Cwd(cwd)) => {
+                    let cwd = std::path::PathBuf::from(cwd);
+                    if self.explorer_enabled {
+                        self.explorer.set_root(cwd.clone(), ctx);
+                    }
+                    self.tab_dir = Some(cwd);
                 }
                 BridgeEvent::Gui(GuiEvent::Buffer { path, filetype }) => {
                     self.active_filetype = filetype;

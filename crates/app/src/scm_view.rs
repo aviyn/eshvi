@@ -582,6 +582,27 @@ pub struct ScmView {
     tooltip: Option<Rect>,
     confirm: Option<Confirm>,
     prompt: Option<Prompt>,
+    /// Repositories left by a tab switch, with what the view held for them
+    /// (oldest first, the last `KEEP_REPOS`).
+    saved: Vec<(PathBuf, RepoState)>,
+}
+
+/// How many repositories' view state is kept for coming back to.
+const KEEP_REPOS: usize = 8;
+
+/// What the view holds for one repository: coming back to it (another tab
+/// page's folder) shows it as it was left.
+#[derive(Default)]
+struct RepoState {
+    message: String,
+    merge_filled: bool,
+    merge_text: Option<String>,
+    need_message: bool,
+    selected: Option<RowKey>,
+    multi: Vec<RowKey>,
+    collapsed: HashSet<Section>,
+    graph_selected: Option<(String, Option<String>)>,
+    expanded: HashSet<String>,
 }
 
 /// The width of one lane of the graph.
@@ -724,6 +745,7 @@ impl ScmView {
             tooltip: None,
             confirm: None,
             prompt: None,
+            saved: Vec::new(),
         }
     }
 
@@ -741,55 +763,82 @@ impl ScmView {
             return;
         }
         let moved = self.repo.as_ref().map(|r| &r.top) != repo.as_ref().map(|r| &r.top);
-        // Another repository: the message was for the last one.
-        if moved && self.repo.is_some() {
-            self.message.clear();
-            self.need_message = false;
-            self.merge_filled = false;
-            self.merge_text = None;
+        // Another repository: what the view held (the message, the selection)
+        // was for the last one; it is kept for when its tab comes back.
+        if moved {
+            self.swap_repo_state(repo.as_ref().map(|r| r.top.clone()));
         }
-        match &repo {
-            Some(r) => {
-                // A merge's message goes into the box once, if it's empty;
-                // when the merge is gone (aborted) it goes out again, if
-                // the box still holds just that.
-                match &r.merge_message {
-                    Some(m) if !self.merge_filled => {
-                        self.merge_filled = true;
-                        if self.message.trim().is_empty() {
-                            self.message = m.clone();
-                            self.merge_text = Some(m.clone());
-                        }
-                    }
-                    Some(_) => {}
-                    None => {
-                        self.merge_filled = false;
-                        if self.merge_text.take().is_some_and(|m| m == self.message) {
-                            self.message.clear();
-                        }
+        if let Some(r) = &repo {
+            // A merge's message goes into the box once, if it's empty;
+            // when the merge is gone (aborted) it goes out again, if
+            // the box still holds just that.
+            match &r.merge_message {
+                Some(m) if !self.merge_filled => {
+                    self.merge_filled = true;
+                    if self.message.trim().is_empty() {
+                        self.message = m.clone();
+                        self.merge_text = Some(m.clone());
                     }
                 }
-                if moved {
-                    self.selected = None;
-                    self.multi.clear();
+                Some(_) => {}
+                None => {
+                    self.merge_filled = false;
+                    if self.merge_text.take().is_some_and(|m| m == self.message) {
+                        self.message.clear();
+                    }
                 }
-                // A selected row that left its section (staged, unstaged,
-                // discarded) passes the selection to the one now in its
-                // place, so `s` `s` `s` walks down the list.
-                let gone = |k: &RowKey| find(r, k).is_none();
-                if let Some(key) = self.selected.clone().filter(gone) {
-                    let at = self.repo.as_deref().and_then(|old| key.section.entries(old).iter().position(|e| e.path == key.path));
-                    self.selected = at.and_then(|at| self.successor(r, key.section, at));
-                    self.scroll_to_selected = self.selected.is_some();
-                }
-                self.multi.retain(|k| !gone(k));
             }
-            None => {
-                self.selected = None;
-                self.multi.clear();
+            // A selected row that left its section (staged, unstaged,
+            // discarded) passes the selection to the one now in its
+            // place, so `s` `s` `s` walks down the list.
+            let gone = |k: &RowKey| find(r, k).is_none();
+            if let Some(key) = self.selected.clone().filter(gone) {
+                let at = self.repo.as_deref().and_then(|old| key.section.entries(old).iter().position(|e| e.path == key.path));
+                self.selected = at.and_then(|at| self.successor(r, key.section, at));
+                self.scroll_to_selected = self.selected.is_some();
             }
+            self.multi.retain(|k| !gone(k));
         }
         self.repo = repo.map(Arc::new);
+    }
+
+    /// Put the current repository's state away and bring up `to`'s (empty
+    /// for one not seen before).
+    fn swap_repo_state(&mut self, to: Option<PathBuf>) {
+        // Before the first status (or with no repository): what was typed stays,
+        // unless the repository has a state of its own to come back to.
+        if self.repo.is_none() && !to.as_ref().is_some_and(|t| self.saved.iter().any(|(k, _)| k == t)) {
+            return;
+        }
+        let left = RepoState {
+            message: std::mem::take(&mut self.message),
+            merge_filled: std::mem::take(&mut self.merge_filled),
+            merge_text: self.merge_text.take(),
+            need_message: std::mem::take(&mut self.need_message),
+            selected: self.selected.take(),
+            multi: std::mem::take(&mut self.multi),
+            collapsed: std::mem::take(&mut self.collapsed),
+            graph_selected: self.graph_selected.take(),
+            expanded: std::mem::take(&mut self.expanded),
+        };
+        if let Some(old) = self.repo.as_ref().map(|r| r.top.clone()) {
+            self.saved.retain(|(t, _)| *t != old);
+            self.saved.push((old, left));
+            if self.saved.len() > KEEP_REPOS {
+                self.saved.remove(0);
+            }
+        }
+        let back = to.and_then(|t| self.saved.iter().position(|(k, _)| *k == t)).map(|i| self.saved.remove(i).1);
+        let st = back.unwrap_or_default();
+        self.message = st.message;
+        self.merge_filled = st.merge_filled;
+        self.merge_text = st.merge_text;
+        self.need_message = st.need_message;
+        self.selected = st.selected;
+        self.multi = st.multi;
+        self.collapsed = st.collapsed;
+        self.graph_selected = st.graph_selected;
+        self.expanded = st.expanded;
     }
 
     /// The row to select when the one at `at` in `section` is gone: the row
@@ -1558,7 +1607,7 @@ impl ScmView {
         let body = if self.graph_open { pane_body(rest, look.row_h, self.graph_height) } else { 0.0 };
         let lists = (rest - look.row_h - body).max(look.row_h * 2.0);
         let scroll_to = std::mem::take(&mut self.scroll_to_selected);
-        egui::ScrollArea::vertical().id_salt("eshvi-scm-list").max_height(lists).auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt(("eshvi-scm-list", &repo.top)).max_height(lists).auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             for section in Section::ALL {
                 let entries = section.entries(repo);
@@ -1876,7 +1925,7 @@ impl ScmView {
         // The one active selection: the graph's, or else the lists'.
         let focused = focused && self.selected.is_none();
         let details = self.details.clone();
-        egui::ScrollArea::vertical().id_salt("eshvi-scm-graph").max_height(body).auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt(("eshvi-scm-graph", &repo.top)).max_height(body).auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             if details.commits.is_empty() {
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), look.row_h), Sense::hover());

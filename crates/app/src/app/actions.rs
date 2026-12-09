@@ -23,7 +23,7 @@ impl VimApp {
         // The two views draw with the same sizes.
         self.scm.font_size = self.explorer.font_size;
         self.scm.agent = self.explorer.agent;
-        self.scm.set_root(self.explorer.root());
+        self.scm.set_root(self.git_dir().as_deref());
         if !(visible && self.side == SideView::Git) {
             self.scm.close_dialogs();
         }

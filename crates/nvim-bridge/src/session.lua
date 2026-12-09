@@ -463,6 +463,8 @@ local function load(base, discard, what)
     vim.api.nvim_set_current_win(cur_win)
   end
   vim.cmd('stopinsert')
+  -- The explorer shows the current tab's directory (a session saves each tab's `:tcd`).
+  pcall(vim.api.nvim_exec_autocmds, 'TabEnter', { group = 'eshvi_explorer' })
 
   if type(data.gui) == 'table' then
     gui_state = data.gui

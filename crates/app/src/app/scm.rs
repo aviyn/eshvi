@@ -1,8 +1,6 @@
 //! Source Control in the side bar: which view shows, and the commands that
 //! change it.
 
-use std::path::Path;
-
 use super::*;
 use crate::git::{self, Op, OpDone};
 use crate::side_bar::SideView;
@@ -205,7 +203,7 @@ impl VimApp {
     /// Start `op` in the repository (`Init`: in the explorer's folder).
     fn run_git_op(&mut self, op: Op) {
         let dir = match op {
-            Op::Init => self.explorer.root().map(Path::to_path_buf),
+            Op::Init => self.git_dir(),
             _ => self.scm.top(),
         };
         if let Some(dir) = dir {
