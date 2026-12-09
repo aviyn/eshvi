@@ -9823,19 +9823,24 @@ fn odd_file_names_open_as_themselves_every_way_lua_opens_a_path() {
         std::fs::write(&path, "text\n").unwrap();
         let lit = lua_str(&path.to_string_lossy());
         let is_it = format!("vim.api.nvim_buf_get_name(0) == {lit} and vim.fn.getline(1) == 'text'");
-        let clear = |bridge: &Bridge| bridge.send(UiCommand::Command("silent! %bwipeout!".into()));
+        // (Waited for: `OpenFile` runs as a task of its own and could overtake a wipe still queued,
+        // which would then wipe the file just opened.)
+        let clear = |bridge: &Bridge, ed: &mut Editor| {
+            bridge.send(UiCommand::Command("silent! %bwipeout!".into()));
+            wait_for(bridge, ed, "vim.api.nvim_buf_get_name(0) == '' and #vim.api.nvim_list_bufs() == 1", "true");
+        };
 
         bridge.send(UiCommand::OpenFile { path: path.clone(), split: false });
         wait_for(&bridge, &mut ed, &is_it, "true");
-        clear(&bridge);
+        clear(&bridge, &mut ed);
         bridge.send(UiCommand::Command(format!("lua Eshvi.open_at({lit}, 1)")));
         wait_for(&bridge, &mut ed, &is_it, "true");
-        clear(&bridge);
+        clear(&bridge, &mut ed);
         bridge.send(UiCommand::Command("lua Eshvi.picker.files()".into()));
         let id = next_picker(&bridge, &mut ed).id;
         accept(&bridge, id, vec![by_path(&path)], "edit");
         wait_for(&bridge, &mut ed, &is_it, "true");
-        clear(&bridge);
+        clear(&bridge, &mut ed);
     }
     bridge.send(UiCommand::Command("qa!".into()));
     let _ = std::fs::remove_dir_all(dir);
