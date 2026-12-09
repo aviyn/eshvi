@@ -38,8 +38,11 @@ pub enum UiCommand {
     OpenFile { path: std::path::PathBuf, split: bool },
     /// Files dropped on the window, in order: in window `win` if it can take them.
     OpenDropped { paths: Vec<std::path::PathBuf>, win: Option<i64> },
-    /// Change the global working directory (explorer root changed in the GUI).
+    /// Change the working directory (explorer root changed in the GUI): the current tab
+    /// page's when it has its own or there are others, else the global one.
     Cd(std::path::PathBuf),
+    /// A new tab page in this folder (its own `:tcd`).
+    TabFolder(std::path::PathBuf),
     /// The explorer's root: where new panel terminals start.
     WorkspaceRoot(std::path::PathBuf),
     /// A file or folder was renamed in the GUI: move matching buffers.
@@ -947,6 +950,7 @@ async fn handle_command(nvim: &Nvim, lane: &UnboundedSender<LaneCall>, cmd: UiCo
             Ok(())
         }
         UiCommand::Cd(path) => file_op(nvim, "cd", &[&path]),
+        UiCommand::TabFolder(path) => file_op(nvim, "tab", &[&path]),
         UiCommand::WorkspaceRoot(path) => file_op(nvim, "root", &[&path]),
         UiCommand::Renamed { from, to } => file_op(nvim, "rename", &[&from, &to]),
         UiCommand::Deleted(path) => file_op(nvim, "delete", &[&path]),

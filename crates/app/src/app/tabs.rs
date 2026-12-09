@@ -202,6 +202,23 @@ impl VimApp {
         }
     }
 
+    /// A tab's or pill's icon: its file's or its folder's, in `tint` when it has no colors of its own.
+    pub(super) fn paint_tab_icon(&mut self, painter: &egui::Painter, icon: &TabIcon, rect: Rect, tint: Option<egui::Color32>) {
+        let name = match icon {
+            TabIcon::File(file) => IconTheme::get().file_icon(&file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).to_owned(),
+            TabIcon::Folder(folder) => IconTheme::get().folder_icon(folder, false).to_owned(),
+        };
+        let px = (rect.width() * painter.ctx().pixels_per_point()).round() as u32;
+        let texture = match tint {
+            Some(_) => self.icons.mono(painter.ctx(), &name, px),
+            None => self.icons.get(painter.ctx(), &name, px),
+        };
+        if let Some(tex) = texture {
+            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            painter.image(tex.id(), rect, uv, tint.unwrap_or(egui::Color32::WHITE));
+        }
+    }
+
     pub(super) fn paint_file_icon(&mut self, painter: &egui::Painter, file: &std::path::Path, rect: Rect) {
         let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let icon = IconTheme::get().file_icon(&name);
@@ -242,6 +259,7 @@ impl VimApp {
         };
         let height = self.tab_height();
         let tabs = self.editor.tabs.clone();
+        let home = home_dir();
         let current = self.editor.current_tab;
         let focused = self.focused && matches!(self.focus, Focus::Editor | Focus::Diff);
         let mut command = None;
@@ -266,11 +284,8 @@ impl VimApp {
                 let mut x = strip.min.x;
                 for (n, (tab, name)) in tabs.iter().enumerate() {
                     let is_current = *tab == current;
-                    let label = std::path::Path::new(name)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .filter(|n| !n.is_empty())
-                        .unwrap_or_else(|| "[No Name]".into());
+                    let text = tab_text(name, self.tab_dirs.get(tab).map(|d| d.as_path()), home.as_deref());
+                    let label = text.label;
                     let color = chrome.text(is_current && focused);
                     let title = cut_title(&painter, &label, &font, color, title_max);
                     let rect = Rect::from_min_size(
@@ -280,9 +295,12 @@ impl VimApp {
                     x = rect.max.x;
                     let dot = self.tabs_modified.contains(tab).then_some(color);
                     let hit = paint_tab(&painter, &look, rect, is_current, title, color, icon_w, hover, dot, &mut |_, icon, _| {
-                        icons.push((icon, std::path::PathBuf::from(name)));
+                        icons.push((icon, text.icon.clone()));
                     });
                     let resp = ui.interact(rect, egui::Id::unique(("eshvi-tab", n)), egui::Sense::click());
+                    if let (true, Some(tip)) = (resp.hovered(), &text.tip) {
+                        show_strip_tooltip(ui.ctx(), rect, tip);
+                    }
                     let on_close = hover.is_some_and(|p| hit.slot.contains(p));
                     if resp.middle_clicked() || (resp.clicked() && on_close) {
                         command = Some(format!("lua pcall(vim.cmd.tabclose, vim.api.nvim_tabpage_get_number({tab}))"));
@@ -300,8 +318,8 @@ impl VimApp {
             });
         // (The icons need `self`, which the panel's closure borrows.)
         if let Some(painter) = tab_painter {
-            for (rect, path) in icons {
-                self.paint_file_icon(&painter, &path, rect);
+            for (rect, icon) in icons {
+                self.paint_tab_icon(&painter, &icon, rect, None);
             }
         }
         if let Some(c) = command {
@@ -493,6 +511,51 @@ pub(super) fn paint_winbar_button(p: &egui::Painter, button: WinbarButton, c: Po
     }
 }
 
+/// The icon of a tab page's tab or pill: its file's, or (a tab with no file) its folder's.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum TabIcon {
+    File(std::path::PathBuf),
+    Folder(String),
+}
+
+/// What a tab page shows: its label, icon and tooltip.
+#[derive(Debug, PartialEq)]
+pub(super) struct TabText {
+    pub label: String,
+    pub icon: TabIcon,
+    pub tip: Option<String>,
+}
+
+/// A tab page's label from its current buffer's `file` ("" or Neovim's "[No Name]" when it has no name) and its own
+/// directory `dir` (its `:tcd`, if it has one). A file shows by its name; with no file, a tab
+/// with a directory shows the folder's name (the folder's icon) instead of "[No Name]". The
+/// tooltip, for a tab with a directory only, names it (`~` for `home`) and the file.
+pub(super) fn tab_text(file: &str, dir: Option<&std::path::Path>, home: Option<&std::path::Path>) -> TabText {
+    let name = std::path::Path::new(file).file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !n.is_empty() && n != "[No Name]");
+    let folder = dir.map(|d| d.file_name().map_or_else(|| d.display().to_string(), |n| n.to_string_lossy().into_owned()));
+    let tip = dir.map(|d| {
+        let shown = match home.and_then(|h| d.strip_prefix(h).ok()) {
+            Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
+            Some(rest) => format!("~/{}", rest.display()),
+            None => d.display().to_string(),
+        };
+        match &name {
+            Some(n) => format!("{shown}\n{n}"),
+            None => shown,
+        }
+    });
+    match (name, folder) {
+        (Some(label), _) => TabText { label, icon: TabIcon::File(file.into()), tip },
+        (None, Some(label)) => TabText { icon: TabIcon::Folder(label.clone()), label, tip },
+        (None, None) => TabText { label: "[No Name]".into(), icon: TabIcon::File(file.into()), tip },
+    }
+}
+
+/// The home folder, for a tab's tooltip.
+pub(super) fn home_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(Into::into)
+}
+
 /// A tooltip under a button painted on a strip (no egui widget to hang
 /// it on), after the pointer rested on it as long as egui's own wait.
 pub(super) fn show_strip_tooltip(ctx: &egui::Context, button: Rect, text: &str) {
@@ -646,6 +709,36 @@ mod tests {
         assert!(!strip_shown(1, 1, true) && strip_shown(1, 2, true));
         assert!(strip_shown(2, 1, true) && strip_shown(2, 3, true));
         assert!(!strip_shown(1, 3, false) && !strip_shown(2, 1, false));
+    }
+
+    /// A tab page's label, icon and tooltip: the file's name; with no file, the folder's name
+    /// when the tab has its own directory, else "[No Name]".
+    #[test]
+    fn a_tab_page_shows_its_file_or_its_folder() {
+        use super::{tab_text, TabIcon};
+        use std::path::Path;
+        let home = Some(Path::new("/Users/me"));
+        let dir = Some(Path::new("/Users/me/work/two"));
+        let t = tab_text("/Users/me/work/two/a.rs", dir, home);
+        assert_eq!((t.label.as_str(), t.icon), ("a.rs", TabIcon::File("/Users/me/work/two/a.rs".into())));
+        assert_eq!(t.tip.as_deref(), Some("~/work/two\na.rs"));
+        // No file: the folder, with its icon.
+        let t = tab_text("", dir, home);
+        assert_eq!((t.label.as_str(), t.icon), ("two", TabIcon::Folder("two".into())));
+        assert_eq!(t.tip.as_deref(), Some("~/work/two"));
+        // The home folder itself, and one outside it, and the root.
+        assert_eq!(tab_text("", Some(Path::new("/Users/me")), home).tip.as_deref(), Some("~"));
+        assert_eq!(tab_text("", Some(Path::new("/opt/x")), home).tip.as_deref(), Some("/opt/x"));
+        assert_eq!(tab_text("", Some(Path::new("/")), home).label, "/");
+        // Without a directory of its own: as before, and no tooltip.
+        let t = tab_text("", None, home);
+        assert_eq!((t.label.as_str(), t.tip), ("[No Name]", None));
+        // (Neovim names a tab page's unnamed buffer "[No Name]".)
+        let t = tab_text("[No Name]", dir, home);
+        assert_eq!((t.label.as_str(), t.tip.as_deref()), ("two", Some("~/work/two")));
+        assert_eq!(tab_text("[No Name]", None, home).label, "[No Name]");
+        let t = tab_text("/x/b.rs", None, home);
+        assert_eq!((t.label.as_str(), t.tip), ("b.rs", None));
     }
 
     #[test]

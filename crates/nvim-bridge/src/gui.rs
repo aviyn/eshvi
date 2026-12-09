@@ -112,6 +112,9 @@ pub enum GuiEvent {
     /// The tab pages whose current window's buffer has unsaved changes (their handles):
     /// the tab strip's dots, for every tab page (Neovim's windows are the current one's).
     TabsModified(Vec<i64>),
+    /// Every tab page's own directory (`:tcd`): `(handle, directory, has_local)`; the directory
+    /// is empty for a tab without one.
+    TabDirs(Vec<(i64, String, bool)>),
     /// A buffer was written to this file (full path).
     Saved(String),
     /// A file was saved with its Changes diff on screen: the end of undoing
@@ -146,7 +149,7 @@ pub enum GuiEvent {
     /// are done.
     Progress(Option<Progress>),
     /// Something only the GUI can do, asked for by a menu item:
-    /// "open_file", "open_folder", "new_window", "save_as", "zoom_in", "zoom_out",
+    /// "open_file", "open_folder", "open_folder_tab", "new_window", "save_as", "zoom_in", "zoom_out",
     /// "zoom_reset".
     Action(String),
     /// Open the picker (`picker.lua`).
@@ -998,6 +1001,16 @@ pub fn parse(name: &str, args: &[Value]) -> Option<GuiEvent> {
                 })
                 .collect(),
         ),
+        "gui_tab_dirs" => GuiEvent::TabDirs(
+            list(p, "tabs")
+                .iter()
+                .filter_map(|t| {
+                    let Value::Map(m) = t else { return None };
+                    let get = |k: &str| m.iter().find(|(key, _)| key.as_str() == Some(k)).map(|(_, v)| v);
+                    Some((get("tab")?.as_i64()?, get("dir")?.as_str()?.to_owned(), get("has_local")?.as_bool()?))
+                })
+                .collect(),
+        ),
         "gui_tabs_modified" => GuiEvent::TabsModified(list(p, "tabs").iter().filter_map(Value::as_i64).collect()),
         "gui_diff_saved" => GuiEvent::DiffSaved(p.as_str().unwrap_or_default().to_owned()),
         "gui_diff_edit" => GuiEvent::DiffEdit {
@@ -1214,6 +1227,15 @@ mod tests {
     fn parses_the_modified_tab_pages() {
         let ev = parse("gui_tabs_modified", &[map(vec![("tabs", Value::Array(vec![Value::from(1), Value::from(3)]))])]);
         assert_eq!(ev, Some(GuiEvent::TabsModified(vec![1, 3])));
+    }
+
+    #[test]
+    fn parses_the_tab_page_directories() {
+        let tab = |n: i64, dir: &str, local: bool| {
+            map(vec![("tab", Value::from(n)), ("dir", Value::from(dir)), ("has_local", Value::from(local))])
+        };
+        let ev = parse("gui_tab_dirs", &[map(vec![("tabs", Value::Array(vec![tab(1, "", false), tab(3, "/a/b", true)]))])]);
+        assert_eq!(ev, Some(GuiEvent::TabDirs(vec![(1, String::new(), false), (3, "/a/b".into(), true)])));
     }
 
     #[test]

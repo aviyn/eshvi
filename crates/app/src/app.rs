@@ -214,6 +214,8 @@ pub struct VimApp {
     win_modified: HashSet<i64>,
     /// The tab pages whose current window has unsaved changes (`gui_tabs_modified`).
     tabs_modified: HashSet<i64>,
+    /// The tab pages' own directories (`gui_tab_dirs`), by handle.
+    tab_dirs: HashMap<i64, std::path::PathBuf>,
     /// Neovim wrote a file since the last frame (counts as a disk change).
     saved: bool,
     /// Root whose git status was last requested.
@@ -596,6 +598,7 @@ impl VimApp {
             win_paths: HashMap::new(),
             win_modified: HashSet::new(),
             tabs_modified: HashSet::new(),
+            tab_dirs: HashMap::new(),
             saved: false,
             git_root: None,
             tab_dir: None,
@@ -1056,6 +1059,9 @@ impl eframe::App for VimApp {
                 }
                 BridgeEvent::Gui(GuiEvent::DiffEdit { op, path, ok, message }) => self.diff_edit_done(&op, &path, ok, &message),
                 BridgeEvent::Gui(GuiEvent::TabsModified(tabs)) => self.tabs_modified = tabs.into_iter().collect(),
+                BridgeEvent::Gui(GuiEvent::TabDirs(tabs)) => {
+                    self.tab_dirs = tabs.into_iter().filter(|(_, _, own)| *own).map(|(t, dir, _)| (t, std::path::PathBuf::from(dir))).collect();
+                }
                 BridgeEvent::Gui(GuiEvent::Windows(wins)) => {
                     self.win_modified = wins.iter().filter(|(_, _, m)| *m).map(|(w, _, _)| *w).collect();
                     self.win_paths = wins.into_iter().map(|(w, p, _)| (w, std::path::PathBuf::from(p))).collect();

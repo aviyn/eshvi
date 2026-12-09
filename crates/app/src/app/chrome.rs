@@ -280,25 +280,21 @@ impl VimApp {
         // the strip: plain text, no pill or "+").
         let strip = self.config.window.tabs == crate::config::TitleTabs::Strip;
         let pills: Vec<TitlePill> = if self.editor.tabs.len() >= 2 && !strip {
+            let home = super::tabs::home_dir();
             self.editor
                 .tabs
                 .iter()
-                .map(|(tab, name)| TitlePill {
-                    tab: Some(*tab),
-                    label: std::path::Path::new(name)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .filter(|n| !n.is_empty())
-                        .unwrap_or_else(|| "[No Name]".into()),
-                    file: std::path::PathBuf::from(name),
-                    current: *tab == self.editor.current_tab,
+                .map(|(tab, name)| {
+                    let text = super::tabs::tab_text(name, self.tab_dirs.get(tab).map(|d| d.as_path()), home.as_deref());
+                    TitlePill { tab: Some(*tab), label: text.label, icon: text.icon, tip: text.tip, current: *tab == self.editor.current_tab }
                 })
                 .collect()
         } else {
             vec![TitlePill {
                 tab: None,
                 label: self.display_title(),
-                file: self.active_file.clone().unwrap_or_default(),
+                icon: super::tabs::TabIcon::File(self.active_file.clone().unwrap_or_default()),
+                tip: None,
                 current: true,
             }]
         };
@@ -384,11 +380,8 @@ impl VimApp {
         }
         // (The icons need `self`, which the panel's closure borrows.)
         if let Some(painter) = bar_painter {
-            for (rect, path, mono) in icons {
-                match mono {
-                    Some(tint) => self.paint_file_icon_mono(&painter, &path, rect, tint),
-                    None => self.paint_file_icon(&painter, &path, rect),
-                }
+            for (rect, icon, tint) in icons {
+                self.paint_tab_icon(&painter, &icon, rect, tint);
             }
         }
         if let Some(c) = tab_command {
@@ -416,10 +409,14 @@ const MIN_ROOM: f32 = 240.0;
 pub(super) struct TitlePill {
     tab: Option<i64>,
     label: String,
-    /// For the icon.
-    file: std::path::PathBuf,
+    icon: super::tabs::TabIcon,
+    /// The tab page's folder and file, on hover.
+    tip: Option<String>,
     current: bool,
 }
+
+/// A pill's icon: where, which, and its tint when it has no colors of its own.
+type PillIcon = (Rect, super::tabs::TabIcon, Option<egui::Color32>);
 
 /// The title bar's pills in `area`: each a shade lighter than the bar, the
 /// current one more, with its icon in color (the others' are dimmed like
@@ -438,7 +435,7 @@ fn title_tabs(
     wide: bool,
     font: egui::FontId,
     chrome: &Chrome,
-) -> (Option<String>, Vec<(Rect, std::path::PathBuf, Option<egui::Color32>)>) {
+) -> (Option<String>, Vec<PillIcon>) {
     let panel = chrome.panel;
     // The pills' room starts at `start_x` (never so late there's no room).
     let area = Rect::from_min_max(Pos2::new(start_x.min(area.max.x - MIN_ROOM).max(area.min.x), area.min.y), area.max);
@@ -494,9 +491,12 @@ fn title_tabs(
         let left = if wide && content + 2.0 * side <= w { pill.center().x - content / 2.0 } else { pill.min.x + pad };
         let icon_rect = Rect::from_center_size(Pos2::new(left + icon / 2.0, pill.center().y), Vec2::splat(icon));
         // The current one's icon in its colors, the others' in the text's.
-        icons.push((icon_rect, p.file.clone(), (!p.current).then_some(color)));
+        icons.push((icon_rect, p.icon.clone(), (!p.current).then_some(color)));
         painter.galley(Pos2::new(icon_rect.max.x + 6.0, pill.center().y - galley.size().y / 2.0), galley, color);
         let (Some(tab), Some(resp)) = (p.tab, resp) else { continue };
+        if let (true, Some(tip)) = (hovered, &p.tip) {
+            super::tabs::show_strip_tooltip(ui.ctx(), pill, tip);
+        }
         let close = Rect::from_center_size(Pos2::new(pill.max.x - 6.0 - close_w / 2.0, pill.center().y), Vec2::splat(close_w));
         let on_close = resp.hover_pos().is_some_and(|p| close.contains(p));
         if resp.hovered() || p.current {
@@ -639,7 +639,7 @@ mod tests {
     use egui_kittest::Harness;
 
     fn pill(tab: i64, label: &str, current: bool) -> TitlePill {
-        TitlePill { tab: Some(tab), label: label.into(), file: label.into(), current }
+        TitlePill { tab: Some(tab), label: label.into(), icon: super::tabs::TabIcon::File(label.into()), tip: None, current }
     }
 
     /// The title bar's tab-page pills, compact and wide, with the pointer

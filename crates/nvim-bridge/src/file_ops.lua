@@ -1,8 +1,10 @@
 -- Keep buffers in sync with file operations done in the GUI explorer.
 --   'rename', from, to : buffers of `from` (or files under it) follow the move
 --   'delete', path     : unmodified buffers of `path` (or under it) are wiped
---   'cd', path         : change the working directory: the tab page's if it has
---                        its own (`:tcd`), else the global one
+--   'cd', path         : change the working directory: the tab page's (`:tcd`) if it
+--                        has its own or there are other tab pages (they keep theirs),
+--                        else the global one
+--   'tab', path        : a new tab page whose `:tcd` is `path` (`Eshvi.tab_folder`)
 --   'root', path       : the explorer's root (g:eshvi_root), where new
 --                        panel terminals start
 local op, a, b = ...
@@ -20,10 +22,17 @@ local function real(p)
 end
 a, b = real(a), real(b)
 if op == 'cd' then
-  if vim.fn.haslocaldir(-1, 0) == 1 then
+  if vim.fn.haslocaldir(-1, 0) == 1 or #vim.api.nvim_list_tabpages() > 1 then
     vim.fn.chdir(a, 'tabpage')
   else
     vim.fn.chdir(a)
+  end
+  return
+end
+if op == 'tab' then
+  local ok, err = Eshvi.tab_folder(a)
+  if not ok then
+    vim.notify(tostring(err), vim.log.levels.ERROR)
   end
   return
 end

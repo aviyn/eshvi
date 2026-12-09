@@ -430,6 +430,21 @@ vim.api.nvim_create_autocmd('DirChanged', { group = explorer_group, pattern = { 
 vim.api.nvim_create_autocmd({ 'TabEnter', 'TabClosed' }, { group = explorer_group, callback = report_tab_cwd })
 vim.api.nvim_create_autocmd({ 'VimEnter', 'BufEnter', 'BufFilePost', 'FileType' }, { group = explorer_group, callback = report_buffer })
 report_buffer()
+-- :EshviTabFolder [path]: a new tab page in that folder (`:tcd`); without one, ask for it.
+vim.api.nvim_create_user_command('EshviTabFolder', function(o)
+  if o.args == '' then
+    vim.rpcnotify(chan, 'gui_action', 'open_folder_tab')
+    return
+  end
+  local ok, err = Eshvi.tab_folder(o.args)
+  if not ok then
+    vim.notify(tostring(err), vim.log.levels.ERROR)
+  end
+end, {
+  nargs = '?',
+  complete = 'dir',
+  desc = 'eshvi: a new tab page in a folder',
+})
 vim.api.nvim_create_user_command('EshviExplorer', function(o)
   vim.rpcnotify(chan, 'gui_explorer', { action = o.args ~= '' and o.args or 'toggle' })
 end, {
@@ -626,6 +641,7 @@ vim.api.nvim_create_autocmd('DiagnosticChanged', {
 -- Which file each window shows (tabs use real paths, not winbar text).
 local last_windows = nil
 local last_tabs = nil
+local last_tab_dirs = nil
 local function report_windows()
   local wins = {}
   for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
@@ -655,8 +671,22 @@ local function report_windows()
     last_tabs = tkey
     vim.rpcnotify(chan, 'gui_tabs_modified', { tabs = tabs })
   end
+  -- Each tab page's own directory (`:tcd`; empty without one: the global directory
+  -- follows 'autochdir', and says nothing about the tab), for its tooltip and the
+  -- folder's name on a tab with no file.
+  local dirs = {}
+  for _, t in ipairs(vim.api.nvim_list_tabpages()) do
+    local nr = vim.api.nvim_tabpage_get_number(t)
+    local own = vim.fn.haslocaldir(-1, nr) == 1
+    table.insert(dirs, { tab = t, dir = own and vim.fn.getcwd(-1, nr) or '', has_local = own })
+  end
+  local dkey = vim.inspect(dirs)
+  if dkey ~= last_tab_dirs then
+    last_tab_dirs = dkey
+    vim.rpcnotify(chan, 'gui_tab_dirs', { tabs = dirs })
+  end
 end
-vim.api.nvim_create_autocmd({ 'BufWinEnter', 'WinNew', 'WinClosed', 'TabEnter', 'TabClosed', 'BufFilePost', 'VimEnter', 'BufModifiedSet' }, {
+vim.api.nvim_create_autocmd({ 'BufWinEnter', 'WinNew', 'WinClosed', 'TabEnter', 'TabClosed', 'BufFilePost', 'VimEnter', 'BufModifiedSet', 'DirChanged' }, {
   group = explorer_group,
   callback = function()
     vim.schedule(report_windows)
@@ -734,6 +764,23 @@ function Eshvi.open_path(path, opts)
   -- The editor is needed: a maximized agent panel gives its place back (no-op otherwise).
   if vim.fn.exists(':EshviAgent') == 2 then
     pcall(vim.cmd, 'EshviAgent reveal_editor')
+  end
+  return true
+end
+
+-- A new tab page whose `:tcd` is `path` (File › Open Folder in New Tab, the explorer's
+-- "Open in New Tab", `:EshviTabFolder`), the other tab pages untouched. An `nvim_cmd`
+-- table, so `%`, `#`, `|` and spaces in the name are just characters. Returns `ok, err`.
+function Eshvi.tab_folder(path)
+  path = vim.fn.fnamemodify(vim.fs.normalize(path), ':p')
+  if vim.fn.isdirectory(path) == 0 then
+    return false, 'Not a folder: ' .. path
+  end
+  vim.cmd({ cmd = 'tabnew' })
+  local ok, err = pcall(vim.cmd, { cmd = 'tcd', args = { path }, magic = { file = false, bar = false } })
+  if not ok then
+    pcall(vim.cmd, { cmd = 'tabclose', bang = true })
+    return false, (tostring(err):gsub('^Vim%(%w+%):', ''))
   end
   return true
 end

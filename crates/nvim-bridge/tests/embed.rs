@@ -10070,10 +10070,17 @@ fn explorer_follows_the_tab_pages_directory() {
     assert!(ask(&bridge, &mut ed, "vim.fn.getcwd(-1, -1)").ends_with("/g"));
     cmd(&bridge, "tabprevious".into());
     assert_eq!(last_cwd(&bridge, &mut ed, 400).as_deref(), Some("g"));
-    // Without one, it is the global directory, as before.
+    // A tab without one, with other tab pages open, gets one too: the others keep theirs.
+    cmd(&bridge, "tabnew".into());
+    cwds_for(&bridge, &mut ed, 300);
     bridge.send(UiCommand::Cd(base.join("one")));
     assert_eq!(last_cwd(&bridge, &mut ed, 400).as_deref(), Some("one"));
-    assert!(ask(&bridge, &mut ed, "vim.fn.getcwd(-1, -1)").ends_with("/one"));
+    assert!(ask(&bridge, &mut ed, "vim.fn.getcwd(-1, -1)").ends_with("/g"));
+    cmd(&bridge, "tabclose | tabfirst".into());
+    cwds_for(&bridge, &mut ed, 300);
+    // A global `:cd`, for the 'autochdir' part below.
+    cmd(&bridge, format!("cd {}", base.join("one").display()));
+    assert_eq!(last_cwd(&bridge, &mut ed, 400).as_deref(), Some("one"));
 
     // 'autochdir' following windows.
     cmd(&bridge, "set autochdir".into());
@@ -10085,6 +10092,134 @@ fn explorer_follows_the_tab_pages_directory() {
     cmd(&bridge, "tabnext".into());
     assert_eq!(last_cwd(&bridge, &mut ed, 400).as_deref(), Some("one"));
     bridge.send(UiCommand::Command("qa!".into()));
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// A bridge with a Neovim in `base/g` (folders `g`, `one`, `two` and one with a awkward name).
+fn tcd_nvim() -> (Bridge, Editor, std::path::PathBuf) {
+    let base = std::fs::canonicalize(std::env::temp_dir())
+        .unwrap()
+        .join(format!("eshvi-tabdir-{}-{:?}", std::process::id(), std::thread::current().id()).replace(['(', ')'], ""));
+    for d in ["g", "one", "two", "a b%c#d"] {
+        std::fs::create_dir_all(base.join(d)).unwrap();
+    }
+    let bridge = spawn(&["--clean", "-n"], 60, 12);
+    let mut ed = Editor::new();
+    assert!(pump(&bridge, &mut ed, |ed| ed.windows.values().any(|w| w.kind == grid::WindowKind::Normal)));
+    bridge.send(UiCommand::Command(format!("cd {}", base.join("g").display())));
+    wait_for(&bridge, &mut ed, "vim.fn.getcwd():match('[^/]+$')", "g");
+    (bridge, ed, base)
+}
+
+#[test]
+fn open_folder_changes_the_current_tab_only_with_tabs_or_a_tab_directory() {
+    if !nvim_available() {
+        return;
+    }
+    let (bridge, mut ed, base) = tcd_nvim();
+    let cmd = |c: &str| bridge.send(UiCommand::Command(c.into()));
+    // One tab page without a directory of its own: the global one (a tab opened after starts
+    // in the folder).
+    bridge.send(UiCommand::Cd(base.join("one")));
+    wait_for(&bridge, &mut ed, "vim.fn.getcwd(-1, -1):match('[^/]+$')", "one");
+    assert_eq!(ask(&bridge, &mut ed, "vim.fn.haslocaldir(-1, 0)"), "0");
+    // Two tab pages: only the current one.
+    cmd("tabnew");
+    wait_for(&bridge, &mut ed, "#vim.api.nvim_list_tabpages()", "2");
+    bridge.send(UiCommand::Cd(base.join("two")));
+    wait_for(&bridge, &mut ed, "vim.fn.getcwd(-1, 0):match('[^/]+$')", "two");
+    assert_eq!(ask(&bridge, &mut ed, "vim.fn.haslocaldir(-1, 0)"), "1");
+    assert!(ask(&bridge, &mut ed, "vim.fn.getcwd(-1, -1)").ends_with("/one"));
+    assert!(ask(&bridge, &mut ed, "vim.fn.getcwd(-1, 1)").ends_with("/one"));
+    // A tab with a directory of its own, even alone.
+    cmd("tabonly");
+    cmd(&format!("tcd {}", base.join("g").display()));
+    wait_for(&bridge, &mut ed, "vim.fn.getcwd(-1, 0):match('[^/]+$')", "g");
+    bridge.send(UiCommand::Cd(base.join("two")));
+    wait_for(&bridge, &mut ed, "vim.fn.getcwd(-1, 0):match('[^/]+$')", "two");
+    assert!(ask(&bridge, &mut ed, "vim.fn.getcwd(-1, -1)").ends_with("/one"));
+    cmd("qa!");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn open_folder_in_new_tab_makes_a_tab_page_with_that_directory() {
+    if !nvim_available() {
+        return;
+    }
+    let (bridge, mut ed, base) = tcd_nvim();
+    let cmd = |c: &str| bridge.send(UiCommand::Command(c.into()));
+    // Spaces, `%` and `#` are just characters.
+    bridge.send(UiCommand::TabFolder(base.join("a b%c#d")));
+    wait_for(&bridge, &mut ed, "#vim.api.nvim_list_tabpages()", "2");
+    wait_for(&bridge, &mut ed, "vim.fn.getcwd(-1, 0):match('[^/]+$')", "a b%c#d");
+    // The tab it was opened from keeps its directory, and has none of its own.
+    assert_eq!(ask(&bridge, &mut ed, "vim.fn.haslocaldir(-1, 1)"), "0");
+    assert!(ask(&bridge, &mut ed, "vim.fn.getcwd(-1, 1)").ends_with("/g"));
+    assert!(ask(&bridge, &mut ed, "vim.fn.getcwd(-1, -1)").ends_with("/g"));
+    assert_eq!(ask(&bridge, &mut ed, "vim.fn.tabpagenr()"), "2");
+    // `:EshviTabFolder path`, and a folder that isn't one opens nothing.
+    cmd(&format!("EshviTabFolder {}", base.join("two").display()));
+    wait_for(&bridge, &mut ed, "vim.fn.getcwd(-1, 0):match('[^/]+$')", "two");
+    assert_eq!(ask(&bridge, &mut ed, "#vim.api.nvim_list_tabpages()"), "3");
+    cmd(&format!("EshviTabFolder {}", base.join("nowhere").display()));
+    assert!(ask(&bridge, &mut ed, "select(2, Eshvi.tab_folder('/nowhere/at all'))").starts_with("Not a folder"));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(ask(&bridge, &mut ed, "#vim.api.nvim_list_tabpages()"), "3");
+    cmd("qa!");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// How many `gui_tab_dirs` arrive in the next `ms`.
+fn tab_dir_reports_for(bridge: &Bridge, ed: &mut Editor, ms: u64) -> usize {
+    use nvim_bridge::gui::GuiEvent;
+    let mut n = 0;
+    let end = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < end {
+        while let Some(ev) = bridge.try_recv() {
+            match ev {
+                BridgeEvent::Redraw(batch) => batch.into_iter().for_each(|e| ed.apply(e)),
+                BridgeEvent::Gui(GuiEvent::TabDirs(_)) => n += 1,
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    n
+}
+
+#[test]
+fn tab_directories_are_reported_per_tab_page() {
+    use nvim_bridge::gui::GuiEvent;
+    if !nvim_available() {
+        return;
+    }
+    let (bridge, mut ed, base) = tcd_nvim();
+    let cmd = |c: &str| bridge.send(UiCommand::Command(c.into()));
+    let tabs_of = |n: usize| move |g: &GuiEvent| matches!(g, GuiEvent::TabDirs(t) if t.len() == n);
+    // A new tab page, neither with a directory of its own.
+    cmd("tabnew");
+    let Some(GuiEvent::TabDirs(first)) = wait_gui(&bridge, &mut ed, tabs_of(2)) else { panic!("no gui_tab_dirs") };
+    assert!(first.iter().all(|t| t.1.is_empty() && !t.2));
+    cmd("tabclose");
+    cmd(&format!("tabnew | tcd {}", base.join("one").display()));
+    let Some(GuiEvent::TabDirs(two)) = wait_gui(&bridge, &mut ed, |g| matches!(g, GuiEvent::TabDirs(t) if t.len() == 2 && t[1].2)) else {
+        panic!("no gui_tab_dirs for the tab's :tcd")
+    };
+    assert!(two[0].1.is_empty() && !two[0].2);
+    assert!(two[1].1.ends_with("/one"));
+    // Switching tabs changes nothing that was reported: nothing again.
+    cmd("tabfirst | tabnext");
+    assert_eq!(tab_dir_reports_for(&bridge, &mut ed, 400), 0, "reported again with nothing changed");
+    // A tab's :tcd changing, and the tab closing.
+    cmd(&format!("tcd {}", base.join("two").display()));
+    let Some(GuiEvent::TabDirs(moved)) = wait_gui(&bridge, &mut ed, |g| matches!(g, GuiEvent::TabDirs(t) if t.len() == 2 && t[1].1.ends_with("/two"))) else {
+        panic!("no gui_tab_dirs for the changed :tcd")
+    };
+    assert!(moved[1].2);
+    cmd("tabclose");
+    assert!(wait_gui(&bridge, &mut ed, tabs_of(1)).is_some());
+    cmd("qa!");
     let _ = std::fs::remove_dir_all(base);
 }
 

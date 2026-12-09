@@ -117,6 +117,9 @@ local actions = {
   open_folder = function()
     gui('open_folder')
   end,
+  open_folder_tab = function()
+    gui('open_folder_tab')
+  end,
   new_window = function()
     gui('new_window')
   end,
@@ -279,6 +282,7 @@ local menus = {
     { 'New File', '⌘N', 'new_file' },
     { 'Open…', '⌘O', 'open_file' },
     { 'Open Folder…', '', 'open_folder' },
+    { 'Open Folder in New Tab…', '', 'open_folder_tab' },
     { 'New Window…', '⇧⌘N', 'new_window' },
     '-',
     { 'Save', '⌘S', 'save' },
@@ -459,7 +463,7 @@ local function update_recent()
     table.insert(items, '-')
   end
   table.insert(items, { 'Clear Recently Opened' })
-  return set_items('File.Open\\ Recent', '10.35', items, 'menu_recent', { [#items] = #files == 0 })
+  return set_items('File.Open\\ Recent', '10.45', items, 'menu_recent', { [#items] = #files == 0 })
 end
 
 -- File › Open Session and Delete Session: the named sessions, newest first.

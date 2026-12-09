@@ -63,6 +63,10 @@ pub enum Action {
     SetRoot(PathBuf),
     /// Ask for a folder to use as root (native dialog).
     PickRoot,
+    /// Open a folder in a new tab page (its own `:tcd`), leaving the other tabs' folders.
+    OpenInNewTab(PathBuf),
+    /// Ask for a folder to open in a new tab page (native dialog).
+    PickTabRoot,
     /// A file or folder was renamed; open buffers should follow.
     Renamed { from: PathBuf, to: PathBuf },
     /// A file or folder was moved to the Trash.
@@ -694,6 +698,9 @@ impl ExplorerView {
             if is_dir && row.is_some() && ui.button("Open as Root").clicked() {
                 actions.push(Action::SetRoot(path.clone()));
             }
+            if is_dir && row.is_some() && ui.button("Open in New Tab").clicked() {
+                actions.push(Action::OpenInNewTab(path.clone()));
+            }
             // (A folder row: that folder; the header: the root.)
             if is_dir {
                 let marked = self.bookmarks.contains(&path);
@@ -754,6 +761,9 @@ impl ExplorerView {
             ui.separator();
             if ui.button("Open Folder…").clicked() {
                 actions.push(Action::PickRoot);
+            }
+            if ui.button("Open Folder in New Tab…").clicked() {
+                actions.push(Action::PickTabRoot);
             }
             if let Some(parent) = self.root().and_then(Path::parent) {
                 if ui.button("Go to Parent Folder").clicked() {
@@ -2177,6 +2187,17 @@ mod tests {
         click(h, Pos2::new(400.0 - 18.0, row_h * 0.6));
         h.run();
         h.run();
+    }
+
+    #[test]
+    fn the_menu_opens_a_folder_in_a_new_tab() {
+        let mut h = pane("dark", 400.0, 700.0, 2);
+        h.run();
+        open_menu(&mut h);
+        h.get_by_label("Open Folder in New Tab…").click();
+        h.run();
+        h.run();
+        assert_eq!(std::mem::take(&mut h.state_mut().actions), vec![Action::PickTabRoot]);
     }
 
     #[test]

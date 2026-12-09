@@ -103,6 +103,15 @@ impl VimApp {
         }
     }
 
+    /// The folder picker, starting in the current folder.
+    fn pick_folder(&self, title: &str) -> Option<std::path::PathBuf> {
+        let mut dialog = rfd::FileDialog::new().set_title(title);
+        if let Some(dir) = self.explorer.root() {
+            dialog = dialog.set_directory(dir);
+        }
+        dialog.pick_folder()
+    }
+
     pub(super) fn explorer_action(&mut self, ctx: &egui::Context, action: explorer_view::Action) {
         use explorer_view::Action;
         match action {
@@ -120,13 +129,15 @@ impl VimApp {
                 self.bridge.send(UiCommand::Cd(path));
             }
             Action::PickRoot => {
-                let start = self.explorer.root().map(|p| p.to_path_buf());
-                let mut dialog = rfd::FileDialog::new().set_title("Open Folder");
-                if let Some(dir) = start {
-                    dialog = dialog.set_directory(dir);
-                }
-                if let Some(path) = dialog.pick_folder() {
+                if let Some(path) = self.pick_folder("Open Folder") {
                     self.explorer_action(ctx, Action::SetRoot(path));
+                }
+            }
+            // (The explorer follows the new tab's directory when Neovim reports it.)
+            Action::OpenInNewTab(path) => self.bridge.send(UiCommand::TabFolder(path)),
+            Action::PickTabRoot => {
+                if let Some(path) = self.pick_folder("Open Folder in New Tab") {
+                    self.bridge.send(UiCommand::TabFolder(path));
                 }
             }
             Action::Renamed { from, to } => self.bridge.send(UiCommand::Renamed { from, to }),
@@ -380,6 +391,7 @@ impl VimApp {
                 }
             }
             "open_folder" => self.explorer_action(ctx, explorer_view::Action::PickRoot),
+            "open_folder_tab" => self.explorer_action(ctx, explorer_view::Action::PickTabRoot),
             "new_window" => {
                 let mut dialog = rfd::FileDialog::new().set_title("New Window");
                 if let Some(parent) = self.explorer.root().and_then(|r| r.parent()) {
