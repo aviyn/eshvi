@@ -44,8 +44,8 @@
 //!                               # Follows zoom (Cmd +/-)
 //!
 //! [session]                     # :EshviSession, File › Save Session…
-//! auto = true                   # a folder's session is saved on quit and restored when Eshvi
-//!                               # starts there (or from the Dock) without files; its terminals and
+//! auto = true                   # a folder's session is saved as you work and on quit, and
+//!                               # restored when Eshvi starts there (or from the Dock) without files; its terminals and
 //!                               # agents are started again
 //!
 //! [outline]                     # the Outline pane at the foot of the explorer
@@ -243,7 +243,7 @@ impl Default for MessagesConfig {
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SessionConfig {
-    /// Save a folder's session on quit, restore it at start.
+    /// Save a folder's session as things change and on quit, restore it at start.
     pub auto: bool,
 }
 

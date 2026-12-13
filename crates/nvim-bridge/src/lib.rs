@@ -244,8 +244,8 @@ pub struct SpawnOptions {
     /// the own config, like the others; the views appear only once a slang-server or
     /// svtrace client attaches.
     pub slang: bool,
-    /// Automatic sessions (`[session] auto`): a folder's session saved when Neovim quits
-    /// and restored when it starts without files (`session.lua`). Named sessions and
+    /// Automatic sessions (`[session] auto`): a folder's session saved as things
+    /// change and when Neovim quits, and restored when it starts without files (`session.lua`). Named sessions and
     /// `:EshviSession` work either way.
     pub session_auto: bool,
     /// A mouse selection in the editor is sent to the GUI's clipboard (`gui_copy`).

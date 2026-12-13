@@ -8,8 +8,8 @@
 --   :EshviSession save [name] | load {name} | delete {name}   (`!`: no questions)
 --   Eshvi.session.set_gui(state)   the GUI's part, pushed whenever it changes
 --   gui_session { gui }            sent after a load, for the GUI to apply
--- Files: `<state>/eshvi/sessions/auto/<hash of the folder>.{vim,json}` (saved on quit,
--- restored at start) and `.../named/<name>.{vim,json}`.
+-- Files: `<state>/eshvi/sessions/auto/<hash of the folder>.{vim,json}` (saved as things
+-- change and on quit, restored at start; `.lock` names the Neovim that saves it) and `.../named/<name>.{vim,json}`.
 local chan, opts = ...
 opts = opts or {}
 
@@ -245,10 +245,14 @@ local function restore_previews(list)
 end
 
 -- Everything that goes in the session, as { vim = the `.vim` text, data = the JSON's
--- table }. The side previews' scratch windows are closed for the `:mksession` call (its
--- file has none) and put back before this returns when `restore`; nothing redraws in
--- between. (The panels are the GUI's, not windows: the GUI's part of the session holds them.)
-local function capture(restore)
+-- table }. (The panels are the GUI's, not windows: the GUI's part of the session holds them.)
+-- The side previews' scratch windows aren't in the `.vim` file. How they are left out, `how`:
+--   'quit'        they are closed for the `:mksession` call
+--   'restore'     the same, and put back before this returns; nothing redraws in between
+--   'background'  they stay, nothing is touched (`:mksession` skips them; the sizes it writes
+--                 are then those beside a preview, which only show on a screen of another size
+--                 than `geometry`'s)
+local function capture(how)
   -- A name with a control character would go into the `.vim` file as it is, and a
   -- newline in it would run what follows as a command when the session is loaded.
   for _, b in ipairs(vim.api.nvim_list_bufs()) do
@@ -271,14 +275,18 @@ local function capture(restore)
       end
     end
   end
-  for _, s in ipairs(sides) do
-    pcall(vim.api.nvim_win_close, s.win, true)
+  if how ~= 'background' then
+    for _, s in ipairs(sides) do
+      pcall(vim.api.nvim_win_close, s.win, true)
+    end
   end
 
-  -- The previews, by tab and window number (counted without the windows closed above).
+  -- The previews, by tab and window number (counted without the side previews' windows).
   local previews, rebuild = {}, {}
   for ti, tab in ipairs(tabs) do
-    local wins = tab_wins(tab)
+    local wins = vim.tbl_filter(function(w)
+      return not vim.w[w].eshvi_preview_of
+    end, tab_wins(tab))
     for n, w in ipairs(wins) do
       if vim.w[w].eshvi_preview then
         table.insert(previews, { tab = ti, win = n, side = false })
@@ -300,13 +308,14 @@ local function capture(restore)
   local tmp = vim.fn.tempname() .. '.vim'
   local old_opt, old_this = vim.o.sessionoptions, vim.v.this_session
   vim.o.sessionoptions = SESSIONOPTIONS
-  local ok, err = pcall(vim.cmd, { cmd = 'mksession', bang = true, args = { tmp }, magic = { file = false, bar = false } })
+  local mods = { silent = true, noautocmd = how == 'background' }
+  local ok, err = pcall(vim.cmd, { cmd = 'mksession', bang = true, args = { tmp }, magic = { file = false, bar = false }, mods = mods })
   vim.o.sessionoptions = old_opt
   pcall(vim.api.nvim_set_vvar, 'this_session', old_this)
   local text = ok and read_file(tmp) or nil
   os.remove(tmp)
 
-  if restore then
+  if how == 'restore' then
     local equal = vim.o.equalalways
     vim.o.equalalways = false
     restore_previews(rebuild)
@@ -400,7 +409,7 @@ function S.save(name)
   if not name then
     return notify('EshviSession: not a usable session name', vim.log.levels.ERROR)
   end
-  local cap, err = capture(true)
+  local cap, err = capture('restore')
   if not cap then
     return notify('EshviSession: not saved: ' .. err, vim.log.levels.ERROR)
   end
@@ -510,6 +519,98 @@ end
 -- The GUI's part (side bar shown, width, view, expanded folders), as it is now.
 function S.set_gui(state)
   gui_state = type(state) == 'table' and state or nil
+  S.touch()
+end
+
+-- Saving as things change (`[session] auto`), so a crash loses little: a moment after a
+-- change, and not more often than `EVERY` (`g:eshvi_session_every`, in ms, is for tests).
+local SOON, EVERY = 2000, 30000
+
+-- Two Eshvis on a folder would overwrite each other's session: one saves it, the one its
+-- `.lock` file names, for as long as that Neovim runs; then the next that saves.
+local held = nil
+local function release()
+  if held then
+    os.remove(held)
+    held = nil
+  end
+end
+
+local function own(base)
+  local file = base .. '.lock'
+  if held == file then
+    return true
+  end
+  local pid = tonumber(read_file(file) or '')
+  if pid and pid ~= vim.fn.getpid() then
+    -- (The name too: after a crash another program may have got the number.)
+    local ok, proc = pcall(vim.api.nvim_get_proc, pid)
+    if ok and type(proc) == 'table' and tostring(proc.name):find('nvim', 1, true) then
+      return false
+    end
+  end
+  release()
+  if not write_atomic(file, tostring(vim.fn.getpid())) then
+    return false
+  end
+  held = file
+  return true
+end
+
+-- The session of the working folder, if it is to be saved, and this Neovim is the one to.
+local function auto_target()
+  local dir = cwd()
+  if started_with_files or is_home_or_root(dir) or not has_content() then
+    return nil
+  end
+  local base = auto_base(dir)
+  return base and own(base) and base or nil
+end
+
+-- What the last save in the background wrote, where; when; and the one to come.
+local written, written_at, last_save, pending = nil, nil, nil, nil
+-- The start's restore is over: until then there is nothing to save.
+local ready = false
+local warned = false
+
+local function save_in_background()
+  pending = nil
+  -- (Not in the middle of a command line, a prompt or a pending operator: a moment later.)
+  local mode = vim.api.nvim_get_mode()
+  if mode.blocking or not mode.mode:find('^[nivVsSRt\22\19]') or mode.mode:sub(1, 2) == 'no' then
+    return S.touch()
+  end
+  last_save = vim.uv.now()
+  local base = auto_target()
+  local cap = base and capture('background')
+  if not cap then
+    return
+  end
+  local data = cap.data
+  local now = vim.json.encode({ cap.vim, data.gui or vim.NIL, data.previews, data.geometry }, { sort_keys = true })
+  if written == now and written_at == base then
+    return
+  end
+  local ok, err = commit(base, cap)
+  if ok then
+    written, written_at = now, base
+  elseif not warned then
+    warned = true
+    notify('EshviSession: not saved: ' .. tostring(err), vim.log.levels.WARN)
+  end
+end
+
+-- Something a session holds may have changed.
+function S.touch()
+  if not ready or pending then
+    return
+  end
+  local every = tonumber(vim.g.eshvi_session_every) or EVERY
+  local wait = math.min(SOON, every)
+  if last_save then
+    wait = math.max(wait, every - (vim.uv.now() - last_save))
+  end
+  pending = vim.defer_fn(save_in_background, wait)
 end
 
 -- The latest automatic session of a folder that is still there.
@@ -558,13 +659,30 @@ end
 
 -- Saved on quit, for the working folder.
 local function save_on_quit()
-  if started_with_files or not has_content() or is_home_or_root(cwd()) then
-    return
+  if auto_target() then
+    local cap = capture('quit')
+    if cap then
+      save_auto(cap)
+    end
   end
-  local cap = capture(false)
-  if cap then
-    save_auto(cap)
-  end
+  release()
+end
+
+-- The start: the restore, then saving as things change.
+local function begin()
+  restore_auto()
+  ready = true
+  vim.api.nvim_create_autocmd({
+    'BufWinEnter', 'BufDelete', 'BufWritePost', 'WinNew', 'WinClosed', 'WinResized', 'TabNew', 'TabClosed', 'DirChanged',
+    -- (Where the cursor rests.)
+    'CursorHold', 'InsertLeave',
+  }, {
+    group = vim.api.nvim_create_augroup('eshvi_session_touch', { clear = true }),
+    callback = function()
+      S.touch()
+    end,
+  })
+  S.touch()
 end
 
 -- Called when everything is loaded (`[session] auto`).
@@ -579,12 +697,12 @@ function S.start()
     end,
   })
   if vim.v.vim_did_enter == 1 then
-    vim.schedule(restore_auto)
+    vim.schedule(begin)
   else
     vim.api.nvim_create_autocmd('VimEnter', {
       once = true,
       callback = function()
-        vim.schedule(restore_auto)
+        vim.schedule(begin)
       end,
     })
   end

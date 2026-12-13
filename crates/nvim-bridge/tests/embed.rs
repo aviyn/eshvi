@@ -9296,6 +9296,72 @@ fn the_folders_session_is_saved_on_quit_and_restored_at_start_unless_there_are_f
     let _ = std::fs::remove_dir_all(sessions);
 }
 
+/// The folder's session is saved as things change, without a quit, and without the user seeing
+/// it: the windows, the mode and the side preview stay. One Neovim per folder does it; the next
+/// takes over when that one is gone, however it went.
+#[test]
+fn the_folders_session_is_saved_as_things_change_by_one_neovim() {
+    if !nvim_available() || cfg!(windows) {
+        return;
+    }
+    let (dir, sessions) = session_dir("background");
+    let start = || session_nvim(&sessions, &dir, &["--cmd", "let g:eshvi_session_every = 100"], true);
+    let file = |ext: &str| {
+        let files = std::fs::read_dir(sessions.join("auto")).ok()?;
+        let path = files.map(|e| e.unwrap().path()).find(|p| p.extension().is_some_and(|x| x == ext))?;
+        std::fs::read_to_string(path).ok()
+    };
+    // Until the saved `.vim` (and what comes with it) has `what`.
+    let saved = |bridge: &Bridge, ed: &mut Editor, what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !file("vim").is_some_and(|t| t.contains(what)) {
+            assert!(Instant::now() < deadline, "{what} not saved: {:?}", file("vim"));
+            pump_for(bridge, ed, Duration::from_millis(50), |_| false);
+        }
+    };
+    let (one, mut ed) = start();
+    let run = |cmd: &str| one.send(UiCommand::Command(cmd.into()));
+    // Nothing open: nothing saved.
+    pump_for(&one, &mut ed, Duration::from_millis(600), |_| false);
+    assert_eq!(file("vim"), None);
+    run("edit a.md");
+    run("EshviPreview side");
+    run("split b.txt");
+    wait_for(&one, &mut ed, "vim.fn.winnr('$')", "3");
+    let before = ask(&one, &mut ed, "shape() .. vim.api.nvim_get_current_win()");
+    one.send(UiCommand::Input("ityped".into()));
+    saved(&one, &mut ed, "b.txt");
+    // (Another change, saved while in insert mode.)
+    one.send(UiCommand::Lua { code: "vim.cmd.badd('c.txt') Eshvi.session.touch()".into(), args: vec![] });
+    saved(&one, &mut ed, "c.txt");
+    assert_eq!(ask(&one, &mut ed, "shape() .. vim.api.nvim_get_current_win()"), before);
+    assert_eq!(ask(&one, &mut ed, "vim.api.nvim_get_mode().mode .. vim.fn.getline(1)"), "itypedbee");
+    let data: serde_json::Value = serde_json::from_str(&file("json").unwrap()).unwrap();
+    let side = &data["previews"][0];
+    assert_eq!((side["tab"].as_i64(), side["win"].as_i64(), side["side"].as_bool()), (Some(1), Some(2), Some(true)), "{data}");
+    // A second one on the folder restores the session and leaves it to the first.
+    one.send(UiCommand::Input("\u{1b}:w<CR>".into()));
+    wait_for(&one, &mut ed, "vim.bo.modified", "false");
+    pump_for(&one, &mut ed, Duration::from_millis(400), |_| false);
+    let (two, mut ed2) = start();
+    wait_for(&two, &mut ed2, "vim.fn.bufexists('b.txt')", "1");
+    two.send(UiCommand::Command("badd d.md".into()));
+    two.send(UiCommand::Lua { code: "Eshvi.session.touch()".into(), args: vec![] });
+    pump_for(&two, &mut ed2, Duration::from_millis(600), |_| false);
+    assert!(!file("vim").unwrap().contains("d.md"));
+    // The first is killed: no quit, its lock still there. The second saves from then on.
+    let pid: i32 = ask(&one, &mut ed, "vim.fn.getpid()").parse().unwrap();
+    assert_eq!(file("lock"), Some(pid.to_string()));
+    assert!(std::process::Command::new("kill").args(["-9", &pid.to_string()]).status().unwrap().success());
+    pump_for(&two, &mut ed2, Duration::from_millis(300), |_| false);
+    two.send(UiCommand::Lua { code: "Eshvi.session.touch()".into(), args: vec![] });
+    saved(&two, &mut ed2, "d.md");
+    quit(&two);
+    assert_eq!(file("lock"), None);
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(sessions);
+}
+
 /// With no file open, the terminals and agents still make a session worth keeping; nothing at
 /// all doesn't.
 #[test]
