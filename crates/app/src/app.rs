@@ -504,6 +504,7 @@ impl VimApp {
             lsp_popups: native_completion,
             slang: native_completion,
             session_auto: config.session.auto,
+            session_text: config.terminal.restore_scrollback > 0,
             copy_on_select: config.neovim.copy_on_select,
         });
 
@@ -695,7 +696,7 @@ impl VimApp {
         }
         match self.close_ask.request(Instant::now()) {
             CloseStep::Ask => {
-                self.flush_session();
+                self.flush_session(ctx);
                 self.bridge.send(UiCommand::Command("confirm qa".into()));
             }
             CloseStep::Warn => self.editor.push_message(

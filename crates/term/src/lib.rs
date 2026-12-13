@@ -88,6 +88,9 @@ pub struct SpawnOptions {
     pub palette: Palette,
     pub keys: KeyOptions,
     pub wake: Option<Wake>,
+    /// Shown before anything the program prints, as if it had been printed already (a
+    /// restored terminal's old lines, from `styled_text`).
+    pub before: Option<String>,
 }
 
 impl SpawnOptions {
@@ -101,6 +104,7 @@ impl SpawnOptions {
             palette: Palette::default(),
             keys: KeyOptions::default(),
             wake: None,
+            before: None,
         }
     }
 }
@@ -395,6 +399,10 @@ impl Terminal {
             ..Config::default()
         };
         let term = Arc::new(FairMutex::new(Term::new(config, &Dims { cols: size.cols as usize, rows: size.rows as usize }, proxy.clone())));
+        // Before the program's first output is read, and before there is a way to answer it.
+        if let Some(text) = &opts.before {
+            Processor::<alacritty_terminal::vte::ansi::StdSyncHandler>::default().advance(&mut *term.lock(), text.as_bytes());
+        }
         let pty = progress::TappedPty::new(pty, proxy.clone())?;
         let event_loop = EventLoop::new(term.clone(), proxy, pty, true, false)?;
         let sender = event_loop.channel();
@@ -746,6 +754,12 @@ impl Terminal {
         let term = self.term.lock();
         let mut search = self.search.lock().unwrap();
         core::snapshot(&term, &mut search)
+    }
+
+    /// The last `max` lines with their colors, for `SpawnOptions::before`; `None` while a
+    /// full-screen program has the screen.
+    pub fn styled_text(&self, max: usize) -> Option<String> {
+        core::styled_text(&self.term.lock(), max)
     }
 
     // Selecting.

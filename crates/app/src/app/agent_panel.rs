@@ -747,7 +747,7 @@ impl VimApp {
             None => (self.config.agent.width.clamp(20, 400) as u16, 40),
         };
         let size = term::Size { cols, rows, cell_w: 8, cell_h: 16 };
-        match self.spawn_terminal(ctx, argv.clone(), cwd.clone(), env, size) {
+        match self.spawn_terminal(ctx, argv.clone(), cwd.clone(), env, size, None) {
             Ok(t) => {
                 let view = TerminalView::new(t);
                 let id = view.id();

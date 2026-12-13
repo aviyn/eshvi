@@ -237,11 +237,21 @@ pub struct PanelSession {
     pub height: f32,
     /// "problems", "git" or "terminal".
     pub view: String,
-    /// The folders the terminals' shells were in, in the tabs' order.
-    pub terminals: Vec<String>,
+    /// The terminals, in the tabs' order.
+    pub terminals: Vec<TerminalSession>,
     /// Which terminal was shown, and which beside it (a split).
     pub current: Option<usize>,
     pub split: Option<usize>,
+}
+
+/// A terminal of a session.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TerminalSession {
+    /// The folder its shell was in.
+    pub dir: String,
+    /// Its last lines, with their colors (`[terminal] restore_scrollback`); empty for none.
+    /// (`session.lua` keeps them in a file apart, only the user's.)
+    pub text: std::sync::Arc<str>,
 }
 
 /// A place in a list of a session, left out when there is none (a nil would reach Lua as
@@ -259,11 +269,12 @@ impl GuiSession {
             ("expanded".into(), Value::Array(self.expanded.iter().map(|p| Value::from(p.as_str())).collect())),
         ];
         if let Some(p) = &self.panel {
+            let terminal = |t: &TerminalSession| Value::Map(vec![("dir".into(), t.dir.as_str().into()), ("text".into(), Value::from(&*t.text))]);
             let mut panel = vec![
                 ("shown".into(), p.shown.into()),
                 ("height".into(), Value::F64(p.height as f64)),
                 ("view".into(), p.view.as_str().into()),
-                ("terminals".into(), Value::Array(p.terminals.iter().map(|d| Value::from(d.as_str())).collect())),
+                ("terminals".into(), Value::Array(p.terminals.iter().map(terminal).collect())),
             ];
             push_index(&mut panel, "current", p.current);
             push_index(&mut panel, "split", p.split);
@@ -297,7 +308,7 @@ impl GuiSession {
                 shown: get(p, "shown").and_then(Value::as_bool).unwrap_or(false),
                 height: get(p, "height").and_then(Value::as_f64).unwrap_or(0.0) as f32,
                 view: string(p, "view"),
-                terminals: list(p, "terminals").iter().filter_map(|d| d.as_str().map(str::to_owned)).collect(),
+                terminals: list(p, "terminals").iter().map(|t| TerminalSession { dir: string(t, "dir"), text: string(t, "text").into() }).collect(),
                 current: index(p, "current"),
                 split: index(p, "split"),
             }),
@@ -1132,7 +1143,10 @@ mod tests {
                 shown: true,
                 height: 240.0,
                 view: "problems".into(),
-                terminals: vec!["/p".into(), "/p/a b".into()],
+                terminals: vec![
+                    TerminalSession { dir: "/p".into(), text: "$ \u{1b}[0;31mls\u{1b}[0m\r\n".into() },
+                    TerminalSession { dir: "/p/a b".into(), text: "".into() },
+                ],
                 current: Some(1),
                 split: Some(0),
             }),

@@ -20,6 +20,7 @@ use std::time::Duration;
 use egui::{Align, Color32, FontId, Layout, Rect};
 
 use super::*;
+use nvim_bridge::gui::{PanelSession, TerminalSession};
 use crate::focus::{self, Dir, Focus, Region};
 use crate::problems::{self, Severity};
 use crate::terminal_view::{Look, TerminalView};
@@ -46,6 +47,40 @@ pub(super) struct TabState {
     pub foreground: Option<String>,
     /// The folder its shell is in, for a session.
     pub dir: Option<PathBuf>,
+    /// Its last lines, for a session.
+    pub text: SavedText,
+}
+
+/// How often a terminal's lines are read again for the session while it prints.
+const TEXT_EVERY: Duration = Duration::from_secs(10);
+
+/// What stands between a restored terminal's old lines and its new shell's.
+const RESTORED: &str = "\x1b[0;2m── restored from the last session ──\x1b[0m\r\n";
+
+/// A terminal's last lines as they were last read, and when that was.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct SavedText {
+    pub text: Arc<str>,
+    /// `text` came with the session: it stays as it is until something is typed (else every
+    /// restart would add a prompt and a line saying "restored").
+    restored: bool,
+    /// The output there was then (`Terminal::output_count`).
+    output: u64,
+    read: Option<Instant>,
+}
+
+impl SavedText {
+    fn restored(text: Arc<str>) -> Self {
+        Self { restored: !text.is_empty(), text, ..Self::default() }
+    }
+
+    /// When to read it again: now (`Some(ZERO)`), later, or not before it prints more (`None`).
+    fn due(&self, output: u64, typed: u64, now: Instant) -> Option<Duration> {
+        if output == self.output || (self.restored && typed == 0) {
+            return None;
+        }
+        Some(self.read.map_or(Duration::ZERO, |at| TEXT_EVERY.saturating_sub(now.saturating_duration_since(at))))
+    }
 }
 
 impl TabState {
@@ -81,7 +116,7 @@ impl TabSet {
     /// A new tab, shown (or, `as_split`, beside the shown one).
     pub fn add(&mut self, id: u64, as_split: bool) {
         self.seq += 1;
-        self.tabs.push(TabState { id, seq: self.seq, exited: false, foreground: None, dir: None });
+        self.tabs.push(TabState { id, seq: self.seq, exited: false, foreground: None, dir: None, text: SavedText::default() });
         if as_split && self.current.is_some() {
             self.split = Some(id);
         } else {
@@ -130,14 +165,14 @@ impl TabSet {
         }
     }
 
-    /// The terminals as a session has them: the folders of those that run, and the places
-    /// among them of the shown one and the split.
-    pub fn session(&self) -> (Vec<String>, Option<usize>, Option<usize>) {
-        let live: Vec<(u64, String)> =
-            self.tabs.iter().filter(|t| !t.exited).filter_map(|t| Some((t.id, t.dir.as_ref()?.to_string_lossy().into_owned()))).collect();
+    /// The terminals as a session has them: those that run, and the places among them of the
+    /// shown one and the split.
+    pub fn session(&self) -> (Vec<TerminalSession>, Option<usize>, Option<usize>) {
+        let saved = |t: &TabState| Some(TerminalSession { dir: t.dir.as_ref()?.to_string_lossy().into_owned(), text: t.text.text.clone() });
+        let live: Vec<(u64, TerminalSession)> = self.tabs.iter().filter(|t| !t.exited).filter_map(|t| Some((t.id, saved(t)?))).collect();
         let place = |id: Option<u64>| id.and_then(|id| live.iter().position(|(l, _)| *l == id));
         let (current, split) = (place(self.current), place(self.split));
-        (live.into_iter().map(|(_, dir)| dir).collect(), current, split)
+        (live.into_iter().map(|(_, t)| t).collect(), current, split)
     }
 
     /// Show `current` (as it is when `None`) with `split` beside it: a loaded session's.
@@ -1010,22 +1045,27 @@ impl VimApp {
     /// shown one with `as_split`), and focused.
     fn new_terminal(&mut self, ctx: &egui::Context, as_split: bool) -> Option<u64> {
         let cwd = self.explorer.root().map(std::path::Path::to_path_buf);
-        let id = self.add_terminal(ctx, cwd, as_split)?;
+        let id = self.add_terminal(ctx, cwd, as_split, "".into())?;
         self.bottom.shown = true;
         self.bottom.view = View::Terminals;
         self.set_focus(Focus::Terminal(id));
         Some(id)
     }
 
-    /// Start a terminal in `cwd`, in a tab of its own. Says why when it doesn't start.
-    fn add_terminal(&mut self, ctx: &egui::Context, cwd: Option<PathBuf>, as_split: bool) -> Option<u64> {
+    /// Start a terminal in `cwd`, in a tab of its own, under a session's `text`. Says why when
+    /// it doesn't start.
+    fn add_terminal(&mut self, ctx: &egui::Context, cwd: Option<PathBuf>, as_split: bool, text: Arc<str>) -> Option<u64> {
+        let before = (!text.is_empty()).then(|| format!("{text}{RESTORED}"));
         let size = term::Size { cols: 80, rows: 24, cell_w: 8, cell_h: 16 };
-        match self.spawn_terminal(ctx, term::shell_argv(self.config.terminal.shell.as_deref(), &self.config.terminal.shell_args), cwd, Vec::new(), size) {
+        match self.spawn_terminal(ctx, term::shell_argv(self.config.terminal.shell.as_deref(), &self.config.terminal.shell_args), cwd, Vec::new(), size, before) {
             Ok(t) => {
                 let view = TerminalView::new(t);
                 let id = view.id();
                 self.bottom.views.insert(id, view);
                 self.bottom.tabs.add(id, as_split);
+                if let Some(tab) = self.bottom.tabs.tabs.last_mut() {
+                    tab.text = SavedText::restored(text);
+                }
                 self.read_terminal_dirs();
                 Some(id)
             }
@@ -1046,6 +1086,7 @@ impl VimApp {
         cwd: Option<std::path::PathBuf>,
         env: Vec<(String, String)>,
         size: term::Size,
+        before: Option<String>,
     ) -> std::io::Result<term::Terminal> {
         let wake = {
             let ctx = ctx.clone();
@@ -1054,6 +1095,7 @@ impl VimApp {
         let mut opts = term::SpawnOptions::new(argv, size);
         opts.cwd = cwd;
         opts.env = env;
+        opts.before = before;
         opts.scrollback = self.config.terminal.scrollback;
         opts.keys = term::keys::KeyOptions { option_as_meta: self.config.terminal.option_as_meta };
         opts.wake = Some(wake);
@@ -1066,6 +1108,31 @@ impl VimApp {
         for tab in self.bottom.tabs.tabs.iter_mut().filter(|t| !t.exited) {
             if let Some(view) = self.bottom.views.get(&tab.id) {
                 tab.dir = view.terminal().shell_dir();
+            }
+        }
+    }
+
+    /// The terminals' last lines for the session: of those that printed something, every
+    /// `TEXT_EVERY` at most (`all`: now, before quitting). While a full-screen program has
+    /// the screen, the lines stay as they were read before it.
+    pub(super) fn read_terminal_texts(&mut self, ctx: &egui::Context, all: bool) {
+        let max = self.config.terminal.restore_scrollback;
+        let now = Instant::now();
+        for tab in self.bottom.tabs.tabs.iter_mut().filter(|t| !t.exited) {
+            if max == 0 {
+                tab.text = SavedText::default();
+                continue;
+            }
+            let Some(view) = self.bottom.views.get(&tab.id) else { continue };
+            let term = view.terminal();
+            let output = term.output_count();
+            match tab.text.due(output, term.typed_count(), now) {
+                Some(wait) if all || wait.is_zero() => {
+                    let text = term.styled_text(max).map_or_else(|| tab.text.text.clone(), Arc::from);
+                    tab.text = SavedText { text, restored: false, output, read: Some(now) };
+                }
+                Some(wait) => ctx.request_repaint_after(wait),
+                None => {}
             }
         }
     }
@@ -1144,6 +1211,7 @@ impl VimApp {
         for id in done {
             self.close_terminal(id);
         }
+        self.read_terminal_texts(ctx, false);
         if self.bottom.shown && !self.bottom.views.is_empty() {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
@@ -1555,12 +1623,12 @@ impl VimApp {
     // Sessions.
 
     /// The panel's part of a session.
-    pub(super) fn panel_session(&self) -> Option<nvim_bridge::gui::PanelSession> {
+    pub(super) fn panel_session(&self) -> Option<PanelSession> {
         if !self.panel_enabled {
             return None;
         }
         let (terminals, current, split) = self.bottom.tabs.session();
-        Some(nvim_bridge::gui::PanelSession {
+        Some(PanelSession {
             shown: self.bottom.shown,
             height: self.bottom.rect.map_or_else(|| self.bottom.height.unwrap_or(0.0), |r| r.height()).round(),
             view: match self.bottom.view {
@@ -1576,9 +1644,9 @@ impl VimApp {
     }
 
     /// A loaded session's panel: shown as it was, with what it showed, and its terminals: new
-    /// shells, in the folders the old ones were in. Terminals already open stay, and stand in
-    /// for the session's in the same folders. (The Git output comes back empty.)
-    pub(super) fn apply_panel_session(&mut self, ctx: &egui::Context, p: &nvim_bridge::gui::PanelSession) {
+    /// shells, in the folders the old ones were in, under their last lines. Terminals already
+    /// open stay, and stand in for the session's in the same folders. (The Git output comes back empty.)
+    pub(super) fn apply_panel_session(&mut self, ctx: &egui::Context, p: &PanelSession) {
         if !self.panel_enabled {
             return;
         }
@@ -1598,20 +1666,21 @@ impl VimApp {
         }
     }
 
-    fn restore_terminals(&mut self, ctx: &egui::Context, p: &nvim_bridge::gui::PanelSession) {
+    fn restore_terminals(&mut self, ctx: &egui::Context, p: &PanelSession) {
         if p.terminals.is_empty() {
             return;
         }
         self.read_terminal_dirs();
         let open: Vec<(u64, Option<PathBuf>)> = self.bottom.tabs.tabs.iter().filter(|t| !t.exited).map(|t| (t.id, t.dir.clone())).collect();
-        let found = super::session::already_open(&p.terminals, &open, |saved, (_, dir)| dir.as_deref() == Some(std::path::Path::new(saved)));
+        let found = super::session::already_open(&p.terminals, &open, |saved, (_, dir)| dir.as_deref() == Some(std::path::Path::new(&saved.dir)));
         let mut ids: Vec<Option<u64>> = Vec::new();
         for (saved, at) in p.terminals.iter().zip(found) {
             ids.push(match at {
                 Some(i) => Some(open[i].0),
                 None => {
-                    let dir = self.session_folder(saved);
-                    self.add_terminal(ctx, dir, false)
+                    let dir = self.session_folder(&saved.dir);
+                    let text = if self.config.terminal.restore_scrollback == 0 { "".into() } else { saved.text.clone() };
+                    self.add_terminal(ctx, dir, false, text)
                 }
             });
         }
@@ -1659,7 +1728,7 @@ mod tests {
 
     #[test]
     fn a_tab_is_named_after_what_runs_in_it_else_by_its_number() {
-        let mut t = TabState { id: 1, seq: 3, exited: false, foreground: None, dir: None };
+        let mut t = TabState { id: 1, seq: 3, exited: false, foreground: None, dir: None, text: SavedText::default() };
         assert_eq!(t.title(), "Terminal 3");
         t.foreground = Some("cargo".into());
         assert_eq!(t.title(), "cargo");
@@ -1679,7 +1748,9 @@ mod tests {
         // The first one's shell ended: it isn't saved, and the places are among the rest.
         t.tabs[0].exited = true;
         t.show(Some(40), Some(20));
-        assert_eq!(t.session(), (vec!["/p/1".into(), "/p/2".into(), "/p/3".into()], Some(2), Some(0)));
+        t.tabs[2].text = SavedText::restored("$ ls".into());
+        let saved = |n: u32, text: &str| TerminalSession { dir: format!("/p/{n}"), text: text.into() };
+        assert_eq!(t.session(), (vec![saved(1, ""), saved(2, "$ ls"), saved(3, "")], Some(2), Some(0)));
         t.show(Some(10), None);
         assert_eq!((t.session().1, t.session().2), (None, None));
         assert_eq!(TabSet::default().session(), (vec![], None, None));
@@ -1688,6 +1759,23 @@ mod tests {
         assert_eq!((t.current, t.split), (Some(10), Some(30)));
         t.show(Some(30), Some(30));
         assert_eq!((t.current, t.split), (Some(30), None));
+    }
+
+    #[test]
+    fn a_terminals_lines_are_read_when_it_printed_and_not_too_often() {
+        let now = Instant::now();
+        let mut t = SavedText::default();
+        assert_eq!(t.due(0, 0, now), None, "nothing printed");
+        assert_eq!(t.due(3, 0, now), Some(Duration::ZERO));
+        t = SavedText { output: 3, read: Some(now), ..t };
+        assert_eq!(t.due(3, 0, now + TEXT_EVERY), None);
+        assert_eq!(t.due(4, 0, now + Duration::from_secs(4)), Some(TEXT_EVERY - Duration::from_secs(4)));
+        assert_eq!(t.due(4, 0, now + TEXT_EVERY), Some(Duration::ZERO));
+        // A restored one's stay until something is typed in it, however much its shell prints.
+        let t = SavedText::restored("$ ls".into());
+        assert_eq!((t.due(9, 0, now), t.due(9, 1, now)), (None, Some(Duration::ZERO)));
+        // (None came with it: a new terminal's.)
+        assert_eq!(SavedText::restored("".into()).due(9, 0, now), Some(Duration::ZERO));
     }
 
     #[test]

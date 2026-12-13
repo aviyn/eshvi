@@ -3,7 +3,7 @@
 //! alacritty's `Term`, so they are tested by feeding it output directly.
 
 use alacritty_terminal::event::EventListener;
-use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::grid::{Dimensions, GridCell, Scroll};
 use alacritty_terminal::index::{Boundary, Column, Direction, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::{Cell, Flags};
@@ -11,7 +11,7 @@ use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::search::{Match, RegexIter, RegexSearch};
 use alacritty_terminal::term::{point_to_viewport, Term, TermMode};
 use alacritty_terminal::vi_mode::ViMotion;
-use alacritty_terminal::vte::ansi::{ClearMode, CursorShape, Handler};
+use alacritty_terminal::vte::ansi::{ClearMode, Color, CursorShape, Handler, NamedColor};
 
 /// A run of cells in one row of the screen, both ends included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -463,6 +463,88 @@ pub fn vi_key<L: EventListener>(term: &mut Term<L>, state: &mut ViState, key: Vi
     }
 }
 
+/// The SGR parameters of a color: `base` 30 for the text, 40 for what is behind it. Nothing
+/// for the default one.
+fn color_sgr(color: Color, base: u16, out: &mut Vec<String>) {
+    match color {
+        Color::Named(n) => match n as usize {
+            n @ 0..=7 => out.push((base + n as u16).to_string()),
+            n @ 8..=15 => out.push((base + 60 + n as u16 - 8).to_string()),
+            n if (NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize).contains(&n) => {
+                out.push((base + (n - NamedColor::DimBlack as usize) as u16).to_string());
+            }
+            _ => {}
+        },
+        Color::Indexed(i) => out.push(format!("{};5;{i}", base + 8)),
+        Color::Spec(c) => out.push(format!("{};2;{};{};{}", base + 8, c.r, c.g, c.b)),
+    }
+}
+
+/// The escape sequence that sets a cell's look from scratch.
+fn sgr(cell: &Cell) -> String {
+    let mut p = vec!["0".to_owned()];
+    for (flag, code) in [
+        (Flags::BOLD, "1"),
+        (Flags::DIM, "2"),
+        (Flags::ITALIC, "3"),
+        (Flags::ALL_UNDERLINES, "4"),
+        (Flags::INVERSE, "7"),
+        (Flags::HIDDEN, "8"),
+        (Flags::STRIKEOUT, "9"),
+    ] {
+        if cell.flags.intersects(flag) {
+            p.push(code.to_owned());
+        }
+    }
+    color_sgr(cell.fg, 30, &mut p);
+    color_sgr(cell.bg, 40, &mut p);
+    format!("\x1b[{}m", p.join(";"))
+}
+
+/// The last `max` lines (scrollback and screen, without the empty ones at the end) as a program
+/// would print them: text, colors and "\r\n", nothing else. A wrapped line is one line, so it
+/// wraps anew at another width. `None` while a full-screen program has the screen: the lines
+/// are out of reach then.
+pub fn styled_text<L>(term: &Term<L>, max: usize) -> Option<String> {
+    if term.mode().contains(TermMode::ALT_SCREEN) {
+        return None;
+    }
+    let grid = term.grid();
+    let cols = term.columns();
+    let top = -(term.history_size() as i32);
+    let blank = |line: i32| grid[Line(line)][..].iter().all(|c| c.is_empty());
+    let Some(last) = (top..term.screen_lines() as i32).rev().find(|&l| !blank(l)) else { return Some(String::new()) };
+    let first = (last + 1 - max as i32).max(top);
+    let mut out = String::new();
+    for line in first..=last {
+        let row = &grid[Line(line)];
+        let wraps = row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+        let end = if wraps { cols } else { row[..].iter().rposition(|c| !c.is_empty()).map_or(0, |i| i + 1) };
+        let plain = sgr(&Cell::default());
+        let mut look = plain.clone();
+        for cell in &row[..Column(end)] {
+            if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                continue;
+            }
+            let now = sgr(cell);
+            if now != look {
+                out.push_str(&now);
+                look = now;
+            }
+            // (A tab is kept in its first cell, with blanks after it.)
+            out.push(if cell.c.is_control() { ' ' } else { cell.c });
+            out.extend(cell.zerowidth().into_iter().flatten());
+        }
+        if look != plain {
+            out.push_str("\x1b[0m");
+        }
+        if !wraps {
+            out.push_str("\r\n");
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -492,6 +574,39 @@ mod tests {
             .collect::<String>()
             .trim_end()
             .to_owned()
+    }
+
+    #[test]
+    fn styled_text_printed_again_looks_the_same() {
+        let mut t = term(12, 4, 100);
+        feed(&mut t, "one\r\n\x1b[1;31mred\x1b[0m \x1b[92;44mgreen\x1b[0m\r\n\x1b[38;5;200;48;2;1;2;3mx\x1b[3;4;7;9my\x1b[0m\r\n");
+        feed(&mut t, "a long line that wraps\r\n\r\n\u{4f60}\u{597d} e\u{301}\ttab\r\n$ ");
+        let text = styled_text(&t, 100).unwrap();
+        let mut again = term(12, 4, 100);
+        feed(&mut again, &text);
+        assert_eq!(styled_text(&again, 100).unwrap(), text);
+        // The cells too (not the trailing "$ " line's end, nor a tab, which is blanks now).
+        for line in -4..0 {
+            for col in 0..12 {
+                let at = Point::new(Line(line), Column(col));
+                assert_eq!(t.grid()[at], again.grid()[Point::new(Line(line - 1), Column(col))], "{at:?}");
+            }
+        }
+        // Only text and looks in it.
+        for seq in text.split('\x1b').skip(1) {
+            assert!(seq.starts_with('[') && seq.trim_start_matches(|c: char| "[;0123456789".contains(c)).starts_with('m'), "{seq:?}");
+        }
+        // Wider: the long line is whole again.
+        let mut wide = term(40, 4, 100);
+        feed(&mut wide, &text);
+        assert!(styled_text(&wide, 100).unwrap().contains("a long line that wraps\r\n"));
+        // The last lines, without the empty ones after them.
+        feed(&mut t, "\r\nlast\r\n\r\n");
+        assert!(styled_text(&t, 2).unwrap().ends_with("$\r\nlast\r\n") && styled_text(&t, 2).unwrap().lines().count() == 2);
+        assert_eq!(styled_text(&term(12, 4, 100), 100).as_deref(), Some(""));
+        // A full-screen program: none.
+        feed(&mut t, "\x1b[?1049hfull");
+        assert_eq!(styled_text(&t, 100), None);
     }
 
     #[test]

@@ -9036,6 +9036,10 @@ fn session_dir(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
 /// Neovim started in `start` with `files` on its command line and its sessions in
 /// `sessions`; `auto` is `[session] auto`.
 fn session_nvim(sessions: &std::path::Path, start: &std::path::Path, files: &[&str], auto: bool) -> (Bridge, Editor) {
+    session_nvim_text(sessions, start, files, auto, true)
+}
+
+fn session_nvim_text(sessions: &std::path::Path, start: &std::path::Path, files: &[&str], auto: bool, text: bool) -> (Bridge, Editor) {
     let mut args = vec![
         "--clean".to_string(),
         "-n".to_string(),
@@ -9053,6 +9057,7 @@ fn session_nvim(sessions: &std::path::Path, start: &std::path::Path, files: &[&s
             terminal_enabled: true,
             menu: true,
             session_auto: auto,
+            session_text: text,
             agent: Some(AgentOptions {
                 command: vec!["sh".into(), "-c".into(), "echo agent ready; read x; exit 0".into()],
                 ide_dir: Some(test_ide_dir(&format!("session-{}", sessions.file_name().unwrap().to_string_lossy()))),
@@ -9366,7 +9371,7 @@ fn the_folders_session_is_saved_as_things_change_by_one_neovim() {
 /// all doesn't.
 #[test]
 fn a_folder_with_only_terminals_open_has_a_session() {
-    use nvim_bridge::gui::{GuiSession, PanelSession};
+    use nvim_bridge::gui::{GuiSession, PanelSession, TerminalSession};
     if !nvim_available() || cfg!(windows) {
         return;
     }
@@ -9377,15 +9382,81 @@ fn a_folder_with_only_terminals_open_has_a_session() {
     assert!(!sessions.join("auto").exists(), "an empty Neovim left a session");
     let (bridge, mut ed) = session_nvim(&sessions, &dir, &[], true);
     assert_eq!(ask(&bridge, &mut ed, "type(Eshvi.session)"), "table");
-    let panel = PanelSession { terminals: vec![dir.to_string_lossy().into_owned()], current: Some(0), ..Default::default() };
+    let panel = PanelSession { terminals: vec![TerminalSession { dir: dir.to_string_lossy().into_owned(), ..Default::default() }], current: Some(0), ..Default::default() };
     let gui = GuiSession { visible: true, width: 280.0, view: "explorer".into(), panel: Some(panel), ..Default::default() };
     // Sent right before the quit, as the app does: it is in what the quit saves.
     bridge.send(UiCommand::Lua { code: "return Eshvi.session.set_gui(...)".into(), args: vec![gui.to_value()] });
     quit(&bridge);
     let json = std::fs::read_dir(sessions.join("auto")).unwrap().map(|e| e.unwrap().path()).find(|p| p.extension().is_some_and(|x| x == "json")).unwrap();
     let data = json_file(&json);
-    assert_eq!(data["gui"]["panel"]["terminals"][0], dir.to_string_lossy().as_ref(), "{data}");
+    assert_eq!(data["gui"]["panel"]["terminals"][0]["dir"], dir.to_string_lossy().as_ref(), "{data}");
     assert_eq!(data["gui"]["panel"]["current"], 0, "{data}");
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(sessions);
+}
+
+/// What a terminal printed goes when it is closed, also when nothing is left to save then; and
+/// all of it when it is turned off.
+#[test]
+fn a_closed_terminals_lines_are_deleted_and_all_of_them_when_turned_off() {
+    use nvim_bridge::gui::{GuiSession, PanelSession, TerminalSession};
+    if !nvim_available() || cfg!(windows) {
+        return;
+    }
+    let (dir, sessions) = session_dir("lines");
+    let fast = ["--cmd", "let g:eshvi_session_every = 100"];
+    let texts = || -> Vec<String> {
+        let files = std::fs::read_dir(sessions.join("terminals")).into_iter().flatten().map(|e| e.unwrap().path());
+        files.filter(|p| p.extension().is_some_and(|x| x == "json")).map(|p| std::fs::read_to_string(p).unwrap()).collect()
+    };
+    let set = |bridge: &Bridge, lines: &[&str]| {
+        let terminals = lines.iter().map(|t| TerminalSession { dir: "/tmp".into(), text: (*t).into() }).collect();
+        let gui = GuiSession { panel: Some(PanelSession { terminals, ..Default::default() }), ..Default::default() };
+        bridge.send(UiCommand::Lua { code: "return Eshvi.session.set_gui(...)".into(), args: vec![gui.to_value()] });
+    };
+    let until = |bridge: &Bridge, ed: &mut Editor, what: &dyn Fn(&[String]) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !what(&texts()) {
+            assert!(Instant::now() < deadline, "{:?}", texts());
+            pump_for(bridge, ed, Duration::from_millis(50), |_| false);
+        }
+    };
+    let (bridge, mut ed) = session_nvim(&sessions, &dir, &fast, true);
+    assert_eq!(ask(&bridge, &mut ed, "type(Eshvi.session)"), "table");
+    set(&bridge, &["first", "second"]);
+    until(&bridge, &mut ed, &|t| t.len() == 1 && t[0].contains("first") && t[0].contains("second"));
+    set(&bridge, &["second"]);
+    until(&bridge, &mut ed, &|t| t.len() == 1 && !t[0].contains("first"));
+    set(&bridge, &[]);
+    until(&bridge, &mut ed, &|t| t.is_empty());
+    // Another window on the folder, with nothing open (it started before there was a session),
+    // quits after this one: the lines aren't its to delete.
+    let (empty, mut ed2) = session_nvim(&sessions, &dir, &fast, true);
+    assert_eq!(ask(&empty, &mut ed2, "type(Eshvi.session)"), "table");
+    set(&empty, &[]);
+    pump_for(&empty, &mut ed2, Duration::from_millis(400), |_| false);
+    set(&bridge, &["third"]);
+    until(&bridge, &mut ed, &|t| t.len() == 1);
+    quit(&bridge);
+    quit(&empty);
+    assert_eq!(texts().len(), 1);
+    // One that restored them has them to delete, also before its first save.
+    let seen = "lua local n = vim.rpcnotify; vim.rpcnotify = function(c, e, ...) if e == 'gui_session' then _G.restored = 1 end return n(c, e, ...) end";
+    let (bridge, mut ed) = session_nvim(&sessions, &dir, &["--cmd", seen], true);
+    wait_for(&bridge, &mut ed, "_G.restored", "1");
+    set(&bridge, &[]);
+    quit(&bridge);
+    assert!(texts().is_empty());
+    let (bridge, mut ed) = session_nvim(&sessions, &dir, &fast, true);
+    assert_eq!(ask(&bridge, &mut ed, "type(Eshvi.session)"), "table");
+    set(&bridge, &["fourth"]);
+    until(&bridge, &mut ed, &|t| t.len() == 1);
+    quit(&bridge);
+    // Off: gone at start, in whatever folder that is.
+    let (bridge, mut ed) = session_nvim_text(&sessions, std::path::Path::new("/"), &[], false, false);
+    assert_eq!(ask(&bridge, &mut ed, "type(Eshvi.session)"), "table");
+    assert!(texts().is_empty());
+    quit(&bridge);
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(sessions);
 }
@@ -9614,7 +9685,7 @@ fn a_session_with_percent_hash_and_space_names_saves_and_restores() {
 /// session code has no panel window to close around `:mksession`.
 #[test]
 fn the_bottom_panel_goes_in_the_guis_session_part() {
-    use nvim_bridge::gui::{GuiEvent, GuiSession, PanelSession};
+    use nvim_bridge::gui::{GuiEvent, GuiSession, PanelSession, TerminalSession};
     if !nvim_available() || cfg!(windows) {
         return;
     }
@@ -9650,7 +9721,10 @@ fn the_bottom_panel_goes_in_the_guis_session_part() {
             shown: true,
             height: 222.0,
             view: "terminal".into(),
-            terminals: vec!["/tmp".into(), "/a b/'c".into()],
+            terminals: vec![
+                TerminalSession { dir: "/tmp".into(), text: "$ \u{1b}[0;31mtoken\u{1b}[0m \u{e9}\r\n".into() },
+                TerminalSession { dir: "/a b/'c".into(), text: "".into() },
+            ],
             current: Some(0),
             split: Some(1),
         }),
@@ -9664,6 +9738,16 @@ fn the_bottom_panel_goes_in_the_guis_session_part() {
     assert_eq!(data["gui"]["panel"]["shown"], true, "{data}");
     assert_eq!(data["gui"]["panel"]["height"], 222.0, "{data}");
     assert_eq!(data["gui"]["panel"]["view"], "terminal", "{data}");
+    // What was printed is in a file only the user can read, in a folder of the same kind, and
+    // in no other.
+    use std::os::unix::fs::PermissionsExt;
+    let text = sessions.join("terminals/named-native.json");
+    assert_eq!(json_file(&text)[0]["text"], "$ \u{1b}[0;31mtoken\u{1b}[0m \u{e9}\r\n");
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode(&text), mode(text.parent().unwrap())), (0o600, 0o700));
+    for file in ["named/native.json", "named/native.vim"] {
+        assert!(!std::fs::read_to_string(sessions.join(file)).unwrap().contains("token"), "{file}");
+    }
     assert!(data.get("panel").is_none() || data["panel"].is_null(), "no Neovim panel window in it: {data}");
     bridge.send(UiCommand::Command("enew".into()));
     bridge.send(UiCommand::Command("EshviSession load native".into()));
@@ -9671,6 +9755,10 @@ fn the_bottom_panel_goes_in_the_guis_session_part() {
         panic!("no gui_session")
     };
     assert_eq!(back, gui);
+    // The session's lines go with it.
+    bridge.send(UiCommand::Command("EshviSession delete native".into()));
+    wait_for(&bridge, &mut ed, "vim.fn.filereadable(vim.g.eshvi_session_dir .. '/named/native.json')", "0");
+    assert!(!text.exists());
     bridge.send(UiCommand::Command("qa!".into()));
 }
 

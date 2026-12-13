@@ -102,6 +102,9 @@ enabled = true                # restart
 height = 12                   # rows at first; a height you drag to is kept for the session
 problems_font = "ui"          # the Problems list: "ui" (the side bar's font) or "editor"
 scrollback = 10000            # lines kept above the screen (read when a terminal starts)
+restore_scrollback = 200      # lines of each terminal saved to disk with the session and shown again
+                              # when it reopens (what was printed, secrets too); 0: none, and
+                              # what was saved before is deleted
 option_as_meta = true         # Option sends ESC before the key; false: it composes characters
 copy_on_select = true         # a mouse selection goes on the clipboard when you let go
 middle_click_paste = true     # a middle click pastes the clipboard

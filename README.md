@@ -32,8 +32,11 @@ optional coding agent panel.
 - **⌃h/j/k/l moves between everything**: Neovim's windows, the side bar, the terminals and
   the agent panel.
 - **Sessions**: each folder's windows and panels come back when you open it again, with
-  its terminals in the folders they were in and Claude Code in the same conversations.
-  You can save named sessions too.
+  its terminals in the folders they were in, under their last 200 lines, and Claude Code
+  in the same conversations. Saved as you work, so a crash loses little. You can save named
+  sessions too. The terminals' lines are in a file only you can read, left out of Time
+  Machine and deleted when the terminal is closed; `restore_scrollback = 0` under
+  `[terminal]` keeps none.
 - **Agent panel** (off unless you turn it on) for Claude Code or another coding agent.
   Its changes open in the diff view for review; it can be maximized over the editor.
 - **Native popups** for completion, hover, signature help and diagnostics, a status bar,

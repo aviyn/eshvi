@@ -4,12 +4,13 @@
 -- expanded folders, the bottom and agent panels with the terminals' folders and the
 -- agents' conversations). Older files have `agent` and `panel`
 -- keys beside; they are ignored.
--- This module is the only writer of both files.
+-- This module is the only writer of these files.
 --   :EshviSession save [name] | load {name} | delete {name}   (`!`: no questions)
 --   Eshvi.session.set_gui(state)   the GUI's part, pushed whenever it changes
 --   gui_session { gui }            sent after a load, for the GUI to apply
 -- Files: `<state>/eshvi/sessions/auto/<hash of the folder>.{vim,json}` (saved as things
--- change and on quit, restored at start; `.lock` names the Neovim that saves it) and `.../named/<name>.{vim,json}`.
+-- change and on quit, restored at start; `.lock` names the Neovim that saves it) and `.../named/<name>.{vim,json}`;
+-- what the terminals printed is apart, in `.../terminals/` (`text_file`).
 local chan, opts = ...
 opts = opts or {}
 
@@ -351,17 +352,83 @@ local function capture(how)
   }
 end
 
--- Both files of a session, `.vim` first.
+-- What the terminals printed is in a file apart, `<sessions>/terminals/<auto|named>-<name>.json`
+-- (a list of { dir, text }, the JSON's terminals in their order): it can hold anything, secrets
+-- too, so only the user can read it, and Time Machine leaves the folder out. It goes with its
+-- session, and is written anew with each save (a closed terminal's lines are gone).
+local function text_file(base)
+  local kind, name = base:match('/([^/]+)/([^/]+)$')
+  return root() .. '/terminals/' .. kind .. '-' .. name .. '.json'
+end
+
+-- The sessions whose lines this Neovim saved or restored: its to delete. (Another window's
+-- aren't: an empty one on the same folder would delete them as it quits.)
+local had_texts = {}
+
+local function commit_texts(base, terminals)
+  local file = text_file(base)
+  local any = false
+  for _, t in ipairs(terminals) do
+    any = any or (t.text or '') ~= ''
+  end
+  if not any then
+    os.remove(file)
+    return true
+  end
+  local dir = vim.fs.dirname(file)
+  local new = vim.fn.isdirectory(dir) == 0
+  local ok, err = Eshvi.write_atomic(file, vim.json.encode(terminals), true)
+  had_texts[base] = had_texts[base] or ok
+  if ok and new and vim.fn.executable('/usr/bin/tmutil') == 1 then
+    pcall(vim.system, { '/usr/bin/tmutil', 'addexclusion', dir }, { detach = true })
+  end
+  return ok, err
+end
+
+-- Turned off (`[terminal] restore_scrollback = 0`): what is there from before goes, of every
+-- session.
+if opts.session_text == false and root() then
+  local dir = root() .. '/terminals'
+  for name in vim.fs.dir(dir) do
+    if name:find('%.json$') then
+      os.remove(dir .. '/' .. name)
+    end
+  end
+end
+
+-- The saved lines, put back in the GUI's part `gui`.
+local function add_texts(base, gui)
+  local terminals = type(gui.panel) == 'table' and gui.panel.terminals or {}
+  local texts = read_json(text_file(base)) or {}
+  for i, t in ipairs(terminals) do
+    local saved = texts[i]
+    if type(saved) == 'table' and saved.dir == t.dir and type(saved.text) == 'string' then
+      t.text = saved.text
+      had_texts[base] = true
+    end
+  end
+end
+
+-- A session's files, `.vim` first.
 local function commit(base, cap, name)
   if not base then
     return nil, 'no folder for sessions (HOME is not set)'
   end
-  cap.data.name = name
-  local ok, err = write_atomic(base .. '.vim', cap.vim)
+  local data = vim.deepcopy(cap.data)
+  data.name = name
+  local terminals = type(data.gui) == 'table' and type(data.gui.panel) == 'table' and data.gui.panel.terminals or {}
+  local ok, err = commit_texts(base, terminals)
   if not ok then
     return nil, err
   end
-  ok, err = write_atomic(base .. '.json', vim.json.encode(cap.data))
+  for _, t in ipairs(terminals) do
+    t.text = nil
+  end
+  ok, err = write_atomic(base .. '.vim', cap.vim)
+  if not ok then
+    return nil, err
+  end
+  ok, err = write_atomic(base .. '.json', vim.json.encode(data))
   if not ok then
     return nil, err
   end
@@ -482,6 +549,7 @@ local function load(base, discard, what)
   pcall(vim.api.nvim_exec_autocmds, 'TabEnter', { group = 'eshvi_explorer' })
 
   if type(data.gui) == 'table' then
+    add_texts(base, data.gui)
     gui_state = data.gui
     vim.rpcnotify(chan, 'gui_session', { gui = data.gui })
   end
@@ -510,6 +578,7 @@ function S.delete(name)
   end
   os.remove(base .. '.vim')
   os.remove(base .. '.json')
+  os.remove(text_file(base))
   notify('Session "' .. name .. '" deleted')
   if Eshvi.menu_update then
     Eshvi.menu_update()
@@ -560,10 +629,18 @@ end
 -- The session of the working folder, if it is to be saved, and this Neovim is the one to.
 local function auto_target()
   local dir = cwd()
-  if started_with_files or is_home_or_root(dir) or not has_content() then
+  if started_with_files or is_home_or_root(dir) then
     return nil
   end
   local base = auto_base(dir)
+  if not has_content() then
+    -- Nothing worth a save, and the last one stays; but not what its closed terminals printed.
+    if base and had_texts[base] and own(base) then
+      os.remove(text_file(base))
+      had_texts[base] = nil
+    end
+    return nil
+  end
   return base and own(base) and base or nil
 end
 

@@ -65,6 +65,9 @@
 //! height = 12                   # rows of the bottom panel at first (a dragged height is kept for the session)
 //! problems_font = "ui"          # Problems tab: "ui" (the sidebar font) or "editor"
 //! scrollback = 10000            # lines kept above the screen by the GUI's own terminals
+//! restore_scrollback = 200      # lines of each terminal saved to disk with the session and shown
+//!                               # again when it reopens (what was printed, secrets too); 0: none,
+//!                               # and what was saved before is deleted
 //! option_as_meta = true         # Option sends ESC before the key (macOS), else it composes characters
 //! font = "SF Mono:h12"          # 'guifont' syntax; default: the editor font
 //! shell = "/opt/homebrew/bin/bash"  # what the GUI's own terminals run; default: $SHELL (not Neovim's 'shell')
@@ -370,6 +373,9 @@ pub struct TerminalConfig {
     pub problems_font: ListFont,
     /// Lines of scrollback in the GUI's own terminals (`crates/term`).
     pub scrollback: usize,
+    /// Lines of each terminal kept on disk with the session, and shown again when it is
+    /// reopened; 0 keeps none.
+    pub restore_scrollback: usize,
     /// Option sends ESC before the key, as Alacritty and iTerm do, rather
     /// than composing a character.
     pub option_as_meta: bool,
@@ -405,6 +411,7 @@ impl Default for TerminalConfig {
             height: 12,
             problems_font: ListFont::Ui,
             scrollback: 10_000,
+            restore_scrollback: 200,
             option_as_meta: true,
             font: None,
             shell: None,
@@ -995,6 +1002,8 @@ mod tests {
         assert!(parse("[terminal]\nnative = true").unwrap().terminal.native.is_some());
         assert!(parse("[terminal]\nnative = false").unwrap().terminal.native.is_some());
         assert_eq!((t.scrollback, t.option_as_meta, t.font.as_deref()), (10_000, true, None));
+        assert_eq!(t.restore_scrollback, 200);
+        assert_eq!(parse("[terminal]\nrestore_scrollback = 0").unwrap().terminal.restore_scrollback, 0);
         let t = parse("[terminal]\nscrollback = 500\noption_as_meta = false\nfont = \"Menlo:h12\"").unwrap().terminal;
         assert_eq!((t.scrollback, t.option_as_meta, t.font.as_deref()), (500, false, Some("Menlo:h12")));
         assert_eq!((t.shell, t.shell_args), (None, vec!["-l".to_string()]));

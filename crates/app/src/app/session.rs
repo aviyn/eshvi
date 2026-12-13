@@ -1,5 +1,5 @@
 //! The GUI's part of a session (side bar shown, width, view, expanded folders; the bottom and
-//! agent panels, with the terminals' folders and the agents' conversations): pushed to
+//! agent panels, with the terminals' folders and last lines and the agents' conversations): pushed to
 //! Neovim whenever it changes, which saves it with the session (`session.lua`), and applied
 //! when Neovim loads a session (`gui_session`).
 
@@ -117,9 +117,10 @@ impl VimApp {
 
     /// Before Neovim is asked to quit, which saves the session: the state as it is now, not as
     /// it last settled (a `cd` just typed).
-    pub(super) fn flush_session(&mut self) {
+    pub(super) fn flush_session(&mut self, ctx: &egui::Context) {
         if self.explorer_enabled {
             self.read_terminal_dirs();
+            self.read_terminal_texts(ctx, true);
             self.send_session(&self.gui_session());
         }
     }

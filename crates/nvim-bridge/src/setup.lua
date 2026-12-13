@@ -788,13 +788,23 @@ end
 -- Write `text` to `path` the one way for files several Eshvis share: aside in the same folder
 -- (named by pid, so two Eshvis don't share the file aside), then renamed over the real one. A
 -- reader sees the old file or the new, never half of one, and a failed write leaves the old
--- one and no file aside. Makes the folder. Returns `true`, or `nil, err`.
-function Eshvi.write_atomic(path, text)
-  local made, merr = pcall(vim.fn.mkdir, vim.fs.dirname(path), 'p')
+-- one and no file aside. Makes the folder. `private`: only the user can read the file, and
+-- the folder made for it. Returns `true`, or `nil, err`.
+function Eshvi.write_atomic(path, text, private)
+  -- (A mode either way: a nil one is 0 to Neovim, a folder nobody can open.)
+  local made, merr = pcall(vim.fn.mkdir, vim.fs.dirname(path), 'p', tonumber(private and '700' or '755', 8))
   if not made then
     return nil, merr
   end
   local tmp = path .. '.' .. vim.uv.os_getpid() .. '.tmp'
+  if private then
+    -- (Made with its mode, so it is never readable by others; `io.open` keeps it.)
+    local fd, ferr = vim.uv.fs_open(tmp, 'w', tonumber('600', 8))
+    if not fd then
+      return nil, ferr
+    end
+    vim.uv.fs_close(fd)
+  end
   local f, err = io.open(tmp, 'wb')
   if not f then
     return nil, err

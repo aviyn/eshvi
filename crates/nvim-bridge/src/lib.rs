@@ -248,6 +248,9 @@ pub struct SpawnOptions {
     /// change and when Neovim quits, and restored when it starts without files (`session.lua`). Named sessions and
     /// `:EshviSession` work either way.
     pub session_auto: bool,
+    /// Sessions keep what the terminals printed (`[terminal] restore_scrollback` isn't 0). When
+    /// off, what earlier ones kept is deleted at start.
+    pub session_text: bool,
     /// A mouse selection in the editor is sent to the GUI's clipboard (`gui_copy`).
     pub copy_on_select: bool,
 }
@@ -312,6 +315,7 @@ impl Default for SpawnOptions {
             lsp_popups: false,
             slang: false,
             session_auto: false,
+            session_text: true,
             copy_on_select: false,
         }
     }
@@ -560,6 +564,7 @@ async fn run(
         ("terminal_enabled".into(), opts.terminal_enabled.into()),
         ("agent_enabled".into(), opts.agent.is_some().into()),
         ("session_auto".into(), opts.session_auto.into()),
+        ("session_text".into(), opts.session_text.into()),
         ("copy_on_select".into(), opts.copy_on_select.into()),
     ]);
     if let Err(e) = nvim.exec_lua(include_str!("setup.lua"), vec![Value::from(chan), setup_opts.clone()]).await {
