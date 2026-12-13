@@ -37,6 +37,7 @@ pulldown-cmark = { version = "0.13", default-features = false }
 # Code in LSP popups (the features egui_commonmark already builds).
 syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
 fontique.workspace = true
+ttf-parser.workspace = true
 serde.workspace = true
 toml.workspace = true
 resvg.workspace = true

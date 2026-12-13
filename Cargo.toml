@@ -24,6 +24,8 @@ egui_commonmark = { version = "0.26", default-features = false, features = ["pul
 png = "0.18"
 arboard = { version = "3", default-features = false, features = ["image-data"] }
 fontique = "0.11"
+# (Already in the tree, through resvg.)
+ttf-parser = "0.25"
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 resvg = { version = "0.48", default-features = false }

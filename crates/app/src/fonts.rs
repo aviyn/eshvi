@@ -213,20 +213,64 @@ fn collection() -> &'static Mutex<fontique::Collection> {
     })
 }
 
+/// Is this face slanted? fontique goes by the OS/2 flags alone, which Apple's SF Mono leaves
+/// out of its italics: there only the angle tells.
+fn is_slanted(info: &fontique::FontInfo) -> bool {
+    info.style() != fontique::FontStyle::Normal
+        || info.load(None).is_some_and(|data| ttf_parser::Face::parse(data.as_ref(), info.index()).is_ok_and(|f| f.is_italic()))
+}
+
+/// A family's faces, upright and slanted apart. Each in the order of their files: fontique has
+/// them in another one each time, so the first of two that fit equally well would change.
+struct Faces {
+    upright: Vec<fontique::FontInfo>,
+    slanted: Vec<fontique::FontInfo>,
+}
+
+impl Faces {
+    fn new(fonts: &[fontique::FontInfo]) -> Self {
+        let path = |f: &fontique::FontInfo| match f.source().kind() {
+            fontique::SourceKind::Path(p) => Some(p.clone()),
+            fontique::SourceKind::Memory(_) => None,
+        };
+        let mut fonts = fonts.to_vec();
+        fonts.sort_by_cached_key(|f| (path(f), f.index()));
+        let (slanted, upright) = fonts.into_iter().partition(is_slanted);
+        Self { upright, slanted }
+    }
+
+    /// The face for a style; `None` when the family has no bold or italic one.
+    fn pick(&self, bold: bool, italic: bool) -> Option<&fontique::FontInfo> {
+        // The normal width, else the nearest; then the weight as CSS has it: for regular 400 to
+        // 500, then lighter, then bolder; for bold 700 and up, then lighter.
+        let key = |f: &&fontique::FontInfo| {
+            let width = ((f.width().ratio() - 1.0).abs() * 100.0) as i32;
+            let w = f.weight().value() as i32;
+            let weight = match (bold, w) {
+                (false, 400..=500) => (0, w),
+                (false, ..400) => (1, -w),
+                (false, _) => (2, w),
+                (true, 700..) => (0, w),
+                (true, _) => (1, -w),
+            };
+            (width, weight)
+        };
+        let (first, second) = if italic { (&self.slanted, &self.upright) } else { (&self.upright, &self.slanted) };
+        let from = if first.is_empty() { second } else { first };
+        let info = from.iter().min_by_key(key)?;
+        let real_weight = info.weight().value() >= 600.0 || info.has_weight_axis();
+        let real_italic = !self.slanted.is_empty() || info.has_italic_axis() || info.has_slant_axis();
+        ((!bold || real_weight) && (!italic || real_italic)).then_some(info)
+    }
+}
+
 /// Look up an installed font family by name.
 fn system_family(name: &str) -> Option<FaceSet> {
-    use fontique::{FontStyle, FontWeight, FontWidth};
     let mut coll = collection().lock().ok()?;
     let family = coll.family_by_name(name)?;
+    let faces = Faces::new(family.fonts());
     let pick = |bold: bool, italic: bool| -> Option<FontData> {
-        let weight = if bold { FontWeight::BOLD } else { FontWeight::NORMAL };
-        let style = if italic { FontStyle::Italic } else { FontStyle::Normal };
-        let info = family.match_font(FontWidth::NORMAL, style, weight, false)?;
-        let real_weight = info.weight().value() >= 600.0 || info.has_weight_axis();
-        let real_italic = info.style() != FontStyle::Normal || info.has_italic_axis() || info.has_slant_axis();
-        if (bold && !real_weight) || (italic && !real_italic) {
-            return None;
-        }
+        let info = faces.pick(bold, italic)?;
         let blob = info.load(None)?;
         let mut data = FontData::from_blob(Arc::new(blob), info.index());
         if info.has_weight_axis() {
@@ -415,6 +459,39 @@ mod tests {
         );
         assert_eq!(FontSpec::parse_guifont("Menlo", 11.0).unwrap().size, 11.0);
         assert_eq!(FontSpec::parse_guifont("SF Pro:h13", 11.0).unwrap().families, vec!["SF Pro".to_string()]);
+    }
+
+    /// SF Mono's italics don't say they are italic, so which of two faces was "regular" changed
+    /// from launch to launch. (Terminal.app has the files on every Mac.)
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sf_mono_is_upright_whatever_order_its_files_come_in() {
+        use fontique::{FontInfo, SourceId, SourceInfo, SourceKind};
+        let dir = std::path::Path::new("/System/Applications/Utilities/Terminal.app/Contents/Resources/Fonts");
+        let names = ["Regular", "RegularItalic", "Bold", "BoldItalic", "Light", "LightItalic", "Heavy", "HeavyItalic"];
+        let mut fonts: Vec<FontInfo> = names
+            .iter()
+            .filter_map(|n| {
+                let path = dir.join(format!("SF-Mono-{n}.otf"));
+                FontInfo::from_source(SourceInfo::new(SourceId::new(), SourceKind::Path(path.into())), 0)
+            })
+            .collect();
+        if fonts.len() < names.len() {
+            return;
+        }
+        for _ in 0..fonts.len() {
+            fonts.rotate_left(1);
+            let faces = Faces::new(&fonts);
+            let file = |bold, italic| match faces.pick(bold, italic).unwrap().source().kind() {
+                SourceKind::Path(p) => p.file_stem().unwrap().to_string_lossy().into_owned(),
+                SourceKind::Memory(_) => unreachable!(),
+            };
+            let picked = [file(false, false), file(true, false), file(false, true), file(true, true)];
+            assert_eq!(picked, ["SF-Mono-Regular", "SF-Mono-Bold", "SF-Mono-RegularItalic", "SF-Mono-BoldItalic"]);
+        }
+        // Without italics there is none to pick (egui slants the upright one); without bolds, the same.
+        let plain = Faces::new(&fonts.iter().filter(|f| !is_slanted(f) && f.weight().value() < 600.0).cloned().collect::<Vec<_>>());
+        assert!(plain.pick(false, false).is_some() && plain.pick(true, false).is_none() && plain.pick(false, true).is_none());
     }
 
     #[test]
