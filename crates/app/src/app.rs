@@ -694,7 +694,10 @@ impl VimApp {
             }
         }
         match self.close_ask.request(Instant::now()) {
-            CloseStep::Ask => self.bridge.send(UiCommand::Command("confirm qa".into())),
+            CloseStep::Ask => {
+                self.flush_session();
+                self.bridge.send(UiCommand::Command("confirm qa".into()));
+            }
             CloseStep::Warn => self.editor.push_message(
                 "wmsg",
                 "Neovim isn't answering (a command or a plugin is still running; Ctrl-C may stop it). \

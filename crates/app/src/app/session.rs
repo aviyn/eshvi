@@ -1,4 +1,5 @@
-//! The GUI's part of a session (side bar shown, width, view, expanded folders): pushed to
+//! The GUI's part of a session (side bar shown, width, view, expanded folders; the bottom and
+//! agent panels, with the terminals' folders and the agents' conversations): pushed to
 //! Neovim whenever it changes, which saves it with the session (`session.lua`), and applied
 //! when Neovim loads a session (`gui_session`).
 
@@ -53,6 +54,20 @@ impl SessionSync {
     }
 }
 
+/// For each of a session's tabs, the open one that already is it (each stands in for one at
+/// most), by `same`: loading a session starts what is missing and ends nothing.
+pub(super) fn already_open<S, O>(saved: &[S], open: &[O], same: impl Fn(&S, &O) -> bool) -> Vec<Option<usize>> {
+    let mut taken = vec![false; open.len()];
+    saved
+        .iter()
+        .map(|s| {
+            let at = (0..open.len()).find(|&i| !taken[i] && same(s, &open[i]))?;
+            taken[at] = true;
+            Some(at)
+        })
+        .collect()
+}
+
 /// How the side bar's view is named in a session.
 fn view_name(view: SideView, views: &SideViews) -> String {
     match view {
@@ -90,11 +105,22 @@ impl VimApp {
             return;
         }
         match self.session_sync.poll(self.gui_session(), Instant::now()) {
-            Ok(Some(state)) => {
-                self.bridge.send(UiCommand::Lua { code: "return Eshvi.session.set_gui(...)".into(), args: vec![state.to_value()] });
-            }
+            Ok(Some(state)) => self.send_session(&state),
             Ok(None) => {}
             Err(wait) => ctx.request_repaint_after(wait),
+        }
+    }
+
+    fn send_session(&self, state: &GuiSession) {
+        self.bridge.send(UiCommand::Lua { code: "return Eshvi.session.set_gui(...)".into(), args: vec![state.to_value()] });
+    }
+
+    /// Before Neovim is asked to quit, which saves the session: the state as it is now, not as
+    /// it last settled (a `cd` just typed).
+    pub(super) fn flush_session(&mut self) {
+        if self.explorer_enabled {
+            self.read_terminal_dirs();
+            self.send_session(&self.gui_session());
         }
     }
 
@@ -110,7 +136,7 @@ impl VimApp {
             self.force_side_width = Some(width);
         }
         if let Some(p) = &s.panel {
-            self.apply_panel_session(p);
+            self.apply_panel_session(ctx, p);
         }
         if let Some(a) = &s.agent {
             self.apply_agent_session(ctx, a);
@@ -177,6 +203,14 @@ mod tests {
         sync.forget();
         assert!(sync.poll(state(290.0), at(3000)).is_err());
         assert_eq!(sync.poll(state(290.0), at(3500)), Ok(Some(state(290.0))));
+    }
+
+    #[test]
+    fn an_open_tab_stands_in_for_one_saved_tab() {
+        let same = |a: &&str, b: &&str| a == b;
+        assert_eq!(already_open(&["/a", "/b", "/a"], &["/c", "/a"], same), [Some(1), None, None]);
+        assert_eq!(already_open(&["/a", "/a"], &["/a", "/a", "/a"], same), [Some(0), Some(1)]);
+        assert_eq!(already_open(&["/a"], &[], same), [None]);
     }
 
     #[test]

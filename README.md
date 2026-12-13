@@ -31,8 +31,9 @@ optional coding agent panel.
   diagnostics and the **Git output**.
 - **⌃h/j/k/l moves between everything**: Neovim's windows, the side bar, the terminals and
   the agent panel.
-- **Sessions**: each folder's windows and panels come back when you open it again, and
-  you can save named ones.
+- **Sessions**: each folder's windows and panels come back when you open it again, with
+  its terminals in the folders they were in and Claude Code in the same conversations.
+  You can save named sessions too.
 - **Agent panel** (off unless you turn it on) for Claude Code or another coding agent.
   Its changes open in the diff view for review; it can be maximized over the editor.
 - **Native popups** for completion, hover, signature help and diagnostics, a status bar,

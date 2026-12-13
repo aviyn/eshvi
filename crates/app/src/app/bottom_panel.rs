@@ -14,6 +14,7 @@
 //! clicks that use them are in `events.rs`, the pieces here are the commands.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use egui::{Align, Color32, FontId, Layout, Rect};
@@ -43,6 +44,8 @@ pub(super) struct TabState {
     pub exited: bool,
     /// What runs in it besides its shell, when something does.
     pub foreground: Option<String>,
+    /// The folder its shell is in, for a session.
+    pub dir: Option<PathBuf>,
 }
 
 impl TabState {
@@ -78,7 +81,7 @@ impl TabSet {
     /// A new tab, shown (or, `as_split`, beside the shown one).
     pub fn add(&mut self, id: u64, as_split: bool) {
         self.seq += 1;
-        self.tabs.push(TabState { id, seq: self.seq, exited: false, foreground: None });
+        self.tabs.push(TabState { id, seq: self.seq, exited: false, foreground: None, dir: None });
         if as_split && self.current.is_some() {
             self.split = Some(id);
         } else {
@@ -125,6 +128,22 @@ impl TabSet {
                 *place = Some(new);
             }
         }
+    }
+
+    /// The terminals as a session has them: the folders of those that run, and the places
+    /// among them of the shown one and the split.
+    pub fn session(&self) -> (Vec<String>, Option<usize>, Option<usize>) {
+        let live: Vec<(u64, String)> =
+            self.tabs.iter().filter(|t| !t.exited).filter_map(|t| Some((t.id, t.dir.as_ref()?.to_string_lossy().into_owned()))).collect();
+        let place = |id: Option<u64>| id.and_then(|id| live.iter().position(|(l, _)| *l == id));
+        let (current, split) = (place(self.current), place(self.split));
+        (live.into_iter().map(|(_, dir)| dir).collect(), current, split)
+    }
+
+    /// Show `current` (as it is when `None`) with `split` beside it: a loaded session's.
+    pub fn show(&mut self, current: Option<u64>, split: Option<u64>) {
+        self.current = current.or(self.current);
+        self.split = split.filter(|_| split != self.current);
     }
 
     /// The tab `step` places after `from` (wrapping).
@@ -990,17 +1009,24 @@ impl VimApp {
     /// Start a terminal: the login shell in the explorer's folder. Shown (beside the
     /// shown one with `as_split`), and focused.
     fn new_terminal(&mut self, ctx: &egui::Context, as_split: bool) -> Option<u64> {
-        let size = term::Size { cols: 80, rows: 24, cell_w: 8, cell_h: 16 };
         let cwd = self.explorer.root().map(std::path::Path::to_path_buf);
+        let id = self.add_terminal(ctx, cwd, as_split)?;
+        self.bottom.shown = true;
+        self.bottom.view = View::Terminals;
+        self.set_focus(Focus::Terminal(id));
+        Some(id)
+    }
+
+    /// Start a terminal in `cwd`, in a tab of its own. Says why when it doesn't start.
+    fn add_terminal(&mut self, ctx: &egui::Context, cwd: Option<PathBuf>, as_split: bool) -> Option<u64> {
+        let size = term::Size { cols: 80, rows: 24, cell_w: 8, cell_h: 16 };
         match self.spawn_terminal(ctx, term::shell_argv(self.config.terminal.shell.as_deref(), &self.config.terminal.shell_args), cwd, Vec::new(), size) {
             Ok(t) => {
                 let view = TerminalView::new(t);
                 let id = view.id();
                 self.bottom.views.insert(id, view);
                 self.bottom.tabs.add(id, as_split);
-                self.bottom.shown = true;
-                self.bottom.view = View::Terminals;
-                self.set_focus(Focus::Terminal(id));
+                self.read_terminal_dirs();
                 Some(id)
             }
             Err(e) => {
@@ -1032,6 +1058,16 @@ impl VimApp {
         opts.keys = term::keys::KeyOptions { option_as_meta: self.config.terminal.option_as_meta };
         opts.wake = Some(wake);
         term::Terminal::spawn(opts)
+    }
+
+    /// Where the terminals' shells are now, for the session (also once a second while the
+    /// panel is shown, and before quitting).
+    pub(super) fn read_terminal_dirs(&mut self) {
+        for tab in self.bottom.tabs.tabs.iter_mut().filter(|t| !t.exited) {
+            if let Some(view) = self.bottom.views.get(&tab.id) {
+                tab.dir = view.terminal().shell_dir();
+            }
+        }
     }
 
     fn select_terminal(&mut self, id: u64) {
@@ -1081,6 +1117,7 @@ impl VimApp {
         let poll = self.bottom.polled.elapsed() >= Duration::from_secs(1);
         if poll {
             self.bottom.polled = Instant::now();
+            self.read_terminal_dirs();
         }
         // (Those on screen empty their own events as they draw.)
         // (Not drawn while the agent panel is maximized: they run on, and are emptied here.)
@@ -1519,7 +1556,11 @@ impl VimApp {
 
     /// The panel's part of a session.
     pub(super) fn panel_session(&self) -> Option<nvim_bridge::gui::PanelSession> {
-        self.panel_enabled.then(|| nvim_bridge::gui::PanelSession {
+        if !self.panel_enabled {
+            return None;
+        }
+        let (terminals, current, split) = self.bottom.tabs.session();
+        Some(nvim_bridge::gui::PanelSession {
             shown: self.bottom.shown,
             height: self.bottom.rect.map_or_else(|| self.bottom.height.unwrap_or(0.0), |r| r.height()).round(),
             view: match self.bottom.view {
@@ -1528,16 +1569,20 @@ impl VimApp {
                 View::Terminals => "terminal",
             }
             .into(),
+            terminals,
+            current,
+            split,
         })
     }
 
-    /// A loaded session's panel: shown as it was, with what it showed (its terminals
-    /// aren't restored: a new one starts when the panel is drawn; the Git output comes
-    /// back empty).
-    pub(super) fn apply_panel_session(&mut self, p: &nvim_bridge::gui::PanelSession) {
+    /// A loaded session's panel: shown as it was, with what it showed, and its terminals: new
+    /// shells, in the folders the old ones were in. Terminals already open stay, and stand in
+    /// for the session's in the same folders. (The Git output comes back empty.)
+    pub(super) fn apply_panel_session(&mut self, ctx: &egui::Context, p: &nvim_bridge::gui::PanelSession) {
         if !self.panel_enabled {
             return;
         }
+        self.restore_terminals(ctx, p);
         self.bottom.view = match p.view.as_str() {
             "git" => View::Git,
             "terminal" => View::Terminals,
@@ -1551,6 +1596,37 @@ impl VimApp {
         } else {
             self.hide_panel();
         }
+    }
+
+    fn restore_terminals(&mut self, ctx: &egui::Context, p: &nvim_bridge::gui::PanelSession) {
+        if p.terminals.is_empty() {
+            return;
+        }
+        self.read_terminal_dirs();
+        let open: Vec<(u64, Option<PathBuf>)> = self.bottom.tabs.tabs.iter().filter(|t| !t.exited).map(|t| (t.id, t.dir.clone())).collect();
+        let found = super::session::already_open(&p.terminals, &open, |saved, (_, dir)| dir.as_deref() == Some(std::path::Path::new(saved)));
+        let mut ids: Vec<Option<u64>> = Vec::new();
+        for (saved, at) in p.terminals.iter().zip(found) {
+            ids.push(match at {
+                Some(i) => Some(open[i].0),
+                None => {
+                    let dir = self.session_folder(saved);
+                    self.add_terminal(ctx, dir, false)
+                }
+            });
+        }
+        let id_of = |at: Option<usize>| at.and_then(|i| ids.get(i).copied().flatten());
+        self.bottom.tabs.show(id_of(p.current), id_of(p.split));
+    }
+
+    /// The folder a session names, or the explorer's when it is gone.
+    pub(super) fn session_folder(&self, saved: &str) -> Option<PathBuf> {
+        let dir = PathBuf::from(saved);
+        if dir.is_dir() {
+            return Some(dir);
+        }
+        log::warn!("session: {saved} is gone, using the explorer's folder");
+        self.explorer.root().map(std::path::Path::to_path_buf)
     }
 }
 
@@ -1583,7 +1659,7 @@ mod tests {
 
     #[test]
     fn a_tab_is_named_after_what_runs_in_it_else_by_its_number() {
-        let mut t = TabState { id: 1, seq: 3, exited: false, foreground: None };
+        let mut t = TabState { id: 1, seq: 3, exited: false, foreground: None, dir: None };
         assert_eq!(t.title(), "Terminal 3");
         t.foreground = Some("cargo".into());
         assert_eq!(t.title(), "cargo");
@@ -1592,6 +1668,26 @@ mod tests {
         t.exited = false;
         t.foreground = Some(String::new());
         assert_eq!(t.title(), "Terminal 3");
+    }
+
+    #[test]
+    fn a_session_has_the_folders_of_the_terminals_that_run() {
+        let mut t = tabs(4);
+        for (i, tab) in t.tabs.iter_mut().enumerate() {
+            tab.dir = Some(format!("/p/{i}").into());
+        }
+        // The first one's shell ended: it isn't saved, and the places are among the rest.
+        t.tabs[0].exited = true;
+        t.show(Some(40), Some(20));
+        assert_eq!(t.session(), (vec!["/p/1".into(), "/p/2".into(), "/p/3".into()], Some(2), Some(0)));
+        t.show(Some(10), None);
+        assert_eq!((t.session().1, t.session().2), (None, None));
+        assert_eq!(TabSet::default().session(), (vec![], None, None));
+        // Nothing to show: what was shown stays; a split is never the shown one itself.
+        t.show(None, Some(30));
+        assert_eq!((t.current, t.split), (Some(10), Some(30)));
+        t.show(Some(30), Some(30));
+        assert_eq!((t.current, t.split), (Some(30), None));
     }
 
     #[test]

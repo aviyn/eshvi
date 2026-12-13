@@ -13,9 +13,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use super::agent::{most_urgent, paint_strip, AgentButton, Signal, Strip, StripTab};
-use crate::agent_status::{self, AgentState, StatusFiles};
+use crate::agent_status::{self, AgentState, Conversation, StatusFiles};
 use super::bottom_panel::TabSet;
 use super::*;
+use nvim_bridge::gui::{AgentSession, AgentTabSession};
 use crate::focus::Focus;
 use crate::terminal_view::{Look, TerminalView};
 
@@ -69,11 +70,21 @@ pub(super) fn has_hooks(tool: &Tool) -> bool {
     tool.cmd.first().is_some_and(|p| agent_status::is_claude(p))
 }
 
+/// The tool without Claude's `--continue` (the folder's latest conversation).
+fn without_continue(tool: &Tool) -> Tool {
+    let mut tool = tool.clone();
+    if has_hooks(&tool) {
+        tool.cmd.retain(|a| a != "--continue" && a != "-c");
+    }
+    tool
+}
+
 /// The command a start runs: the tool's, with Claude Code's hooks (`--settings`, right after the
 /// program) when given, and `extra` arguments for this start only (`--resume`; the tab keeps
-/// the plain tool, so its restart doesn't).
+/// the plain tool, so its restart doesn't). Claude's `--continue` wins over `--resume`, so a
+/// configured one is left out of a resume.
 pub(super) fn start_argv(tool: &Tool, extra: &[String], settings: Option<&std::path::Path>) -> Vec<String> {
-    let mut argv = tool.cmd.clone();
+    let mut argv = if extra.iter().any(|a| a == "--resume") { without_continue(tool).cmd } else { tool.cmd.clone() };
     if let (Some(file), true) = (settings, has_hooks(tool)) {
         argv.splice(1..1, ["--settings".to_owned(), file.to_string_lossy().into_owned()]);
     }
@@ -374,17 +385,29 @@ pub(super) struct AgentTab {
     pub activity: Activity,
     /// Where its hooks report (`ESHVI_AGENT_STATUS`); removed with the tab.
     status: Option<PathBuf>,
+    /// Claude Code's conversation in it, for a session to resume.
+    conversation: Option<Conversation>,
 }
 
 impl Drop for AgentTab {
     fn drop(&mut self) {
         if let Some(file) = &self.status {
-            let _ = std::fs::remove_file(file);
+            agent_status::remove(file);
         }
     }
 }
 
 impl AgentTab {
+    /// The tab as a session has it.
+    fn session(&self) -> AgentTabSession {
+        AgentTabSession {
+            tool: self.tool.name.clone(),
+            cwd: self.cwd.to_string_lossy().into_owned(),
+            conversation: self.conversation.as_ref().map(|c| c.id.clone()).unwrap_or_default(),
+            transcript: self.conversation.as_ref().map(|c| c.transcript.to_string_lossy().into_owned()).unwrap_or_default(),
+        }
+    }
+
     /// What the tab says: the agent's title, else "Claude 2".
     pub fn shown_title(&self) -> &str {
         self.label.as_deref().unwrap_or(&self.title)
@@ -444,6 +467,18 @@ pub(super) struct NativeAgents {
     told: Option<Option<(u32, String)>>,
 }
 
+/// The conversation to resume in a session's agent: one whose file is there (nothing was said
+/// in it yet, or it was cleaned up: Claude would only say it found none).
+fn to_resume(saved: &AgentTabSession) -> Option<Conversation> {
+    Conversation::new(&saved.conversation, &saved.transcript).filter(|c| c.transcript.is_file())
+}
+
+/// Whether an open agent is the one a session has: in the same conversation, or, without one,
+/// the same tool in the same folder.
+fn same_agent(saved: &AgentTabSession, open: &AgentTabSession) -> bool {
+    saved.conversation == open.conversation && (!saved.conversation.is_empty() || (&saved.tool, &saved.cwd) == (&open.tool, &open.cwd))
+}
+
 impl NativeAgents {
     pub fn new(tools: Vec<Tool>) -> Self {
         Self {
@@ -493,6 +528,13 @@ impl NativeAgents {
         let id = self.tabs.current?;
         let tab = self.data.get(&id).filter(|t| !t.exited)?;
         Some((self.views.get(&id)?.pid(), tab.cwd.to_string_lossy().into_owned()))
+    }
+
+    /// The agents that run as a session has them, and the place of the shown one among them.
+    fn session(&self) -> (Vec<AgentTabSession>, Option<usize>) {
+        let live: Vec<(u64, &AgentTab)> = self.tabs.tabs.iter().filter_map(|t| Some((t.id, self.data.get(&t.id).filter(|d| !d.exited)?))).collect();
+        let current = self.tabs.current.and_then(|id| live.iter().position(|(l, _)| *l == id));
+        (live.iter().map(|(_, tab)| tab.session()).collect(), current)
     }
 
     fn next_title(&mut self, tool: &Tool) -> String {
@@ -665,7 +707,7 @@ impl VimApp {
     /// Start `tool` (with `extra` arguments for this start only) in a new tab, shown; `focus`:
     /// it gets the keyboard. Says why when it doesn't start.
     fn start_agent(&mut self, ctx: &egui::Context, tool: &Tool, extra: &[String], focus: bool) -> Option<u64> {
-        let (id, tab) = self.spawn_agent(ctx, tool, extra, None)?;
+        let (id, tab) = self.spawn_agent(ctx, tool, extra, None, None)?;
         self.agents.tabs.add(id, false);
         self.agents.data.insert(id, tab);
         self.agents.shown = true;
@@ -675,8 +717,18 @@ impl VimApp {
         Some(id)
     }
 
-    /// The terminal of an agent and its tab (`title`: kept by a restart).
-    fn spawn_agent(&mut self, ctx: &egui::Context, tool: &Tool, extra: &[String], title: Option<String>) -> Option<(u64, AgentTab)> {
+    /// The folder of Claude Code's status files, made when first needed.
+    fn status_files(&mut self, ctx: &egui::Context) -> Option<&mut StatusFiles> {
+        if self.agents.status.is_none() {
+            let wake = ctx.clone();
+            self.agents.status = StatusFiles::new(move || wake.request_repaint());
+        }
+        self.agents.status.as_mut()
+    }
+
+    /// The terminal of an agent and its tab (`title`: kept by a restart; `cwd`: a session's,
+    /// else the explorer's folder).
+    fn spawn_agent(&mut self, ctx: &egui::Context, tool: &Tool, extra: &[String], title: Option<String>, cwd: Option<PathBuf>) -> Option<(u64, AgentTab)> {
         // (Claude Code lists the Eshvis it can connect to from their lock files.)
         nvim_bridge::remove_stale_ide_locks();
         // Through the terminals' shell, so the agent gets what the user's startup files set
@@ -685,14 +737,10 @@ impl VimApp {
         let shell = term::shell_argv(self.config.terminal.shell.as_deref(), &self.config.terminal.shell_args);
         // Claude Code reports its state through hooks (`agent_status`): its settings, and the
         // file it writes to for this agent. The others keep the output rule.
-        if has_hooks(tool) && self.agents.status.is_none() {
-            let wake = ctx.clone();
-            self.agents.status = StatusFiles::new(move || wake.request_repaint());
-        }
-        let status = self.agents.status.as_mut().filter(|_| has_hooks(tool)).map(|f| (f.settings().to_path_buf(), f.new_file()));
+        let status = if has_hooks(tool) { self.status_files(ctx).map(|f| (f.settings().to_path_buf(), f.new_file())) } else { None };
         let argv = term::in_shell(shell, &start_argv(tool, extra, status.as_ref().map(|(settings, _)| settings.as_path())));
         let env = agent_env(&self.agents.env, status.as_ref().map(|(_, file)| file.as_path()));
-        let cwd = self.explorer.root().map(std::path::Path::to_path_buf).or_else(|| std::env::current_dir().ok());
+        let cwd = cwd.or_else(|| self.explorer.root().map(std::path::Path::to_path_buf)).or_else(|| std::env::current_dir().ok());
         // The size it will have, roughly: it is set again at the first frame.
         let (cols, rows) = match self.agents.rect {
             Some(r) => (((r.width() / 8.0) as u16).max(20), ((r.height() / 16.0) as u16).max(10)),
@@ -714,6 +762,7 @@ impl VimApp {
                     exited: false,
                     activity: Activity::default(),
                     status: status.map(|(_, file)| file),
+                    conversation: None,
                 };
                 Some((id, tab))
             }
@@ -766,7 +815,7 @@ impl VimApp {
         let Some(old) = self.agents.tabs.current else { return self.show_agents(ctx, true) };
         let Some(tool) = self.agents.data.get(&old).map(|t| t.tool.clone()) else { return };
         let title = self.agents.data.get(&old).map(|t| t.title.clone());
-        let Some((id, tab)) = self.spawn_agent(ctx, &tool, &[], title) else { return };
+        let Some((id, tab)) = self.spawn_agent(ctx, &tool, &[], title, None) else { return };
         self.agents.tabs.replace(old, id);
         self.agents.views.remove(&old);
         self.agents.data.remove(&old);
@@ -802,6 +851,9 @@ impl VimApp {
                 if code == Some(0) {
                     done.push(id);
                 }
+            }
+            if let Some(c) = tab.status.as_deref().filter(|_| reports).and_then(agent_status::conversation) {
+                tab.conversation = Some(c);
             }
             if !tab.exited {
                 let hook = tab.status.as_deref().filter(|_| reports).and_then(agent_status::read);
@@ -1103,16 +1155,22 @@ impl VimApp {
     // Sessions.
 
     /// The panel's part of a session.
-    pub(super) fn agent_session(&self) -> Option<nvim_bridge::gui::AgentSession> {
-        self.config.agent.enabled.then(|| nvim_bridge::gui::AgentSession {
+    pub(super) fn agent_session(&self) -> Option<AgentSession> {
+        if !self.config.agent.enabled {
+            return None;
+        }
+        let (tabs, current) = self.agents.session();
+        Some(AgentSession {
             shown: self.agents.shown,
             width: self.agents.last_width.filter(|_| self.agents.maximized).or(self.agents.rect.map(|r| r.width())).or(self.agents.last_width).unwrap_or(0.0).round(),
+            tabs,
+            current,
         })
     }
 
-    /// A loaded session's panel: shown as it was saved, at its width, with a fresh agent
-    /// (agents aren't restored); hidden when it was hidden.
-    pub(super) fn apply_agent_session(&mut self, ctx: &egui::Context, a: &nvim_bridge::gui::AgentSession) {
+    /// A loaded session's panel: shown or hidden as it was saved, at its width, with its agents
+    /// started again (a fresh one when it has none to start).
+    pub(super) fn apply_agent_session(&mut self, ctx: &egui::Context, a: &AgentSession) {
         if !self.config.agent.enabled {
             return;
         }
@@ -1120,10 +1178,56 @@ impl VimApp {
             self.agents.last_width = Some(a.width);
             self.agents.force_width = Some(a.width);
         }
+        self.restore_agents(ctx, a);
         if a.shown {
             self.show_agents(ctx, false);
         } else {
             self.hide_agents();
+        }
+    }
+
+    /// Start a session's agents in their folders, Claude Code in the conversation it was in.
+    /// Agents already open stay, and stand in for the session's same ones.
+    fn restore_agents(&mut self, ctx: &egui::Context, a: &AgentSession) {
+        let open: Vec<(u64, AgentTabSession)> =
+            self.agents.tabs.tabs.iter().filter_map(|t| Some((t.id, self.agents.data.get(&t.id).filter(|d| !d.exited)?.session()))).collect();
+        let found = super::session::already_open(&a.tabs, &open, |saved, (_, tab)| same_agent(saved, tab));
+        let mut ids: Vec<Option<u64>> = Vec::new();
+        let mut elsewhere = 0;
+        for (saved, at) in a.tabs.iter().zip(found) {
+            if let Some(i) = at {
+                ids.push(Some(open[i].0));
+                continue;
+            }
+            ids.push(None);
+            let Some(tool) = self.agents.tool_named(&saved.tool).cloned() else {
+                self.editor.push_message("wmsg", &format!("The session's agent {} isn't in the config any more ([agent.commands])", saved.tool));
+                continue;
+            };
+            let conversation = to_resume(saved).filter(|_| has_hooks(&tool));
+            if let Some(c) = &conversation {
+                if self.status_files(ctx).is_some_and(|f| f.open_elsewhere(&c.id)) {
+                    elsewhere += 1;
+                    continue;
+                }
+            }
+            let extra: Vec<String> = conversation.iter().flat_map(|c| ["--resume".to_owned(), c.id.clone()]).collect();
+            let dir = self.session_folder(&saved.cwd);
+            // (Nothing was said in its conversation: a fresh one, not the folder's latest, which
+            // another of these tabs may be in.)
+            let Some((id, mut tab)) = self.spawn_agent(ctx, &without_continue(&tool), &extra, None, dir) else { continue };
+            tab.tool = tool;
+            // (Known already: quitting before Claude says it must not lose it.)
+            tab.conversation = conversation;
+            self.agents.tabs.add(id, false);
+            self.agents.data.insert(id, tab);
+            *ids.last_mut().unwrap() = Some(id);
+        }
+        if let Some(id) = a.current.and_then(|i| ids.get(i).copied().flatten()) {
+            self.agents.tabs.select(id);
+        }
+        if elsewhere > 0 {
+            self.editor.push_message("wmsg", "Conversations open in another Eshvi window were not opened here too");
         }
     }
 
@@ -1261,6 +1365,7 @@ mod tests {
             exited: false,
             activity: Activity::default(),
             status: None,
+            conversation: None,
         };
         assert_eq!(tab.shown_title(), "Claude 2");
         tab.follow_title(Some("◐ Fix the bug".into()));
@@ -1301,7 +1406,13 @@ mod tests {
         assert_eq!(start_argv(&tool, &["--resume".to_owned()], None), ["claude", "--resume"]);
         assert_eq!(start_argv(&tool, &[], None), ["claude"]);
         let continued = Tool { name: "claude".into(), cmd: vec!["claude".into(), "--continue".into()] };
-        assert_eq!(start_argv(&continued, &["--resume".to_owned()], None), ["claude", "--continue", "--resume"]);
+        // (`--continue` would win over `--resume`.)
+        assert_eq!(start_argv(&continued, &["--resume".to_owned()], None), ["claude", "--resume"]);
+        assert_eq!(start_argv(&continued, &["--resume".to_owned(), "1-2".to_owned()], None), ["claude", "--resume", "1-2"]);
+        assert_eq!(without_continue(&continued).cmd, ["claude"]);
+        // (Another tool's `-c` is its own.)
+        let codex = Tool { name: "codex".into(), cmd: vec!["codex".into(), "-c".into(), "a=b".into()] };
+        assert_eq!(without_continue(&codex), codex);
         // The tab keeps the plain tool, so its restart is `claude`.
         assert_eq!(tool.cmd, ["claude"]);
         // Titles count per tool and go on after one is closed.
@@ -1309,6 +1420,42 @@ mod tests {
         assert_eq!(app_tools.next_title(&tool), "Claude 2");
         // Only for Claude.
         assert!(!NativeAgents::new(tools(&["codex".to_owned()], &BTreeMap::new())).can_resume());
+    }
+
+    #[test]
+    fn a_session_has_the_agents_that_run_and_the_conversations_they_are_in() {
+        let mut agents = NativeAgents::new(tools(&["claude".to_owned()], &BTreeMap::from([("codex".to_owned(), vec!["codex".to_owned()])])));
+        for (id, n, conversation) in [(10, 0, None), (20, 0, Conversation::new("1-2", "/t/1-2.jsonl")), (30, 1, None)] {
+            let tool = agents.tools[n].clone();
+            let title = agents.next_title(&tool);
+            agents.tabs.add(id, false);
+            let tab = AgentTab {
+                tool,
+                title,
+                label: None,
+                seen_title: None,
+                cwd: format!("/p/{id}").into(),
+                exited: id == 10,
+                activity: Activity::default(),
+                status: None,
+                conversation,
+            };
+            agents.data.insert(id, tab);
+        }
+        agents.tabs.select(20);
+        let claude = AgentTabSession { tool: "claude".into(), cwd: "/p/20".into(), conversation: "1-2".into(), transcript: "/t/1-2.jsonl".into() };
+        let codex = AgentTabSession { tool: "codex".into(), cwd: "/p/30".into(), ..Default::default() };
+        assert_eq!(agents.session(), (vec![claude.clone(), codex.clone()], Some(0)));
+        // The same conversation is the same agent, wherever it runs; without one, the tool and folder.
+        assert!(same_agent(&claude, &AgentTabSession { cwd: "/q".into(), ..claude.clone() }));
+        assert!(!same_agent(&claude, &AgentTabSession { conversation: "3".into(), ..claude.clone() }));
+        assert!(!same_agent(&claude, &AgentTabSession { conversation: String::new(), ..claude.clone() }));
+        assert!(same_agent(&codex, &codex) && !same_agent(&codex, &AgentTabSession { cwd: "/q".into(), ..codex.clone() }));
+        // Resumed only if its file is there.
+        assert_eq!(to_resume(&claude), None);
+        let here = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        assert_eq!(to_resume(&AgentTabSession { transcript: here, ..claude }).map(|c| c.id), Some("1-2".to_owned()));
+        assert_eq!(to_resume(&codex), None);
     }
 
     fn at(t0: Instant, ms: u64) -> Instant {
@@ -1732,7 +1879,7 @@ mod tests {
         let claude = Tool { name: "claude".into(), cmd: vec!["claude".into(), "--continue".into()] };
         let resume = ["--resume".to_owned()];
         assert_eq!(start_argv(&claude, &[], Some(settings)), ["claude", "--settings", "/c/eshvi/agent/claude-hooks.json", "--continue"]);
-        assert_eq!(start_argv(&claude, &resume, Some(settings)), ["claude", "--settings", "/c/eshvi/agent/claude-hooks.json", "--continue", "--resume"]);
+        assert_eq!(start_argv(&claude, &resume, Some(settings)), ["claude", "--settings", "/c/eshvi/agent/claude-hooks.json", "--resume"]);
         // A full path is still Claude; without the file, no settings.
         let full = Tool { name: "claude".into(), cmd: vec!["/opt/bin/claude".into()] };
         assert!(has_hooks(&full));

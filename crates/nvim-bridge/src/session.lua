@@ -1,7 +1,8 @@
 -- eshvi: sessions. Neovim's part is `:mksession` (tabs, splits, files, cursors, folds,
 -- the working folder); what it can't hold goes in a JSON file beside it: the Markdown
 -- previews, the editor windows' sizes and the GUI's part (side bar shown, width, view,
--- expanded folders, the bottom and agent panels). Older files have `agent` and `panel`
+-- expanded folders, the bottom and agent panels with the terminals' folders and the
+-- agents' conversations). Older files have `agent` and `panel`
 -- keys beside; they are ignored.
 -- This module is the only writer of both files.
 --   :EshviSession save [name] | load {name} | delete {name}   (`!`: no questions)
@@ -358,8 +359,13 @@ local function commit(base, cap, name)
   return true
 end
 
--- Whether a file is open: an empty Neovim has no session worth keeping.
-local function has_files()
+-- Whether a file, a terminal or an agent is open: an empty Eshvi has no session worth
+-- keeping.
+local function has_content()
+  local panel, agent = (gui_state or {}).panel or {}, (gui_state or {}).agent or {}
+  if #(panel.terminals or {}) > 0 or #(agent.tabs or {}) > 0 then
+    return true
+  end
   for _, b in ipairs(vim.fn.getbufinfo({ buflisted = 1 })) do
     if b.name ~= '' and vim.bo[b.bufnr].buftype == '' then
       return true
@@ -552,7 +558,7 @@ end
 
 -- Saved on quit, for the working folder.
 local function save_on_quit()
-  if started_with_files or not has_files() or is_home_or_root(cwd()) then
+  if started_with_files or not has_content() or is_home_or_root(cwd()) then
     return
   end
   local cap = capture(false)

@@ -204,12 +204,29 @@ pub struct GuiSession {
     pub agent: Option<AgentSession>,
 }
 
-/// The agent panel's part of a session: shown or not, and how wide (points). Its agents
-/// aren't restored: a shown panel starts a fresh one on load.
+/// The agent panel's part of a session: shown or not, how wide (points), and its agents,
+/// which are started again on load.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AgentSession {
     pub shown: bool,
     pub width: f32,
+    /// The agents that ran, in the tabs' order.
+    pub tabs: Vec<AgentTabSession>,
+    /// Which of them was shown.
+    pub current: Option<usize>,
+}
+
+/// An agent of a session.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AgentTabSession {
+    /// The tool's name, as "+" lists it.
+    pub tool: String,
+    /// The folder it was started in.
+    pub cwd: String,
+    /// Claude Code's conversation in it; empty when there is none (another tool).
+    pub conversation: String,
+    /// That conversation's file: there is nothing to resume without it.
+    pub transcript: String,
 }
 
 /// The bottom panel's part of a session.
@@ -218,8 +235,19 @@ pub struct PanelSession {
     pub shown: bool,
     /// Its height in points.
     pub height: f32,
-    /// "problems", "git" or "terminal" (terminals aren't restored: it comes back as Problems).
+    /// "problems", "git" or "terminal".
     pub view: String,
+    /// The folders the terminals' shells were in, in the tabs' order.
+    pub terminals: Vec<String>,
+    /// Which terminal was shown, and which beside it (a split).
+    pub current: Option<usize>,
+    pub split: Option<usize>,
+}
+
+/// A place in a list of a session, left out when there is none (a nil would reach Lua as
+/// `vim.NIL`).
+fn push_index(map: &mut Vec<(Value, Value)>, key: &str, index: Option<usize>) {
+    map.extend(index.map(|i| (key.into(), Value::from(i as u64))));
 }
 
 impl GuiSession {
@@ -231,17 +259,28 @@ impl GuiSession {
             ("expanded".into(), Value::Array(self.expanded.iter().map(|p| Value::from(p.as_str())).collect())),
         ];
         if let Some(p) = &self.panel {
-            map.push((
-                "panel".into(),
-                Value::Map(vec![
-                    ("shown".into(), p.shown.into()),
-                    ("height".into(), Value::F64(p.height as f64)),
-                    ("view".into(), p.view.as_str().into()),
-                ]),
-            ));
+            let mut panel = vec![
+                ("shown".into(), p.shown.into()),
+                ("height".into(), Value::F64(p.height as f64)),
+                ("view".into(), p.view.as_str().into()),
+                ("terminals".into(), Value::Array(p.terminals.iter().map(|d| Value::from(d.as_str())).collect())),
+            ];
+            push_index(&mut panel, "current", p.current);
+            push_index(&mut panel, "split", p.split);
+            map.push(("panel".into(), Value::Map(panel)));
         }
         if let Some(a) = &self.agent {
-            map.push(("agent".into(), Value::Map(vec![("shown".into(), a.shown.into()), ("width".into(), Value::F64(a.width as f64))])));
+            let tab = |t: &AgentTabSession| {
+                let pairs = [("tool", &t.tool), ("cwd", &t.cwd), ("conversation", &t.conversation), ("transcript", &t.transcript)];
+                Value::Map(pairs.into_iter().map(|(k, v)| (k.into(), v.as_str().into())).collect())
+            };
+            let mut agent = vec![
+                ("shown".into(), a.shown.into()),
+                ("width".into(), Value::F64(a.width as f64)),
+                ("tabs".into(), Value::Array(a.tabs.iter().map(tab).collect())),
+            ];
+            push_index(&mut agent, "current", a.current);
+            map.push(("agent".into(), Value::Map(agent)));
         }
         Value::Map(map)
     }
@@ -258,10 +297,23 @@ impl GuiSession {
                 shown: get(p, "shown").and_then(Value::as_bool).unwrap_or(false),
                 height: get(p, "height").and_then(Value::as_f64).unwrap_or(0.0) as f32,
                 view: string(p, "view"),
+                terminals: list(p, "terminals").iter().filter_map(|d| d.as_str().map(str::to_owned)).collect(),
+                current: index(p, "current"),
+                split: index(p, "split"),
             }),
             agent: get(v, "agent").filter(|a| a.is_map()).map(|a| AgentSession {
                 shown: get(a, "shown").and_then(Value::as_bool).unwrap_or(false),
                 width: get(a, "width").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+                tabs: list(a, "tabs")
+                    .iter()
+                    .map(|t| AgentTabSession {
+                        tool: string(t, "tool"),
+                        cwd: string(t, "cwd"),
+                        conversation: string(t, "conversation"),
+                        transcript: string(t, "transcript"),
+                    })
+                    .collect(),
+                current: index(a, "current"),
             }),
         }
     }
@@ -1076,8 +1128,23 @@ mod tests {
             width: 312.5,
             view: "git".into(),
             expanded: vec!["/p/src".into(), "/p/src/app".into()],
-            panel: Some(PanelSession { shown: true, height: 240.0, view: "problems".into() }),
-            agent: Some(AgentSession { shown: true, width: 410.0 }),
+            panel: Some(PanelSession {
+                shown: true,
+                height: 240.0,
+                view: "problems".into(),
+                terminals: vec!["/p".into(), "/p/a b".into()],
+                current: Some(1),
+                split: Some(0),
+            }),
+            agent: Some(AgentSession {
+                shown: true,
+                width: 410.0,
+                tabs: vec![
+                    AgentTabSession { tool: "claude".into(), cwd: "/p".into(), conversation: "1-2".into(), transcript: "/t/1-2.jsonl".into() },
+                    AgentTabSession { tool: "codex".into(), cwd: "/p/src".into(), ..Default::default() },
+                ],
+                current: Some(0),
+            }),
         };
         // What the GUI sends, and what Neovim sends back in `gui_session`.
         assert_eq!(GuiSession::from_value(&gui.to_value()), gui);
@@ -1087,6 +1154,14 @@ mod tests {
         let json = map(vec![("view", "Outline".into()), ("expanded", map(vec![]))]);
         let back = GuiSession::from_value(&json);
         assert_eq!((back.view.as_str(), back.expanded.len(), back.visible), ("Outline", 0, true));
+        // A session from before the terminals and agents were in it: the panels, and no tabs.
+        let old = map(vec![
+            ("panel", map(vec![("shown", true.into()), ("view", "terminal".into())])),
+            ("agent", map(vec![("shown", true.into()), ("tabs", map(vec![]))])),
+        ]);
+        let back = GuiSession::from_value(&old);
+        assert_eq!(back.panel, Some(PanelSession { shown: true, view: "terminal".into(), ..Default::default() }));
+        assert_eq!(back.agent, Some(AgentSession { shown: true, ..Default::default() }));
         // No `gui` in the payload (nothing was saved): no event.
         assert_eq!(parse("gui_session", &[map(vec![])]), None);
     }

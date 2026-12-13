@@ -4,7 +4,9 @@
 //! the cache folder, never in the user's own settings); Claude merges that with the user's
 //! settings, whose hooks still run. Each hook is a plain `sh` command that writes a state word
 //! to the file named by `$ESHVI_AGENT_STATUS`, one file per agent. A watcher on the folder wakes
-//! the UI when one is written (`StatusFiles::changed`), and `read` gives the state.
+//! the UI when one is written (`StatusFiles::changed`), and `read` gives the state. One more
+//! hook keeps what SessionStart says in a file beside it (`.session`): which conversation the
+//! agent is in (`conversation`), for the session to resume.
 //!
 //! The events are the ones Claude Code 2.1 has (checked against the binary, as `ide.rs` was).
 
@@ -66,6 +68,11 @@ const HOOKS: &[(&str, Option<&str>, &str)] = &[
     ("StopFailure", None, "idle"),
 ];
 
+/// The hook that says which conversation the agent is in: the event's own JSON, kept beside
+/// the status file. On every SessionStart: a start, a resume, `/clear`, a compaction. (It must
+/// print nothing: Claude would read that as context.)
+const SESSION_HOOK: &str = "cat > \"${ESHVI_AGENT_STATUS%.status}.session\"";
+
 /// The settings Eshvi passes to Claude Code: only hooks.
 pub fn hooks_json() -> String {
     let mut hooks = serde_json::Map::new();
@@ -76,6 +83,8 @@ pub fn hooks_json() -> String {
         }
         hooks.entry(event).or_insert_with(|| serde_json::json!([])).as_array_mut().unwrap().push(entry);
     }
+    let entry = serde_json::json!({ "hooks": [{ "type": "command", "command": SESSION_HOOK }] });
+    hooks["SessionStart"].as_array_mut().unwrap().push(entry);
     serde_json::json!({ "hooks": hooks }).to_string()
 }
 
@@ -127,7 +136,7 @@ impl StatusFiles {
         let generation = Arc::new(AtomicU64::new(0));
         let bump = generation.clone();
         let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-            if res.is_ok_and(|e| e.paths.iter().any(|p| p.extension().is_some_and(|x| x == "status"))) {
+            if res.is_ok_and(|e| e.paths.iter().any(|p| p.extension().is_some_and(|x| x == "status" || x == "session"))) {
                 bump.fetch_add(1, Ordering::Relaxed);
                 wake();
             }
@@ -150,6 +159,18 @@ impl StatusFiles {
         self.dir.join(format!("agent-{}-{}.status", std::process::id(), self.next))
     }
 
+    /// Whether an agent of another running Eshvi is in conversation `id`: two Claudes must not
+    /// write to one.
+    pub fn open_elsewhere(&self, id: &str) -> bool {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else { return false };
+        entries.flatten().any(|e| {
+            let path = e.path();
+            path.extension().is_some_and(|x| x == "session")
+                && owner(&path).is_some_and(|pid| pid != std::process::id() as i32 && alive(pid))
+                && conversation(&path).is_some_and(|c| c.id == id)
+        })
+    }
+
     /// Something changed since the last call.
     pub fn changed(&mut self) -> bool {
         let now = self.generation.load(Ordering::Relaxed);
@@ -165,16 +186,53 @@ pub fn read(file: &Path) -> Option<(SystemTime, AgentState)> {
     Some((stamp, state))
 }
 
+/// A conversation of Claude Code's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Conversation {
+    /// What `--resume` takes.
+    pub id: String,
+    /// Its file, which is there once something was said in it.
+    pub transcript: PathBuf,
+}
+
+impl Conversation {
+    /// `None` for an id that isn't one (it goes on a command line).
+    pub fn new(id: &str, transcript: &str) -> Option<Self> {
+        let valid = !id.is_empty() && !id.starts_with('-') && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        valid.then(|| Self { id: id.to_owned(), transcript: transcript.into() })
+    }
+}
+
+/// The conversation the agent of status file `file` is in, as its last SessionStart said;
+/// `None` before the first (or for a half-written file: its next write is seen too).
+pub fn conversation(file: &Path) -> Option<Conversation> {
+    let text = std::fs::read_to_string(file.with_extension("session")).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    Conversation::new(json["session_id"].as_str()?, json["transcript_path"].as_str()?)
+}
+
+/// Remove an agent's files.
+pub fn remove(file: &Path) {
+    let _ = std::fs::remove_file(file);
+    let _ = std::fs::remove_file(file.with_extension("session"));
+}
+
+/// The Eshvi whose agent's file this is (`agent-<pid>-<n>`).
+fn owner(file: &Path) -> Option<i32> {
+    file.file_name()?.to_str()?.strip_prefix("agent-")?.split('-').next()?.parse().ok()
+}
+
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { libc::kill(pid, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+}
+
 /// Remove status files of Eshvi processes that no longer run (they exit without cleaning up
 /// when killed).
 fn remove_stale(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(pid) = name.to_str().and_then(|n| n.strip_prefix("agent-")).and_then(|n| n.split('-').next()).and_then(|p| p.parse::<i32>().ok()) else { continue };
-        // SAFETY: signal 0 only checks that the process exists.
-        let alive = unsafe { libc::kill(pid, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-        if !alive {
+        if owner(&entry.path()).is_some_and(|pid| !alive(pid)) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -203,14 +261,65 @@ mod tests {
         assert!(command("Notification", 1).contains("idle"));
         // Tools of every kind: no matcher.
         assert!(hooks["PreToolUse"][0].get("matcher").is_none());
-        // Every command is a type "command" and writes a known word.
+        // The conversation is kept on every SessionStart, a compaction's too.
+        assert!(hooks["SessionStart"][1].get("matcher").is_none());
+        assert_eq!(command("SessionStart", 1), SESSION_HOOK);
+        // Every other command is a type "command" and writes a known word.
         for entries in hooks.values() {
             for e in entries.as_array().unwrap() {
                 assert_eq!(e["hooks"][0]["type"], "command");
                 let c = e["hooks"][0]["command"].as_str().unwrap();
+                if c == SESSION_HOOK {
+                    continue;
+                }
                 assert!(["running", "waiting", "idle"].iter().any(|w| c.starts_with(&format!("printf {w} > "))), "{c}");
             }
         }
+    }
+
+    #[test]
+    fn the_session_hook_keeps_the_conversation_beside_the_status_file() {
+        let dir = std::env::temp_dir().join(format!("eshvi status session {}", std::process::id()));
+        let mut files = StatusFiles::in_dir(dir.clone(), || {}).unwrap();
+        let file = files.new_file();
+        assert_eq!(conversation(&file), None);
+        // The hook as Claude Code runs it: by `sh`, with the event on its input.
+        let hook = |json: &str| {
+            use std::io::Write;
+            let mut sh = std::process::Command::new("/bin/sh")
+                .args(["-c", SESSION_HOOK])
+                .env(ENV, &file)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            sh.stdin.take().unwrap().write_all(json.as_bytes()).unwrap();
+            let out = sh.wait_with_output().unwrap();
+            assert!(out.status.success() && out.stdout.is_empty());
+        };
+        hook(r#"{"session_id":"60c65eb4-a6b2","transcript_path":"/t/60c65eb4-a6b2.jsonl","cwd":"/p","hook_event_name":"SessionStart","source":"startup"}"#);
+        let first = Conversation { id: "60c65eb4-a6b2".into(), transcript: "/t/60c65eb4-a6b2.jsonl".into() };
+        assert_eq!(conversation(&file), Some(first));
+        // `/clear` starts another.
+        hook(r#"{"session_id":"265b1b13","transcript_path":"/t/265b1b13.jsonl","source":"clear"}"#);
+        assert_eq!(conversation(&file).unwrap().id, "265b1b13");
+        // Half-written, or an id that could be an option: none.
+        hook(r#"{"session_id":"265b"#);
+        assert_eq!(conversation(&file), None);
+        hook(r#"{"session_id":"--dangerous","transcript_path":"/t/x"}"#);
+        assert_eq!(conversation(&file), None);
+        remove(&file);
+        assert!(!file.with_extension("session").exists());
+        // Another running Eshvi's agent (this test's parent stands in for it) is in one.
+        let other = dir.join(format!("agent-{}-1.session", std::os::unix::process::parent_id()));
+        std::fs::write(&other, r#"{"session_id":"abc","transcript_path":"/t/abc.jsonl"}"#).unwrap();
+        assert!(files.open_elsewhere("abc") && !files.open_elsewhere("abd"));
+        // This one's own don't count, nor those of one that is gone.
+        std::fs::rename(&other, dir.join(format!("agent-{}-9.session", std::process::id()))).unwrap();
+        assert!(!files.open_elsewhere("abc"));
+        std::fs::write(dir.join("agent-4194303-1.session"), r#"{"session_id":"abc","transcript_path":"/t/abc.jsonl"}"#).unwrap();
+        assert!(!files.open_elsewhere("abc"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

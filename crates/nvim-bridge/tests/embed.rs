@@ -9296,6 +9296,34 @@ fn the_folders_session_is_saved_on_quit_and_restored_at_start_unless_there_are_f
     let _ = std::fs::remove_dir_all(sessions);
 }
 
+/// With no file open, the terminals and agents still make a session worth keeping; nothing at
+/// all doesn't.
+#[test]
+fn a_folder_with_only_terminals_open_has_a_session() {
+    use nvim_bridge::gui::{GuiSession, PanelSession};
+    if !nvim_available() || cfg!(windows) {
+        return;
+    }
+    let (dir, sessions) = session_dir("terminals");
+    let (bridge, mut ed) = session_nvim(&sessions, &dir, &[], true);
+    assert_eq!(ask(&bridge, &mut ed, "type(Eshvi.session)"), "table");
+    quit(&bridge);
+    assert!(!sessions.join("auto").exists(), "an empty Neovim left a session");
+    let (bridge, mut ed) = session_nvim(&sessions, &dir, &[], true);
+    assert_eq!(ask(&bridge, &mut ed, "type(Eshvi.session)"), "table");
+    let panel = PanelSession { terminals: vec![dir.to_string_lossy().into_owned()], current: Some(0), ..Default::default() };
+    let gui = GuiSession { visible: true, width: 280.0, view: "explorer".into(), panel: Some(panel), ..Default::default() };
+    // Sent right before the quit, as the app does: it is in what the quit saves.
+    bridge.send(UiCommand::Lua { code: "return Eshvi.session.set_gui(...)".into(), args: vec![gui.to_value()] });
+    quit(&bridge);
+    let json = std::fs::read_dir(sessions.join("auto")).unwrap().map(|e| e.unwrap().path()).find(|p| p.extension().is_some_and(|x| x == "json")).unwrap();
+    let data = json_file(&json);
+    assert_eq!(data["gui"]["panel"]["terminals"][0], dir.to_string_lossy().as_ref(), "{data}");
+    assert_eq!(data["gui"]["panel"]["current"], 0, "{data}");
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(sessions);
+}
+
 #[test]
 fn started_from_the_dock_the_latest_session_comes_back() {
     if !nvim_available() || cfg!(windows) {
@@ -9552,7 +9580,14 @@ fn the_bottom_panel_goes_in_the_guis_session_part() {
         width: 280.0,
         view: "explorer".into(),
         expanded: vec![],
-        panel: Some(PanelSession { shown: true, height: 222.0, view: "terminal".into() }),
+        panel: Some(PanelSession {
+            shown: true,
+            height: 222.0,
+            view: "terminal".into(),
+            terminals: vec!["/tmp".into(), "/a b/'c".into()],
+            current: Some(0),
+            split: Some(1),
+        }),
         agent: None,
     };
     bridge.send(UiCommand::Lua { code: "return Eshvi.session.set_gui(...)".into(), args: vec![gui.to_value()] });
@@ -9674,7 +9709,7 @@ fn the_pid_the_gui_pushes_is_the_agent_ide_lua_sends_to_and_agent_open_uses_the_
 /// The agent panel's state is the GUI's part of a session.
 #[test]
 fn the_agent_panel_goes_in_the_guis_session_part() {
-    use nvim_bridge::gui::{AgentSession, GuiEvent, GuiSession};
+    use nvim_bridge::gui::{AgentSession, AgentTabSession, GuiEvent, GuiSession};
     if !nvim_available() || cfg!(windows) {
         return;
     }
@@ -9691,7 +9726,15 @@ fn the_agent_panel_goes_in_the_guis_session_part() {
         view: "explorer".into(),
         expanded: vec![],
         panel: None,
-        agent: Some(AgentSession { shown: true, width: 412.0 }),
+        agent: Some(AgentSession {
+            shown: true,
+            width: 412.0,
+            tabs: vec![
+                AgentTabSession { tool: "claude".into(), cwd: "/tmp".into(), conversation: "1-2".into(), transcript: "/t/1-2.jsonl".into() },
+                AgentTabSession { tool: "codex".into(), cwd: "/tmp".into(), ..Default::default() },
+            ],
+            current: Some(1),
+        }),
     };
     bridge.send(UiCommand::Lua { code: "return Eshvi.session.set_gui(...)".into(), args: vec![gui.to_value()] });
     pump_for(&bridge, &mut ed, Duration::from_millis(200), |_| false);

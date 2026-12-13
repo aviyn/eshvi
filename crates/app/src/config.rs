@@ -45,7 +45,8 @@
 //!
 //! [session]                     # :EshviSession, File › Save Session…
 //! auto = true                   # a folder's session is saved on quit and restored when Eshvi
-//!                               # starts there (or from the Dock) without files
+//!                               # starts there (or from the Dock) without files; its terminals and
+//!                               # agents are started again
 //!
 //! [outline]                     # the Outline pane at the foot of the explorer
 //! enabled = true

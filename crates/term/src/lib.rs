@@ -542,6 +542,12 @@ impl Terminal {
         foreground.and_then(proc::process_cwd).or_else(|| proc::process_cwd(self.pid)).or_else(|| self.cwd.clone())
     }
 
+    /// The folder the terminal's own process (its shell) is in now, whatever runs in it; the
+    /// one it was started in when that can't be told.
+    pub fn shell_dir(&self) -> Option<PathBuf> {
+        self.master.as_ref().filter(|_| self.is_running()).and_then(|_| proc::process_cwd(self.pid)).or_else(|| self.cwd.clone())
+    }
+
     /// Whether the shell itself is in the foreground, as at its prompt.
     pub fn at_shell_prompt(&self) -> bool {
         use std::os::fd::AsRawFd;
