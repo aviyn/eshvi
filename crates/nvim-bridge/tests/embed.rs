@@ -3117,11 +3117,13 @@ fn quitting_cancels_an_open_select_once_and_tells_the_gui() {
     bridge.send(UiCommand::Command("qa!".into()));
     let closed = wait_gui(&bridge, &mut ed, |g| matches!(g, GuiEvent::PickerClose(id) if *id == open.id));
     assert!(closed.is_some(), "gui_picker_close");
+    // (Until it has its text: the file is there a moment before.)
+    let answered = || std::fs::read_to_string(&marker).unwrap_or_default();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !marker.exists() && Instant::now() < deadline {
+    while answered().is_empty() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "nilnil\n");
+    assert_eq!(answered(), "nilnil\n");
     let _ = std::fs::remove_dir_all(dir);
 }
 
