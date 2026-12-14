@@ -137,6 +137,15 @@ pub struct Style {
     pub italic: bool,
 }
 
+impl Style {
+    /// This style for text on `fill` (a selected row, whose own text is `text`): the colors are
+    /// made for the editor's background, and the selection can be light on a dark one (Neovim's
+    /// own colors have it reversed). What has the editor's text color, `plain`, gets the row's.
+    pub fn on_fill(self, fill: Color32, text: Color32, plain: Color32) -> Self {
+        Self { fg: self.fg.filter(|&c| c != plain).map(|c| with_contrast(c, fill, text, MIN_CONTRAST)), ..self }
+    }
+}
+
 /// `text` as runs: byte ranges of one style each, after applying `spans` in
 /// order (a later one wins where they overlap), and whether each is part of
 /// `marked`. `marked` ranges are of the target line as Neovim or grep gave them

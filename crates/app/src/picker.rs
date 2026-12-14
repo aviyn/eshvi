@@ -1688,9 +1688,12 @@ fn paint_row(ui: &mut egui::Ui, rect: Rect, p: &RowPaint, look: &Look, font: &Fo
         let cut = grep::Cut::of(&g.text, &g.ranges, chars, |_| 1);
         let colors = look.syntax.map_or(&[][..], |theme| g.colors.get_or_init(|| snippet_colors(&g.text, &row.text, theme, look.code.fg)).as_slice());
         let (ranges, spans): (Vec<_>, Vec<_>) = colors.iter().map(|(r, s)| (r.clone(), *s)).unzip();
-        let spans: Vec<_> = cut.moved(&ranges).into_iter().zip(spans).collect();
+        let mut spans: Vec<_> = cut.moved(&ranges).into_iter().zip(spans).collect();
         let code = CodeTheme { fg, ..*look.code };
         let code = if p.selected { code.on_fill(theme.sel_bg, theme.accent) } else { code };
+        if p.selected {
+            spans.iter_mut().for_each(|(_, style)| *style = style.on_fill(theme.sel_bg, theme.sel_fg, look.code.fg));
+        }
         let plook = PreviewLook { theme, code: &code, fonts: look.fonts, metrics: look.metrics };
         draw(first_end + gap, preview::line_job(&cut.text(&g.text), &spans, &cut.moved(&g.ranges), &plook));
         return;

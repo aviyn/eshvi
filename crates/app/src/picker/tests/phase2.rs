@@ -870,6 +870,22 @@ fn a_match_on_the_selected_row_is_told_from_the_selection() {
     assert_eq!(distinct.on_fill(sel, accent), distinct);
 }
 
+/// The selected row's code is readable where the selection is light on a dark editor, as with
+/// Neovim's own colors; what is readable already keeps its color.
+#[test]
+fn code_on_the_selected_row_is_readable() {
+    use crate::popup::{contrast, MIN_CONTRAST};
+    let (bg, fg) = (Color32::from_rgb(0x14, 0x16, 0x1b), Color32::from_rgb(0xe0, 0xe2, 0xea));
+    let string = pv::Style { fg: Some(Color32::from_rgb(0xb3, 0xf6, 0xc0)), bold: true, italic: false };
+    // (The selection is `Normal` reversed.)
+    let on = string.on_fill(fg, bg, fg);
+    assert!(contrast(on.fg.unwrap(), fg) >= MIN_CONTRAST, "{on:?}");
+    assert!(on.bold);
+    assert_eq!(string.on_fill(Color32::from_rgb(0x2c, 0x2e, 0x33), fg, fg), string);
+    // Plain text is as the rest of the row.
+    assert_eq!(pv::Style { fg: Some(fg), ..string }.on_fill(fg, bg, fg).fg, None);
+}
+
 /// A pattern that matches bytes (`(?-u:\x93)`, the last byte of an en dash) gives
 /// ranges on whole characters, which the row's cut and the preview can slice at:
 /// it used to panic in the frame (CODE_REVIEW_2 M1).
