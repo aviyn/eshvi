@@ -25,6 +25,7 @@ use crate::app::{Options, VimApp};
 use crate::config::Config;
 use crate::menu::{MenuBar, MenuCommand};
 use crate::join::{Asked, Door, Ticket};
+use crate::last_windows::LastWindows;
 use crate::open_windows::{No, On, Request, Seat, Shared, Task};
 
 /// How many windows can be opened until Eshvi is started again. (One not yet opened is a few
@@ -75,11 +76,16 @@ struct Host {
     /// What new windows are like that come from outside.
     plain: Request,
     door: Door,
+    /// Where the open windows are noted for the next start; `None`: they aren't.
+    last: Option<LastWindows>,
+    /// Open those of the last time instead of `first`.
+    again: bool,
 }
 
 /// Run Eshvi, beginning with a window for `first`, until the last one closes. `door` has what is
-/// asked for from outside.
-pub fn run(first: Request, door: Door) -> anyhow::Result<()> {
+/// asked for from outside. `last` is to note the windows in, and `again`: open those of the last
+/// time instead, if there are any.
+pub fn run(first: Request, door: Door, last: Option<LastWindows>, again: bool) -> anyhow::Result<()> {
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     panics::remember();
     let shared = Shared::default();
@@ -96,8 +102,8 @@ pub fn run(first: Request, door: Door) -> anyhow::Result<()> {
     }
     #[cfg(target_os = "macos")]
     delegate::extend(&shared, &door);
-    let plain = Request { pos: None, size: crate::open_windows::SIZE, ..first.clone() };
-    let mut host = Host { spares, live: Vec::new(), shared, repaints, first: Some(first), plain, door };
+    let plain = Request { pos: None, size: crate::open_windows::SIZE, fullscreen: false, ..first.clone() };
+    let mut host = Host { spares, live: Vec::new(), shared, repaints, first: Some(first), plain, door, last, again };
     event_loop.run_app(&mut host)?;
     Ok(())
 }
@@ -126,6 +132,7 @@ fn spare(event_loop: &EventLoop<UserEvent>, shared: &Shared, repaints: &Repaints
                 What::Vim { .. } => On::Folder(&request.folder),
             };
             let seat = shared.add(&cc.egui_ctx, on);
+            seat.placed(request.place());
             let no = seat.no();
             *born.borrow_mut() = Some((no, cc.winit_window().map(|w| w.id())));
             cc.egui_ctx.set_request_repaint_callback(move |info| {
@@ -138,6 +145,10 @@ fn spare(event_loop: &EventLoop<UserEvent>, shared: &Shared, repaints: &Repaints
             Ok(match what {
                 What::Vim { request, config, config_error } => {
                     crate::prepare_egui(&cc.egui_ctx);
+                    if request.fullscreen {
+                        // (Not as it is made: it would be made as large as the screen, and go back to that.)
+                        seat.fill();
+                    }
                     Box::new(VimApp::new(cc, Options { request, config: *config, config_error }, seat))
                 }
                 What::Trouble { request, title, why } => Box::new(Trouble { menu_bar: MenuBar::new(&cc.egui_ctx, seat.no()), seat, request, title, why }),
@@ -218,6 +229,24 @@ impl Host {
     fn open_vim(&mut self, event_loop: &ActiveEventLoop, request: Request, ticket: Option<Ticket>) {
         let (config, config_error) = crate::config::load();
         self.open(event_loop, What::Vim { request, config: Box::new(config), config_error }, ticket);
+    }
+
+    /// The windows of the last time. `false`: there are none.
+    fn open_last(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        let windows = self.last.as_ref().filter(|_| self.again).map(LastWindows::to_open).unwrap_or_default();
+        let screens: Vec<[f32; 4]> = event_loop
+            .available_monitors()
+            .map(|m| {
+                let (pos, size) = (m.position().to_logical::<f32>(m.scale_factor()), m.size().to_logical::<f32>(m.scale_factor()));
+                [pos.x, pos.y, size.width, size.height]
+            })
+            .collect();
+        for w in &windows {
+            let place = crate::last_windows::fit(w.place, &screens);
+            self.open_vim(event_loop, self.plain.clone().on_folder(w.folder.clone()).at(place), None);
+        }
+        self.shared.all_opened();
+        !windows.is_empty()
     }
 
     /// Something asked for from outside the windows.
@@ -308,7 +337,9 @@ impl Host {
         if self.live.is_empty() {
             event_loop.exit();
         }
-        event_loop.set_control_flow(earliest(self.live.iter().map(|w| w.wake)));
+        let note = self.last.as_mut().and_then(|last| last.now(self.shared.layout(), Instant::now()));
+        let wakes = self.live.iter().map(|w| w.wake).chain(note.map(ControlFlow::WaitUntil));
+        event_loop.set_control_flow(earliest(wakes));
     }
 
     fn repaint(&mut self, event_loop: &ActiveEventLoop) {
@@ -334,7 +365,7 @@ impl ApplicationHandler<UserEvent> for Host {
                     Asked::Joined(message, _) => !message.only_show,
                     Asked::NewWindow => false,
                 });
-                if !opened || request.with_args {
+                if request.with_args || (!opened && !self.open_last(event_loop)) {
                     self.open_vim(event_loop, request, None);
                 }
                 for asked in asked {
@@ -396,6 +427,10 @@ impl ApplicationHandler<UserEvent> for Host {
     }
 
     fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(last) = &mut self.last {
+            last.now(self.shared.layout(), Instant::now());
+            last.flush();
+        }
         for Live { mut app, .. } in self.live.drain(..) {
             let _ = panics::caught(move || app.exiting(event_loop));
         }

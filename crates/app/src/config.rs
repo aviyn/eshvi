@@ -46,7 +46,8 @@
 //! [session]                     # :EshviSession, File › Save Session…
 //! auto = true                   # a folder's session is saved as you work and on quit, and
 //!                               # restored when Eshvi starts there (or from the Dock) without files; its terminals and
-//!                               # agents are started again
+//!                               # agents are started again. From the Dock all the windows that
+//!                               # were open come back
 //!
 //! [outline]                     # the Outline pane at the foot of the explorer
 //! enabled = true

@@ -33,7 +33,8 @@ optional coding agent panel.
   the agent panel.
 - **Sessions**: each folder's windows and panels come back when you open it again, with
   its terminals in the folders they were in, under their last 200 lines, and Claude Code
-  in the same conversations. Saved as you work, so a crash loses little. You can save named
+  in the same conversations. Opened from the Dock, Eshvi brings back all the windows you
+  quit with, where they were. Saved as you work, so a crash loses little. You can save named
   sessions too. The terminals' lines are in a file only you can read, left out of Time
   Machine and deleted when the terminal is closed; `restore_scrollback = 0` under
   `[terminal]` keeps none.

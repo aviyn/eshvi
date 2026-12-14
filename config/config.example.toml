@@ -60,7 +60,8 @@ web_images = true             # fetch https:// images (never http://); false: no
 [session]                     # :EshviSession, File › Save Session… (restart)
 auto = true                   # a folder's session is saved as you work and on quit, and restored
                               # when Eshvi starts there (or from the Dock) without files; its
-                              # terminals and agents are started again
+                              # terminals and agents are started again. From the Dock all the
+                              # windows that were open come back
 
 [picker]                      # ⌘P, ⇧⌘P and the other pickers
 preview = "auto"              # grep's preview: "auto" (beside the list when it gets 100 columns

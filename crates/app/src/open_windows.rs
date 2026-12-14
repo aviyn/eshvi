@@ -10,6 +10,7 @@ use std::rc::Rc;
 use serde::{Deserialize, Serialize};
 
 use crate::agent_status::AgentState;
+use crate::last_windows::{Place, Window};
 
 /// A window's number: never used again.
 pub type No = u64;
@@ -29,6 +30,7 @@ pub struct Request {
     pub font_size: Option<f32>,
     pub size: [f32; 2],
     pub pos: Option<[f32; 2]>,
+    pub fullscreen: bool,
     /// The environment of what runs in it, when it came from another `eshvi` (`join.rs`);
     /// `None`: this process's.
     pub env: Option<Vec<(String, String)>>,
@@ -60,6 +62,13 @@ impl Request {
         }
     }
 
+    pub fn place(&self) -> Place {
+        Place { size: self.size, pos: self.pos, fullscreen: self.fullscreen }
+    }
+
+    pub fn at(self, Place { size, pos, fullscreen }: Place) -> Self {
+        Self { size, pos, fullscreen, ..self }
+    }
 
     /// A window on a folder that was asked for by name. Neovim is told so
     /// (`g:eshvi_folder_given`): the home folder, given, isn't "started from the Dock", which
@@ -102,6 +111,9 @@ struct Open {
     /// It is the window of that folder.
     of_folder: bool,
     has_neovim: bool,
+    place: Option<Place>,
+    /// Higher: had the keyboard later.
+    used: u64,
     tasks: Vec<Task>,
     busy: Busy,
     /// A buffer has unsaved changes.
@@ -111,6 +123,8 @@ struct Open {
 /// Quitting: the windows still to close, one after another.
 struct Quit {
     left: VecDeque<No>,
+    /// The windows there were.
+    layout: Vec<Window>,
     /// Raised when the one whose turn it is is to be asked (again).
     asks: u32,
 }
@@ -119,12 +133,17 @@ struct Quit {
 struct Windows {
     open: Vec<Open>,
     last: No,
+    uses: u64,
     /// The window that has the keyboard, or had it last.
     front: Option<No>,
     wanted: Vec<Request>,
     /// How many more windows can be opened before a restart.
     spares: usize,
     quit: Option<Quit>,
+    /// Windows to go to full screen, one after another: macOS refuses a second one meanwhile.
+    fill: VecDeque<No>,
+    /// The one to be in front after that.
+    fill_front: Option<No>,
     /// macOS asked to quit (the Dock, logging out): the front window is to ask about it.
     quit_wanted: bool,
 }
@@ -160,6 +179,25 @@ impl Windows {
         }
     }
 
+    fn focused(&mut self, no: No) {
+        self.front = Some(no);
+        self.uses += 1;
+        if let Some(open) = self.open.iter_mut().find(|w| w.no == no) {
+            open.used = self.uses;
+        }
+    }
+
+    /// The windows that a start from the Dock opens again, from the back to the front: as they
+    /// were before quitting, while they close.
+    fn layout(&self) -> Vec<Window> {
+        if let Some(quit) = &self.quit {
+            return quit.layout.clone();
+        }
+        let mut open: Vec<&Open> = self.open.iter().filter(|w| w.of_folder && crate::last_windows::has_session(&w.folder)).collect();
+        open.sort_by_key(|w| w.used);
+        open.into_iter().filter_map(|w| Some(Window { folder: w.folder.clone(), place: w.place? })).collect()
+    }
+
     fn turn(&self) -> Option<No> {
         self.quit.as_ref()?.left.front().copied()
     }
@@ -180,6 +218,21 @@ impl Windows {
                 self.quit = None;
             }
             self.wake(self.turn());
+        }
+        if self.fill.contains(&no) {
+            self.filled(no);
+        }
+    }
+
+    /// Window `no` is done with going to full screen: the next one's turn.
+    fn filled(&mut self, no: No) {
+        self.fill.retain(|n| *n != no);
+        if !self.fill.is_empty() {
+            return self.wake(self.fill.front().copied());
+        }
+        if let Some(front) = self.fill_front.take().filter(|no| self.get(*no).is_some()) {
+            self.focused(front);
+            self.get(front).inspect(|w| w.show());
         }
     }
 }
@@ -204,11 +257,13 @@ impl Shared {
             folder: folder.to_path_buf(),
             of_folder,
             has_neovim,
+            place: None,
+            used: 0,
             tasks: Vec::new(),
             busy: Busy::default(),
             unsaved: false,
         });
-        w.front = Some(no);
+        w.focused(no);
         Seat { no, shared: self.clone() }
     }
 
@@ -219,6 +274,11 @@ impl Shared {
 
     pub fn is_open(&self, no: No) -> bool {
         self.0.borrow().get(no).is_some()
+    }
+
+    /// The windows to open again at the next start.
+    pub fn layout(&self) -> Vec<Window> {
+        self.0.borrow().layout()
     }
 
     /// The windows asked for since the last call.
@@ -243,6 +303,14 @@ impl Shared {
         if let Some(front) = w.front.and_then(|no| w.get(no)) {
             front.show();
         }
+    }
+
+    /// The windows of the last time are open: bring the last one forward, also once those that go
+    /// to full screen have (each comes forward by that).
+    pub fn all_opened(&self) {
+        self.show_front();
+        let mut w = self.0.borrow_mut();
+        w.fill_front = w.front.filter(|_| !w.fill.is_empty());
     }
 
     /// Have a window do something, and bring it forward: a file goes to the window whose folder
@@ -318,7 +386,36 @@ impl Seat {
 
     /// The window got the keyboard.
     pub fn focused(&self) {
-        self.shared.0.borrow_mut().front = Some(self.no);
+        self.shared.0.borrow_mut().focused(self.no);
+    }
+
+    /// The window is to go to full screen, when it is its turn.
+    pub fn fill(&self) {
+        self.shared.0.borrow_mut().fill.push_back(self.no);
+    }
+
+    pub fn is_filling(&self) -> bool {
+        self.shared.0.borrow().fill.contains(&self.no)
+    }
+
+    pub fn fill_turn(&self) -> bool {
+        self.shared.0.borrow().fill.front() == Some(&self.no)
+    }
+
+    pub fn filled(&self) {
+        self.shared.0.borrow_mut().filled(self.no);
+    }
+
+    /// The window is there on the screen.
+    pub fn placed(&self, place: Place) {
+        let mut w = self.shared.0.borrow_mut();
+        if let Some(me) = w.open.iter_mut().find(|w| w.no == self.no) {
+            me.place = Some(match me.place {
+                // (What it goes back to is what it was.)
+                Some(before) if place.fullscreen => Place { fullscreen: true, ..before },
+                _ => place,
+            });
+        }
     }
 
     pub fn is_front(&self) -> bool {
@@ -380,7 +477,8 @@ impl Seat {
             None => {
                 let mut left: Vec<(bool, bool, No)> = w.open.iter().map(|w| (!w.unsaved, w.no == self.no, w.no)).collect();
                 left.sort();
-                w.quit = Some(Quit { left: left.into_iter().map(|(_, _, no)| no).collect(), asks: 1 });
+                let layout = w.layout();
+                w.quit = Some(Quit { layout, left: left.into_iter().map(|(_, _, no)| no).collect(), asks: 1 });
             }
         }
         w.wake(w.turn());
@@ -407,7 +505,7 @@ impl Seat {
     pub fn quit_elsewhere(&self) -> bool {
         let mut w = self.shared.0.borrow_mut();
         let Some(other) = w.open.iter().rev().find(|w| w.no != self.no).map(|w| w.no) else { return false };
-        w.front = Some(other);
+        w.focused(other);
         drop(w);
         self.shared.want_quit();
         true
@@ -425,7 +523,7 @@ mod tests {
     use super::*;
 
     fn request(folder: &str) -> Request {
-        Request { folder: folder.into(), nvim: "nvim".into(), nvim_args: vec![], with_args: false, font_size: None, size: [800.0, 600.0], pos: None, env: None }
+        Request { folder: folder.into(), nvim: "nvim".into(), nvim_args: vec![], with_args: false, font_size: None, size: [800.0, 600.0], pos: None, fullscreen: false, env: None }
     }
 
     fn three() -> (Shared, Seat, Seat, Seat) {
@@ -490,6 +588,60 @@ mod tests {
         assert_eq!((own.var("A").as_deref(), own.var("PATH")), (Some("1"), None));
         assert_eq!(request("/a").var("PATH"), std::env::var("PATH").ok());
         assert_eq!(own.clone().on_folder("/b".into()).env, own.env, "a window opened from it too");
+    }
+
+    #[test]
+    fn the_windows_to_come_back_are_those_before_quitting_with_the_front_one_last() {
+        let (shared, a, b, c) = three();
+        let place = Place { size: [800.0, 600.0], pos: Some([10.0, 20.0]), fullscreen: false };
+        for seat in [&a, &b, &c] {
+            seat.placed(place);
+        }
+        let files = shared.add(&egui::Context::default(), On::Files(Path::new("/f")));
+        let home = shared.add(&egui::Context::default(), On::Folder(Path::new("/")));
+        files.placed(place);
+        home.placed(place);
+        a.focused();
+        let folders = || shared.layout().iter().map(|w| w.folder.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!(folders(), ["/b", "/c", "/a"], "not the one on files, nor the root's");
+        // Full screen: with the size it goes back to.
+        b.placed(Place { size: [1440.0, 900.0], pos: Some([0.0, 0.0]), fullscreen: true });
+        assert_eq!(shared.layout()[0].place, Place { fullscreen: true, ..place });
+        b.placed(place);
+        // Closed by itself: gone.
+        drop(c);
+        assert_eq!(folders(), ["/b", "/a"]);
+        // Quitting: all stay in the list, until it is stopped.
+        a.quit_all();
+        drop(b);
+        assert_eq!(folders(), ["/b", "/a"]);
+        a.stop_quit();
+        assert_eq!(folders(), ["/a"]);
+        drop((files, home));
+        a.quit_all();
+        drop(a);
+        assert!(folders().is_empty(), "over: there is nothing to say");
+    }
+
+    #[test]
+    fn windows_go_to_full_screen_one_by_one_and_the_front_one_is_in_front_after() {
+        let (shared, a, b, c) = three();
+        a.fill();
+        b.fill();
+        shared.all_opened();
+        assert!(a.fill_turn() && !b.fill_turn() && b.is_filling() && !c.is_filling());
+        // It comes forward with that.
+        a.focused();
+        a.filled();
+        assert!(b.fill_turn() && !a.is_filling());
+        b.focused();
+        // (Closed meanwhile: not waited for.)
+        drop(b);
+        assert!(c.is_front());
+        a.focused();
+        a.fill();
+        a.filled();
+        assert!(a.is_front(), "later, by itself, it moves no other");
     }
 
     #[test]

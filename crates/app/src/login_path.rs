@@ -24,13 +24,16 @@ pub fn adopt() {
     }
 }
 
-/// Whether launchd started it: opened from the Finder or the Dock (or with `open`).
-pub fn from_finder() -> bool {
-    #[cfg(target_os = "macos")]
-    // SAFETY: takes nothing and can't fail.
-    return unsafe { libc::getppid() } == 1;
-    #[cfg(not(target_os = "macos"))]
-    false
+/// Whether it was opened from the Finder or the Dock, or with `open`: launchd started it.
+/// Elsewhere, from a desktop's menu: in the home folder, with no terminal, and without naming
+/// (`named`) a folder or file.
+pub fn from_finder(named: bool) -> bool {
+    if cfg!(target_os = "macos") {
+        #[cfg(unix)]
+        // SAFETY: takes nothing and can't fail.
+        return unsafe { libc::getppid() } == 1;
+    }
+    !named && !std::io::stdin().is_terminal() && std::env::current_dir().is_ok_and(|d| crate::last_windows::is_home_or_root(&d))
 }
 
 /// From `/`, where the Finder starts apps, to the home folder.

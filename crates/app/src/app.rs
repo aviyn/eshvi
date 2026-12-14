@@ -107,6 +107,8 @@ pub struct VimApp {
     quit_question: Option<(String, bool)>,
     /// While all windows are closed one by one: this one's turn, as last seen, and since when.
     quit_turn: Option<(u32, Instant)>,
+    /// Going to full screen: the last try, and how many there were.
+    fill_tried: Option<(Instant, u32)>,
     /// Some buffer has unsaved changes.
     unsaved: bool,
     /// The open or save dialog that is up.
@@ -549,6 +551,7 @@ impl VimApp {
             close_ask: CloseAsk::default(),
             quit_question: None,
             quit_turn: None,
+            fill_tried: None,
             unsaved: false,
             dialog: None,
             pending_start,
@@ -770,6 +773,20 @@ impl VimApp {
         crate::open_windows::Busy { agents, terminals }
     }
 
+    /// To full screen, as the window was the last time; again if macOS didn't.
+    fn go_full_screen(&mut self, ctx: &egui::Context) {
+        // (It takes a second: winit says it is there as it begins.)
+        const TAKES: Duration = Duration::from_millis(1200);
+        let tries = match self.fill_tried {
+            Some((at, _)) if at.elapsed() < TAKES => return ctx.request_repaint_after(TAKES - at.elapsed()),
+            Some((_, tries)) if tries >= 3 || ctx.input(|i| i.viewport().fullscreen) == Some(true) => return self.seat.filled(),
+            tried => tried.map_or(0, |(_, tries)| tries),
+        };
+        self.fill_tried = Some((Instant::now(), tries + 1));
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+        ctx.request_repaint_after(TAKES);
+    }
+
     /// Keep up with the other windows: the menu bar is the front one's, and quitting closes
     /// them one by one.
     fn sync_windows(&mut self, ctx: &egui::Context) {
@@ -792,6 +809,18 @@ impl VimApp {
             busy.terminals.clear();
         }
         self.seat.report(folder, busy, self.unsaved);
+        let place = ctx.input(|i| {
+            let v = i.viewport();
+            let (inner, outer) = (v.inner_rect?, v.outer_rect?);
+            let (size, pos) = ([inner.width().round(), inner.height().round()], [outer.min.x.round(), outer.min.y.round()]);
+            Some(crate::last_windows::Place { size, pos: Some(pos), fullscreen: v.fullscreen == Some(true) || self.seat.is_filling() })
+        });
+        if let Some(place) = place {
+            self.seat.placed(place);
+        }
+        if self.seat.fill_turn() {
+            self.go_full_screen(ctx);
+        }
         for task in self.seat.take_tasks() {
             match task {
                 crate::open_windows::Task::OpenFile(path) => {

@@ -25,6 +25,7 @@ mod icons;
 mod images;
 mod input;
 mod join;
+mod last_windows;
 mod launch_args;
 mod links;
 mod login_path;
@@ -63,12 +64,7 @@ fn main() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref() == Some(join::APP) {
         return app_for_terminals();
     }
-    // Opened from the Finder or the Dock, not by a program (a terminal, or git for its editor).
-    let from_finder = login_path::from_finder();
     login_path::go_home();
-    if !from_finder {
-        login_path::adopt();
-    }
 
     let here = std::env::current_dir().unwrap_or_else(|_| "/".into());
     let mut first = plain_request(here.clone());
@@ -103,6 +99,13 @@ fn main() -> anyhow::Result<()> {
         first.with_args = !first.nvim_args.is_empty();
     }
 
+    let named = first.with_args || !first.nvim_args.is_empty();
+    // Opened from the Finder or the Dock, not by a program (a terminal, or git for its editor).
+    let from_finder = login_path::from_finder(named);
+    if !from_finder {
+        login_path::adopt();
+    }
+
     let door = join::Door::default();
     // (Kept while Eshvi runs.)
     let _listener = match (join::run_dir(), join::identity()) {
@@ -126,7 +129,14 @@ fn main() -> anyhow::Result<()> {
     if from_finder {
         login_path::adopt();
     }
-    host::run(first, door)
+    // The windows of the last time, for a start that says nothing of which.
+    let again = from_finder && !named;
+    host::run(first, door, if own { None } else { last_windows() }, again)
+}
+
+/// Where the open windows are noted (`[session] auto`).
+fn last_windows() -> Option<last_windows::LastWindows> {
+    config::load().0.session.auto.then(last_windows::LastWindows::load)?
 }
 
 /// `eshvi --app`, which an `eshvi` in a terminal started (with its environment) and now asks for
@@ -138,7 +148,7 @@ fn app_for_terminals() -> anyhow::Result<()> {
     // (Not the folder it was started in: that may be removed, or on a disk to be ejected.)
     let home = std::env::var_os("HOME").map_or_else(|| "/".into(), std::path::PathBuf::from);
     let _ = std::env::set_current_dir(&home);
-    host::run(plain_request(home), door)
+    host::run(plain_request(home), door, last_windows(), false)
 }
 
 /// A window on `folder`, with nothing said about it.
@@ -151,6 +161,7 @@ fn plain_request(folder: std::path::PathBuf) -> open_windows::Request {
         font_size: None,
         size: open_windows::SIZE,
         pos: None,
+        fullscreen: false,
         env: None,
     }
 }

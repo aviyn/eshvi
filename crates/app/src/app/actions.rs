@@ -135,7 +135,7 @@ impl VimApp {
             }
             Purpose::NewWindow => {
                 let pos = crate::open_windows::beside(ctx);
-                let request = crate::open_windows::Request { size: crate::open_windows::SIZE, pos, ..self.request.clone() };
+                let request = crate::open_windows::Request { size: crate::open_windows::SIZE, pos, fullscreen: false, ..self.request.clone() };
                 if let Err(e) = self.seat.open(request.on_folder(path)) {
                     self.editor.push_message("emsg", &e);
                 }

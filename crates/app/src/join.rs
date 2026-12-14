@@ -374,6 +374,7 @@ mod unix {
                 font_size: None,
                 size: [800.0, 600.0],
                 pos: None,
+                fullscreen: false,
                 env: Some(vec![("X".into(), "line\nbreak \"é\"".into())]),
             };
             Message { request, only_show: false }
