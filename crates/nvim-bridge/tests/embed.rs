@@ -10502,6 +10502,25 @@ fn runs(pid: i32) -> bool {
 /// Two windows of one Eshvi: each Neovim in its own folder, and dropping one window's bridge
 /// ends only its Neovim and removes only its IDE lock file.
 #[cfg(unix)]
+
+#[test]
+fn neovim_gets_the_environment_it_is_given_and_no_other() {
+    if !nvim_available() {
+        return;
+    }
+    let env = ["PATH", "HOME", "TMPDIR"].iter().filter_map(|n| Some((n.to_string(), std::env::var(n).ok()?)));
+    let env: Vec<_> = env.chain([("GIVEN".to_owned(), "a b=c".to_owned())]).collect();
+    assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some(), "cargo sets it for tests");
+    let opts = SpawnOptions { args: plain_shell(vec!["--clean".into(), "-n".into()]), env: Some(env), ..Default::default() };
+    let bridge = Bridge::spawn(opts, Arc::new(|| {})).unwrap();
+    let mut ed = Editor::new();
+    assert!(pump(&bridge, &mut ed, |ed| !ed.grids.is_empty()));
+    assert_eq!(ask(&bridge, &mut ed, "vim.env.GIVEN"), "a b=c");
+    assert_eq!(ask(&bridge, &mut ed, "vim.env.CARGO_MANIFEST_DIR"), "nil");
+    assert_eq!(ask(&bridge, &mut ed, "vim.env.SNACKS_KITTY"), "1", "what Eshvi adds is there");
+    bridge.send(UiCommand::Command("qa!".into()));
+}
+
 #[test]
 fn each_bridge_has_its_folder_and_ends_by_itself() {
     let base = std::env::temp_dir().join(format!("eshvi-two-bridges-{}", std::process::id()));

@@ -24,6 +24,7 @@ mod html;
 mod icons;
 mod images;
 mod input;
+mod join;
 mod launch_args;
 mod links;
 mod login_path;
@@ -53,23 +54,25 @@ mod tty;
 mod web_images;
 
 fn usage() -> ! {
-    eprintln!("usage: eshvi [--nvim PATH] [--font-size N] [--geometry WxH] [--] [folder | nvim args...]");
+    eprintln!("usage: eshvi [--nvim PATH] [--font-size N] [--geometry WxH] [--new-instance] [--] [folder | nvim args...]");
     std::process::exit(2);
 }
 
 fn main() -> anyhow::Result<()> {
     env_logger::init();
-    login_path::adopt();
+    if std::env::args().nth(1).as_deref() == Some(join::APP) {
+        return app_for_terminals();
+    }
+    // Opened from the Finder or the Dock, not by a program (a terminal, or git for its editor).
+    let from_finder = login_path::from_finder();
+    login_path::go_home();
+    if !from_finder {
+        login_path::adopt();
+    }
 
     let here = std::env::current_dir().unwrap_or_else(|_| "/".into());
-    let mut first = open_windows::Request {
-        folder: here.clone(),
-        nvim: "nvim".into(),
-        nvim_args: vec![],
-        font_size: None,
-        size: open_windows::SIZE,
-        pos: None,
-    };
+    let mut first = plain_request(here.clone());
+    let mut own = debug::wants_screenshot();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -80,6 +83,7 @@ fn main() -> anyhow::Result<()> {
                 let (w, h) = g.split_once('x').unwrap_or_else(|| usage());
                 first.size = [w.parse().unwrap_or_else(|_| usage()), h.parse().unwrap_or_else(|_| usage())];
             }
+            "--new-instance" => own = true,
             "-h" | "--help" => usage(),
             "--" => {
                 first.nvim_args.extend(args.by_ref());
@@ -95,8 +99,73 @@ fn main() -> anyhow::Result<()> {
     // `eshvi <folder>`: the window is on that folder, as if run from there.
     if let Some(folder) = launch_args::folder_arg(&first.nvim_args).and_then(|f| f.canonicalize().ok()) {
         first = first.on_folder(folder);
+    } else {
+        first.with_args = !first.nvim_args.is_empty();
     }
-    host::run(first)
+
+    let door = join::Door::default();
+    // (Kept while Eshvi runs.)
+    let _listener = match (join::run_dir(), join::identity()) {
+        (Some(dir), Some(name)) if !own => {
+            let message = join_message(&first, from_finder);
+            if from_finder {
+                match join::join(&dir, &name, &message, false, &door) {
+                    join::Joined::Done(status) => std::process::exit(status),
+                    join::Joined::Own(listener) => listener,
+                }
+            } else {
+                // (If it can't be had, its window is this one's.)
+                if let Some(status) = join::through_app(&dir, &name, &message, join::start_app) {
+                    std::process::exit(status);
+                }
+                None
+            }
+        }
+        _ => None,
+    };
+    if from_finder {
+        login_path::adopt();
+    }
+    host::run(first, door)
+}
+
+/// `eshvi --app`, which an `eshvi` in a terminal started (with its environment) and now asks for
+/// its window.
+fn app_for_terminals() -> anyhow::Result<()> {
+    let door = join::Door::default();
+    let (Some(dir), Some(name)) = (join::run_dir(), join::identity()) else { return Ok(()) };
+    let Some(_listener) = join::serve(&dir, &name, &door) else { return Ok(()) };
+    // (Not the folder it was started in: that may be removed, or on a disk to be ejected.)
+    let home = std::env::var_os("HOME").map_or_else(|| "/".into(), std::path::PathBuf::from);
+    let _ = std::env::set_current_dir(&home);
+    host::run(plain_request(home), door)
+}
+
+/// A window on `folder`, with nothing said about it.
+fn plain_request(folder: std::path::PathBuf) -> open_windows::Request {
+    open_windows::Request {
+        folder,
+        nvim: "nvim".into(),
+        nvim_args: vec![],
+        with_args: false,
+        font_size: None,
+        size: open_windows::SIZE,
+        pos: None,
+        env: None,
+    }
+}
+
+/// What to ask of an Eshvi that runs already.
+fn join_message(first: &open_windows::Request, from_finder: bool) -> join::Message {
+    let named = first.with_args || !first.nvim_args.is_empty();
+    // (From a terminal the folder it is in is meant, also the home folder.)
+    let mut request = if first.with_args { first.clone() } else { first.clone().on_folder(first.folder.clone()) };
+    // The Finder's environment is nothing to go by; a terminal's is (a virtualenv, say).
+    request.env = (!from_finder).then(|| {
+        let text = |v: std::ffi::OsString| v.into_string().ok();
+        std::env::vars_os().filter_map(|(n, v)| Some((text(n)?, text(v)?))).collect()
+    });
+    join::Message { request, only_show: from_finder && !named }
 }
 
 /// What every window's egui needs before its first frame.

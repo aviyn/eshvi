@@ -84,6 +84,10 @@ Settings › Privacy & Security.
 You can also run it straight from the build: `target/release/eshvi [folder | file…]`. A folder starts Eshvi rooted there; so does
 `open -n -a Eshvi --args <folder>`.
 
+All windows are one app: with Eshvi running, `eshvi <folder>` in a terminal opens another window in it, or brings the
+folder's window forward if it has one. It waits until its window closes, so `EDITOR=eshvi git commit` works.
+`--new-instance` starts a separate Eshvi.
+
 ## Your Neovim config
 
 Eshvi keeps its own Neovim config, separate from your terminal Neovim, in

@@ -20,6 +20,11 @@ pub struct Screenshotter {
     done: Arc<AtomicBool>,
 }
 
+/// Whether this run is for a screenshot: then it is an Eshvi of its own.
+pub fn wants_screenshot() -> bool {
+    std::env::var_os("ESHVI_SCREENSHOT").is_some()
+}
+
 impl Screenshotter {
     pub fn from_env() -> Option<Self> {
         let path = std::env::var_os("ESHVI_SCREENSHOT")?;

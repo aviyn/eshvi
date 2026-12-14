@@ -80,6 +80,8 @@ pub struct SpawnOptions {
     /// The program and its arguments; see `login_shell`.
     pub argv: Vec<String>,
     pub cwd: Option<PathBuf>,
+    /// The environment it starts from; `None`: this process's.
+    pub base_env: Option<Vec<(String, String)>>,
     /// Added to the environment (over `TERM`, `COLORTERM` and `TERM_PROGRAM`).
     pub env: Vec<(String, String)>,
     pub size: Size,
@@ -98,6 +100,7 @@ impl SpawnOptions {
         Self {
             argv,
             cwd: None,
+            base_env: None,
             env: Vec::new(),
             size,
             scrollback: 10_000,
@@ -123,6 +126,19 @@ fn utf8_locale(get: impl Fn(&str) -> Option<String>) -> Option<(&'static str, &'
         return None;
     }
     Some(("LC_CTYPE", if cfg!(target_os = "macos") { "UTF-8" } else { "C.UTF-8" }))
+}
+
+/// `argv` run without the variables of `ours` that `wanted` doesn't have: a terminal's process starts
+/// with this one's environment, to which variables can be added but not taken away. (`env`
+/// replaces itself with the program, so the terminal's process is the program's.)
+fn without_vars(argv: &[String], ours: impl Iterator<Item = String>, wanted: &HashMap<String, String>) -> Vec<String> {
+    let mut gone: Vec<String> = ours.filter(|n| !n.is_empty() && !wanted.contains_key(n)).collect();
+    if argv.is_empty() || gone.is_empty() {
+        return argv.to_vec();
+    }
+    gone.sort();
+    let unset = gone.into_iter().flat_map(|n| ["-u".to_owned(), n]);
+    std::iter::once("/usr/bin/env".to_owned()).chain(unset).chain(argv.iter().cloned()).collect()
 }
 
 /// The command for a shell terminal: `program` (`[terminal] shell`; none or
@@ -332,16 +348,20 @@ pub struct Terminal {
 
 impl Terminal {
     pub fn spawn(opts: SpawnOptions) -> io::Result<Terminal> {
-        let (program, args) = opts.argv.split_first().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no program to run"))?;
-        let mut env: HashMap<String, String> = HashMap::from([
-            ("TERM".into(), "xterm-256color".into()),
-            ("COLORTERM".into(), "truecolor".into()),
-            ("TERM_PROGRAM".into(), "eshvi".into()),
-        ]);
-        if let Some((name, value)) = utf8_locale(|n| std::env::var(n).ok()) {
+        let mut env: HashMap<String, String> = opts.base_env.iter().flatten().cloned().collect();
+        let locale = match &opts.base_env {
+            Some(_) => utf8_locale(|n| env.get(n).cloned()),
+            None => utf8_locale(|n| std::env::var(n).ok()),
+        };
+        for (name, value) in [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "eshvi")].into_iter().chain(locale) {
             env.insert(name.into(), value.into());
         }
         env.extend(opts.env);
+        let argv = match &opts.base_env {
+            Some(_) => without_vars(&opts.argv, std::env::vars_os().filter_map(|(n, _)| n.into_string().ok()), &env),
+            None => opts.argv,
+        };
+        let (program, args) = argv.split_first().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no program to run"))?;
         let pty_options = tty::Options {
             shell: Some(Shell::new(program.clone(), args.to_vec())),
             working_directory: opts.cwd.clone(),
@@ -990,6 +1010,17 @@ mod tests {
         assert_eq!((r.seq, r.progress), (3, Progress::Normal(50)));
         assert!(r.started.unwrap() > r.at - std::time::Duration::from_secs(5) && r.started.unwrap() <= r.at);
         assert_eq!(screen(&t), ["abc"], "the sequences are not shown");
+    }
+
+    #[test]
+    fn a_terminal_can_start_from_another_environment() {
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some(), "cargo sets it for tests");
+        let script = "printf \"[$CARGO_MANIFEST_DIR][$GIVEN][$TERM][$OWN]\"; sleep 5";
+        let mut o = SpawnOptions::new(vec!["/bin/sh".into(), "-c".into(), script.into()], size(60, 3));
+        o.base_env = Some(vec![("PATH".into(), "/usr/bin:/bin".into()), ("GIVEN".into(), "a b=c".into())]);
+        o.env = vec![("OWN".into(), "1".into())];
+        let t = Terminal::spawn(o).unwrap();
+        wait_for("the output", || screen(&t) == ["[][a b=c][xterm-256color][1]"]);
     }
 
     #[test]

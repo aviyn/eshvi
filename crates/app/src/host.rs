@@ -24,7 +24,8 @@ use winit::window::WindowId;
 use crate::app::{Options, VimApp};
 use crate::config::Config;
 use crate::menu::{MenuBar, MenuCommand};
-use crate::open_windows::{No, Request, Seat, Shared};
+use crate::join::{Asked, Door, Ticket};
+use crate::open_windows::{No, On, Request, Seat, Shared, Task};
 
 /// How many windows can be opened until Eshvi is started again. (One not yet opened is a few
 /// hundred bytes: no window, no graphics.)
@@ -58,6 +59,8 @@ struct Live {
     request: Request,
     /// It only says that a window is gone.
     trouble: bool,
+    /// The `eshvi` that asked for it and waits for it (dropped with the window, which tells it).
+    ticket: Option<Ticket>,
 }
 
 /// Repaint requests with the window they are from.
@@ -69,17 +72,32 @@ struct Host {
     shared: Shared,
     repaints: Repaints,
     first: Option<Request>,
+    /// What new windows are like that come from outside.
+    plain: Request,
+    door: Door,
 }
 
-/// Run Eshvi, beginning with a window for `first`, until the last one closes.
-pub fn run(first: Request) -> anyhow::Result<()> {
+/// Run Eshvi, beginning with a window for `first`, until the last one closes. `door` has what is
+/// asked for from outside.
+pub fn run(first: Request, door: Door) -> anyhow::Result<()> {
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     panics::remember();
     let shared = Shared::default();
     let repaints = Repaints::default();
     let spares: Vec<Spare> = (0..SPARES).map(|_| spare(&event_loop, &shared, &repaints)).collect();
     shared.set_spares(spares.len());
-    let mut host = Host { spares, live: Vec::new(), shared, repaints, first: Some(first) };
+    {
+        // (Any event will do: what is asked for is looked at after each.)
+        let proxy = event_loop.create_proxy();
+        door.set_wake(Box::new(move || {
+            let event = UserEvent::RequestRepaint { viewport_id: egui::ViewportId::ROOT, when: Instant::now(), cumulative_pass_nr: 0 };
+            let _ = proxy.send_event(event);
+        }));
+    }
+    #[cfg(target_os = "macos")]
+    delegate::extend(&shared, &door);
+    let plain = Request { pos: None, size: crate::open_windows::SIZE, ..first.clone() };
+    let mut host = Host { spares, live: Vec::new(), shared, repaints, first: Some(first), plain, door };
     event_loop.run_app(&mut host)?;
     Ok(())
 }
@@ -102,8 +120,12 @@ fn spare(event_loop: &EventLoop<UserEvent>, shared: &Shared, repaints: &Repaints
             let request = match &what {
                 What::Vim { request, .. } | What::Trouble { request, .. } => request.clone(),
             };
-            let folder = if matches!(what, What::Vim { .. }) { request.folder.as_path() } else { std::path::Path::new("") };
-            let seat = shared.add(&cc.egui_ctx, folder);
+            let on = match &what {
+                What::Trouble { .. } => On::Nothing,
+                What::Vim { .. } if request.with_args => On::Files(&request.folder),
+                What::Vim { .. } => On::Folder(&request.folder),
+            };
+            let seat = shared.add(&cc.egui_ctx, on);
             let no = seat.no();
             *born.borrow_mut() = Some((no, cc.winit_window().map(|w| w.id())));
             cc.egui_ctx.set_request_repaint_callback(move |info| {
@@ -163,8 +185,8 @@ fn earliest(wakes: impl Iterator<Item = ControlFlow>) -> ControlFlow {
 }
 
 impl Host {
-    /// Make a spare the window of `what`.
-    fn open(&mut self, event_loop: &ActiveEventLoop, what: What) {
+    /// Make a spare the window of `what`, which `ticket`'s caller waits for.
+    fn open(&mut self, event_loop: &ActiveEventLoop, what: What, ticket: Option<Ticket>) {
         let Some(Spare { mut app, slot, born }) = self.spares.pop() else {
             log::error!("no more windows can be opened");
             return;
@@ -180,7 +202,7 @@ impl Host {
         let born = born.take();
         match (opened, born) {
             (Ok(()), Some((no, window))) => {
-                self.live.push(Live { no, window, app, wake: event_loop.control_flow(), request, trouble });
+                self.live.push(Live { no, window, app, wake: event_loop.control_flow(), request, trouble, ticket });
             }
             (Ok(()), None) => log::error!("a window didn't open"),
             (Err(why), born) => {
@@ -188,21 +210,57 @@ impl Host {
                 if let Some((no, _)) = born {
                     self.shared.closed(no);
                 }
-                self.tell(event_loop, trouble, request, "This window couldn't be opened", why);
+                self.tell(event_loop, trouble, request, ticket, "This window couldn't be opened", why);
             }
         }
     }
 
-    fn open_vim(&mut self, event_loop: &ActiveEventLoop, request: Request) {
+    fn open_vim(&mut self, event_loop: &ActiveEventLoop, request: Request, ticket: Option<Ticket>) {
         let (config, config_error) = crate::config::load();
-        self.open(event_loop, What::Vim { request, config: Box::new(config), config_error });
+        self.open(event_loop, What::Vim { request, config: Box::new(config), config_error }, ticket);
+    }
+
+    /// Something asked for from outside the windows.
+    fn asked(&mut self, event_loop: &ActiveEventLoop, asked: Asked) {
+        match asked {
+            Asked::Joined(message, ticket) if message.only_show => {
+                self.shared.show_front();
+                ticket.shown();
+            }
+            Asked::Joined(message, ticket) if self.shared.show_folder(&message.request) => ticket.shown(),
+            Asked::Joined(_, ticket) if self.spares.is_empty() => ticket.refused(),
+            Asked::Joined(message, mut ticket) => {
+                // (It may have given up, and opened the window itself.)
+                if ticket.opening() {
+                    let pos = message.request.pos.or_else(|| self.shared.beside_front());
+                    self.open_vim(event_loop, Request { pos, ..message.request }, Some(ticket));
+                    self.shared.show_front();
+                }
+            }
+            Asked::NewWindow => {
+                self.shared.give(Task::NewWindow);
+            }
+            Asked::Paths(paths) => {
+                let (folders, files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| p.is_dir());
+                for folder in folders {
+                    let request = Request { pos: self.shared.beside_front(), ..self.plain.clone() }.on_folder(folder);
+                    if !self.shared.show_folder(&request) {
+                        self.open_vim(event_loop, request, None);
+                    }
+                }
+                let homeless: Vec<_> = files.into_iter().filter(|f| !self.shared.give(Task::OpenFile(f.clone()))).collect();
+                if !homeless.is_empty() {
+                    self.open_vim(event_loop, self.plain.clone().on_files(&homeless), None);
+                }
+            }
+        }
     }
 
     /// A window is gone: say so in one that takes its place (not for one that says so itself).
-    fn tell(&mut self, event_loop: &ActiveEventLoop, trouble: bool, request: Request, title: &str, why: String) {
+    fn tell(&mut self, event_loop: &ActiveEventLoop, trouble: bool, request: Request, ticket: Option<Ticket>, title: &str, why: String) {
         log::error!("{title}: {why}");
         if !trouble {
-            self.open(event_loop, What::Trouble { request, title: title.to_owned(), why });
+            self.open(event_loop, What::Trouble { request, title: title.to_owned(), why }, ticket);
         }
     }
 
@@ -214,10 +272,10 @@ impl Host {
         let given = panics::caught(|| event(&mut live.app));
         live.wake = event_loop.control_flow();
         let Err(why) = given else { return true };
-        let Live { no, app, request, trouble, .. } = self.live.remove(i);
+        let Live { no, app, request, trouble, ticket, .. } = self.live.remove(i);
         let _ = panics::caught(move || drop(app));
         self.shared.closed(no);
-        self.tell(event_loop, trouble, request, "This window ran into an error and was closed", why);
+        self.tell(event_loop, trouble, request, ticket, "This window ran into an error and was closed", why);
         false
     }
 
@@ -239,7 +297,13 @@ impl Host {
             let _ = panics::caught(move || drop(gone));
         }
         for request in self.shared.take_wanted() {
-            self.open_vim(event_loop, request);
+            self.open_vim(event_loop, request, None);
+        }
+        // (Not before the first window.)
+        if self.first.is_none() {
+            for asked in self.door.take() {
+                self.asked(event_loop, asked);
+            }
         }
         if self.live.is_empty() {
             event_loop.exit();
@@ -263,9 +327,19 @@ impl ApplicationHandler<UserEvent> for Host {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         match self.first.take() {
             Some(request) => {
-                #[cfg(target_os = "macos")]
-                terminate::ask_first(&self.shared);
-                self.open_vim(event_loop, request);
+                // Started by opening something with it: that comes instead of the usual window.
+                let asked = self.door.take();
+                let opened = asked.iter().any(|a| match a {
+                    Asked::Paths(paths) => !paths.is_empty(),
+                    Asked::Joined(message, _) => !message.only_show,
+                    Asked::NewWindow => false,
+                });
+                if !opened || request.with_args {
+                    self.open_vim(event_loop, request, None);
+                }
+                for asked in asked {
+                    self.asked(event_loop, asked);
+                }
             }
             None => self.give_all(event_loop, |app| app.resumed(event_loop)),
         }
@@ -423,27 +497,34 @@ mod panics {
     }
 }
 
-/// Dock › Quit, and logging out: macOS asks the app's delegate, which is winit's and has no
-/// answer to it, so the app would end at once, whatever runs in it.
+/// What macOS asks the app's delegate. That is winit's, which has no answer to these, so methods
+/// are added to its class: Dock › Quit and logging out would end the app at once, whatever runs
+/// in it; folders and files opened with Eshvi would be refused; and the Dock's menu.
 #[cfg(target_os = "macos")]
-mod terminate {
+mod delegate {
     use std::cell::RefCell;
+    use std::ffi::CStr;
+    use std::path::PathBuf;
 
     use objc2::ffi::class_addMethod;
     use objc2::runtime::{AnyObject, Imp, Sel};
     use objc2::{msg_send, sel, MainThreadMarker};
     use objc2_app_kit::NSApplication;
+    use objc2_foundation::{NSArray, NSURL};
 
+    use crate::join::{Asked, Door};
     use crate::open_windows::Shared;
 
-    thread_local!(static WINDOWS: RefCell<Option<Shared>> = const { RefCell::new(None) });
+    thread_local!(static WINDOWS: RefCell<Option<(Shared, Door)>> = const { RefCell::new(None) });
 
     const CANCEL: usize = 0;
     const NOW: usize = 1;
 
+    /// Ask as ⌘Q does when something would be lost. (Then the quit is cancelled, and goes on once
+    /// the windows have closed.)
     unsafe extern "C-unwind" fn should_terminate(_this: *mut AnyObject, _cmd: Sel, _app: *mut AnyObject) -> usize {
         WINDOWS.with(|w| match &*w.borrow() {
-            Some(windows) if windows.would_lose() => {
+            Some((windows, _)) if windows.would_lose() => {
                 windows.want_quit();
                 if let Some(mtm) = MainThreadMarker::new() {
                     NSApplication::sharedApplication(mtm).activate();
@@ -454,24 +535,50 @@ mod terminate {
         })
     }
 
-    /// Ask as ⌘Q does when something would be lost. (Then the quit is cancelled, and goes on
-    /// once the windows have closed.)
-    pub fn ask_first(shared: &Shared) {
-        WINDOWS.with(|w| *w.borrow_mut() = Some(shared.clone()));
+    unsafe extern "C-unwind" fn open_urls(_this: *mut AnyObject, _cmd: Sel, _app: *mut AnyObject, urls: *mut NSArray<NSURL>) {
+        // SAFETY: AppKit passes an array of URLs, alive for the call.
+        let Some(urls) = (unsafe { urls.as_ref() }) else { return };
+        let paths: Vec<PathBuf> = urls.iter().filter(|u| u.isFileURL()).filter_map(|u| u.path()).map(|p| PathBuf::from(p.to_string())).collect();
+        WINDOWS.with(|w| {
+            if let (Some((_, door)), false) = (&*w.borrow(), paths.is_empty()) {
+                door.ask(Asked::Paths(paths));
+            }
+        });
+    }
+
+    unsafe extern "C-unwind" fn dock_menu(_this: *mut AnyObject, _cmd: Sel, _app: *mut AnyObject) -> *mut AnyObject {
+        WINDOWS.with(|w| w.borrow().as_ref().map_or(std::ptr::null_mut(), |(_, door)| crate::menu::dock_menu(door).cast()))
+    }
+
+    /// Before the event loop runs: what Eshvi was started with is opened as it starts.
+    pub fn extend(shared: &Shared, door: &Door) {
+        WINDOWS.with(|w| *w.borrow_mut() = Some((shared.clone(), door.clone())));
         let Some(mtm) = MainThreadMarker::new() else { return };
         let app = NSApplication::sharedApplication(mtm);
         // SAFETY: `delegate` takes nothing and returns an object or nil.
         let delegate: Option<objc2::rc::Retained<AnyObject>> = unsafe { msg_send![&app, delegate] };
-        let Some(delegate) = delegate else { return };
+        let Some(delegate) = delegate else {
+            log::warn!("no app delegate: opening from the Finder and the Dock's Quit aren't handled");
+            return;
+        };
         let class: *const objc2::runtime::AnyClass = delegate.class();
-        // SAFETY: the function has the signature that the type string says
-        // (`NSApplicationTerminateReply` is an NSUInteger); it is added, never replaced.
+        type One<R> = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> R;
+        type Two = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut NSArray<NSURL>);
+        // SAFETY: the functions have the signatures that their type strings say
+        // (`NSApplicationTerminateReply` is an NSUInteger); they are added, never replaced. The
+        // delegate is set again (it is the same one) for AppKit to see what it answers now.
         unsafe {
-            let imp: Imp = std::mem::transmute::<unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> usize, Imp>(should_terminate);
-            let added = class_addMethod(class.cast_mut(), sel!(applicationShouldTerminate:), imp, c"Q@:@".as_ptr());
-            if !added.as_bool() {
-                log::warn!("winit's delegate answers applicationShouldTerminate itself");
+            let methods: [(Sel, Imp, &CStr); 3] = [
+                (sel!(applicationShouldTerminate:), std::mem::transmute::<One<usize>, Imp>(should_terminate), c"Q@:@"),
+                (sel!(application:openURLs:), std::mem::transmute::<Two, Imp>(open_urls), c"v@:@@"),
+                (sel!(applicationDockMenu:), std::mem::transmute::<One<*mut AnyObject>, Imp>(dock_menu), c"@@:@"),
+            ];
+            for (name, imp, types) in methods {
+                if !class_addMethod(class.cast_mut(), name, imp, types.as_ptr()).as_bool() {
+                    log::warn!("winit's delegate answers {name:?} itself");
+                }
             }
+            let _: () = msg_send![&app, setDelegate: &*delegate];
         }
     }
 }

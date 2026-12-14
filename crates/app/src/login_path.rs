@@ -22,6 +22,22 @@ pub fn adopt() {
         }
         None => log::warn!("couldn't read PATH from the login shell"),
     }
+}
+
+/// Whether launchd started it: opened from the Finder or the Dock (or with `open`).
+pub fn from_finder() -> bool {
+    #[cfg(target_os = "macos")]
+    // SAFETY: takes nothing and can't fail.
+    return unsafe { libc::getppid() } == 1;
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+/// From `/`, where the Finder starts apps, to the home folder.
+pub fn go_home() {
+    if !cfg!(unix) || std::io::stdin().is_terminal() {
+        return;
+    }
     if std::env::current_dir().is_ok_and(|d| d == std::path::Path::new("/")) {
         if let Some(home) = std::env::var_os("HOME") {
             let _ = std::env::set_current_dir(home);

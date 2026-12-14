@@ -7,6 +7,8 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use serde::{Deserialize, Serialize};
+
 use crate::agent_status::AgentState;
 
 /// A window's number: never used again.
@@ -16,22 +18,63 @@ pub type No = u64;
 pub const SIZE: [f32; 2] = [1100.0, 720.0];
 
 /// A window to open.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Request {
     pub folder: PathBuf,
     pub nvim: String,
     pub nvim_args: Vec<String>,
+    /// Neovim was given files or options: the window is for those, and not *the* window of its
+    /// folder (it has no session either).
+    pub with_args: bool,
     pub font_size: Option<f32>,
     pub size: [f32; 2],
     pub pos: Option<[f32; 2]>,
+    /// The environment of what runs in it, when it came from another `eshvi` (`join.rs`);
+    /// `None`: this process's.
+    pub env: Option<Vec<(String, String)>>,
+}
+
+/// Where a window is, as the others see it.
+pub enum On<'a> {
+    Folder(&'a Path),
+    /// On some files; the folder is where Neovim runs.
+    Files(&'a Path),
+    /// No Neovim (it only says something).
+    Nothing,
+}
+
+/// Something for a window to do.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Task {
+    OpenFile(PathBuf),
+    /// Ask for a folder, as New Window does.
+    NewWindow,
 }
 
 impl Request {
+    /// A variable of the environment of what runs in the window.
+    pub fn var(&self, name: &str) -> Option<String> {
+        match &self.env {
+            Some(env) => env.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone()),
+            None => std::env::var(name).ok(),
+        }
+    }
+
+
     /// A window on a folder that was asked for by name. Neovim is told so
     /// (`g:eshvi_folder_given`): the home folder, given, isn't "started from the Dock", which
     /// restores the latest session of any folder.
     pub fn on_folder(self, folder: PathBuf) -> Self {
-        Self { folder, nvim_args: vec!["--cmd".into(), "let g:eshvi_folder_given = 1".into()], ..self }
+        // (One name for a folder, whatever link led there: an open one is found by it.)
+        let folder = folder.canonicalize().unwrap_or(folder);
+        Self { folder, nvim_args: vec!["--cmd".into(), "let g:eshvi_folder_given = 1".into()], with_args: false, ..self }
+    }
+
+    /// A window for `files`.
+    pub fn on_files(self, files: &[PathBuf]) -> Self {
+        let folder = files.first().and_then(|f| f.parent()).map_or(self.folder, Path::to_path_buf);
+        let nvim_args = files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
+        Self { folder, nvim_args, with_args: true, ..self }
     }
 }
 
@@ -56,6 +99,10 @@ struct Open {
     no: No,
     ctx: egui::Context,
     folder: PathBuf,
+    /// It is the window of that folder.
+    of_folder: bool,
+    has_neovim: bool,
+    tasks: Vec<Task>,
     busy: Busy,
     /// A buffer has unsaved changes.
     unsaved: bool,
@@ -82,7 +129,27 @@ struct Windows {
     quit_wanted: bool,
 }
 
+impl Open {
+    /// Bring it forward.
+    fn show(&self) {
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        self.ctx.request_repaint();
+    }
+}
+
 impl Windows {
+    /// The window of the folder that is asked for, if it is open.
+    fn of_folder(&self, request: &Request) -> Option<&Open> {
+        self.open.iter().find(|w| !request.with_args && w.of_folder && w.folder == request.folder)
+    }
+
+    /// The window that had the keyboard last and has a Neovim.
+    fn front_neovim(&self) -> Option<No> {
+        let front = self.front.and_then(|no| self.get(no)).filter(|w| w.has_neovim);
+        front.or_else(|| self.open.iter().rev().find(|w| w.has_neovim)).map(|w| w.no)
+    }
+
     fn get(&self, no: No) -> Option<&Open> {
         self.open.iter().find(|w| w.no == no)
     }
@@ -122,11 +189,25 @@ impl Windows {
 pub struct Shared(Rc<RefCell<Windows>>);
 
 impl Shared {
-    pub fn add(&self, ctx: &egui::Context, folder: &Path) -> Seat {
+    pub fn add(&self, ctx: &egui::Context, on: On) -> Seat {
+        let (folder, of_folder, has_neovim) = match on {
+            On::Folder(f) => (f, true, true),
+            On::Files(f) => (f, false, true),
+            On::Nothing => (Path::new(""), false, false),
+        };
         let mut w = self.0.borrow_mut();
         w.last += 1;
         let no = w.last;
-        w.open.push(Open { no, ctx: ctx.clone(), folder: folder.to_path_buf(), busy: Busy::default(), unsaved: false });
+        w.open.push(Open {
+            no,
+            ctx: ctx.clone(),
+            folder: folder.to_path_buf(),
+            of_folder,
+            has_neovim,
+            tasks: Vec::new(),
+            busy: Busy::default(),
+            unsaved: false,
+        });
         w.front = Some(no);
         Seat { no, shared: self.clone() }
     }
@@ -149,6 +230,49 @@ impl Shared {
         self.0.borrow_mut().spares = n;
     }
 
+    /// Bring forward the window of the folder that is asked for; `false`: it isn't open.
+    pub fn show_folder(&self, request: &Request) -> bool {
+        let w = self.0.borrow();
+        let there = w.of_folder(request);
+        there.inspect(|w| w.show()).is_some()
+    }
+
+    /// Bring the front window forward.
+    pub fn show_front(&self) {
+        let w = self.0.borrow();
+        if let Some(front) = w.front.and_then(|no| w.get(no)) {
+            front.show();
+        }
+    }
+
+    /// Have a window do something, and bring it forward: a file goes to the window whose folder
+    /// it is in (the innermost), anything else to the front one. `false`: there is none.
+    pub fn give(&self, task: Task) -> bool {
+        let mut w = self.0.borrow_mut();
+        let home = match &task {
+            Task::OpenFile(file) => {
+                let around = w.open.iter().filter(|w| w.of_folder && file.starts_with(&w.folder));
+                around.max_by_key(|w| w.folder.components().count()).map(|w| w.no)
+            }
+            Task::NewWindow => None,
+        };
+        let Some(no) = home.or_else(|| w.front_neovim()) else { return false };
+        let Some(open) = w.open.iter_mut().find(|w| w.no == no) else { return false };
+        open.tasks.push(task);
+        open.show();
+        true
+    }
+
+    /// Where to put a window that isn't asked for in another: offset from the front one, so it
+    /// doesn't land exactly on top.
+    pub fn beside_front(&self) -> Option<[f32; 2]> {
+        let ctx = {
+            let w = self.0.borrow();
+            w.front.and_then(|no| w.get(no))?.ctx.clone()
+        };
+        beside(&ctx)
+    }
+
     /// Whether quitting now would lose something: what the windows ask about.
     pub fn would_lose(&self) -> bool {
         self.0.borrow().open.iter().any(|w| {
@@ -165,6 +289,11 @@ impl Shared {
             front.ctx.request_repaint();
         }
     }
+}
+
+/// A place for another window beside `ctx`'s.
+pub fn beside(ctx: &egui::Context) -> Option<[f32; 2]> {
+    ctx.input(|i| i.viewport().outer_rect).map(|r| [r.min.x + 40.0, r.min.y + 40.0])
 }
 
 /// A window's place in the record.
@@ -212,18 +341,21 @@ impl Seat {
 
     /// Open a window, or bring forward the one that is on that folder already.
     pub fn open(&self, request: Request) -> Result<(), String> {
-        let mut w = self.shared.0.borrow_mut();
-        if let Some(there) = w.open.iter().find(|w| w.folder == request.folder) {
-            there.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            there.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            there.ctx.request_repaint();
+        if self.shared.show_folder(&request) {
             return Ok(());
         }
+        let mut w = self.shared.0.borrow_mut();
         if w.spares <= w.wanted.len() {
             return Err("New Window: too many windows were opened since Eshvi started; quit and start it again".into());
         }
         w.wanted.push(request);
         Ok(())
+    }
+
+    /// What this window was given to do since the last call.
+    pub fn take_tasks(&self) -> Vec<Task> {
+        let mut w = self.shared.0.borrow_mut();
+        w.open.iter_mut().find(|w| w.no == self.no).map(|w| std::mem::take(&mut w.tasks)).unwrap_or_default()
     }
 
     /// What quitting would end in all windows: this one's `own`, and the others' with their
@@ -293,13 +425,13 @@ mod tests {
     use super::*;
 
     fn request(folder: &str) -> Request {
-        Request { folder: folder.into(), nvim: "nvim".into(), nvim_args: vec![], font_size: None, size: [800.0, 600.0], pos: None }
+        Request { folder: folder.into(), nvim: "nvim".into(), nvim_args: vec![], with_args: false, font_size: None, size: [800.0, 600.0], pos: None, env: None }
     }
 
     fn three() -> (Shared, Seat, Seat, Seat) {
         let shared = Shared::default();
         shared.set_spares(2);
-        let add = |folder: &str| shared.add(&egui::Context::default(), Path::new(folder));
+        let add = |folder: &str| shared.add(&egui::Context::default(), On::Folder(Path::new(folder)));
         let (a, b, c) = (add("/a"), add("/b"), add("/c"));
         (shared, a, b, c)
     }
@@ -319,6 +451,45 @@ mod tests {
         a.open(request("/e")).unwrap();
         a.open(request("/f")).unwrap();
         assert!(a.open(request("/g")).is_err(), "no more spares");
+    }
+
+    #[test]
+    fn a_window_on_files_is_not_its_folders() {
+        let shared = Shared::default();
+        let _files = shared.add(&egui::Context::default(), On::Files(Path::new("/a")));
+        assert!(!shared.show_folder(&request("/a")));
+        let _folder = shared.add(&egui::Context::default(), On::Folder(Path::new("/a")));
+        assert!(shared.show_folder(&request("/a")));
+        let files = request("/a").on_files(&["/a/b c.txt".into(), "/a/d".into()]);
+        assert_eq!((files.folder.as_path(), &files.nvim_args[..]), (Path::new("/a"), &["/a/b c.txt".to_owned(), "/a/d".to_owned()][..]));
+        assert!(!shared.show_folder(&files), "files get a window of their own");
+    }
+
+    #[test]
+    fn a_file_goes_to_the_window_of_its_folder_else_the_front_one() {
+        let (shared, a, b, c) = three();
+        let inner = shared.add(&egui::Context::default(), On::Folder(Path::new("/a/src")));
+        let trouble = shared.add(&egui::Context::default(), On::Nothing);
+        let file = |f: &str| Task::OpenFile(f.into());
+        for f in ["/a/x", "/a/src/y", "/ab/z"] {
+            assert!(shared.give(file(f)));
+        }
+        b.focused();
+        assert!(shared.give(file("/other")) && shared.give(Task::NewWindow));
+        assert_eq!(a.take_tasks(), [file("/a/x")]);
+        assert_eq!(inner.take_tasks(), [file("/a/src/y"), file("/ab/z")], "its own, and as the last with a Neovim");
+        assert_eq!(b.take_tasks(), [file("/other"), Task::NewWindow]);
+        assert!(b.take_tasks().is_empty() && c.take_tasks().is_empty() && trouble.take_tasks().is_empty());
+        drop((a, b, c, inner));
+        assert!(!shared.give(Task::NewWindow), "no window with a Neovim");
+    }
+
+    #[test]
+    fn a_window_has_the_environment_it_came_with() {
+        let own = Request { env: Some(vec![("A".into(), "1".into())]), ..request("/a") };
+        assert_eq!((own.var("A").as_deref(), own.var("PATH")), (Some("1"), None));
+        assert_eq!(request("/a").var("PATH"), std::env::var("PATH").ok());
+        assert_eq!(own.clone().on_folder("/b".into()).env, own.env, "a window opened from it too");
     }
 
     #[test]

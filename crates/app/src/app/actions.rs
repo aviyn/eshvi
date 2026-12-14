@@ -105,7 +105,7 @@ impl VimApp {
     }
 
     /// Show an open or save dialog on the window (one at a time); `poll_dialog` has the answer.
-    fn ask_path(&mut self, ctx: &egui::Context, purpose: Purpose) {
+    pub(super) fn ask_path(&mut self, ctx: &egui::Context, purpose: Purpose) {
         if self.dialog.is_some() {
             return;
         }
@@ -134,8 +134,7 @@ impl VimApp {
                 self.bridge.send(UiCommand::Lua { code: "return Eshvi.save_as(...)".into(), args: vec![RpcValue::from(path.to_string_lossy().as_ref())] });
             }
             Purpose::NewWindow => {
-                // Offset from this window, so it doesn't land exactly on top.
-                let pos = ctx.input(|i| i.viewport().outer_rect).map(|r| [r.min.x + 40.0, r.min.y + 40.0]);
+                let pos = crate::open_windows::beside(ctx);
                 let request = crate::open_windows::Request { size: crate::open_windows::SIZE, pos, ..self.request.clone() };
                 if let Err(e) = self.seat.open(request.on_folder(path)) {
                     self.editor.push_message("emsg", &e);

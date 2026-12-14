@@ -377,6 +377,12 @@ impl Blink {
 /// second close request counts as "it doesn't answer".
 const QUIT_PATIENCE: Duration = Duration::from_secs(2);
 
+/// Claude Code's lock folder for a window that brought its own environment.
+fn claude_ide_dir(request: &crate::open_windows::Request) -> std::path::PathBuf {
+    let var = |name| request.var(name).filter(|v| !v.is_empty()).map(std::path::PathBuf::from);
+    var("CLAUDE_CONFIG_DIR").unwrap_or_else(|| var("HOME").unwrap_or_default().join(".claude")).join("ide")
+}
+
 /// Closing the window asks Neovim to quit (`confirm qa`), which a Neovim
 /// that hangs (a plugin looping, a command that never ends) never does.
 /// Asked again with nothing heard from it since, the window says so; asked
@@ -481,12 +487,13 @@ impl VimApp {
         let menu_enabled = config.menu.enabled && cfg!(target_os = "macos");
         let (appname, native_completion) = nvim_bridge::appname_for(
             config.neovim.config == crate::config::NeovimConfigKind::Shared,
-            std::env::var("NVIM_APPNAME").ok().as_deref(),
+            opts.request.var("NVIM_APPNAME").as_deref(),
         );
         let pending_start = Some(SpawnOptions {
             nvim: opts.request.nvim.clone(),
             args: opts.request.nvim_args.clone(),
             cwd: Some(opts.request.folder.clone()),
+            env: opts.request.env.clone(),
             width: 0,
             height: 0,
             sidebar_filetypes,
@@ -500,7 +507,8 @@ impl VimApp {
             agent: config.agent.enabled.then(|| nvim_bridge::AgentOptions {
                 command: config.agent.command.clone(),
                 commands: config.agent.commands.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-                ide_dir: None,
+                // (Where this window's Claude looks, should it have been given another place.)
+                ide_dir: opts.request.env.as_ref().map(|_| claude_ide_dir(&opts.request)),
             }),
             native_tabs: config.layout.native_tabs,
             appname,
@@ -784,6 +792,15 @@ impl VimApp {
             busy.terminals.clear();
         }
         self.seat.report(folder, busy, self.unsaved);
+        for task in self.seat.take_tasks() {
+            match task {
+                crate::open_windows::Task::OpenFile(path) => {
+                    self.bridge.send(UiCommand::OpenFile { path, split: false });
+                    self.set_focus(Focus::Editor);
+                }
+                crate::open_windows::Task::NewWindow => self.ask_path(ctx, crate::file_dialog::Purpose::NewWindow),
+            }
+        }
         if self.seat.take_quit_wanted() {
             self.request_quit(ctx, true);
         }

@@ -193,6 +193,8 @@ pub struct SpawnOptions {
     pub args: Vec<String>,
     /// Where Neovim starts; `None`: in this process's folder.
     pub cwd: Option<std::path::PathBuf>,
+    /// All of its environment; `None`: this process's.
+    pub env: Option<Vec<(String, String)>>,
     pub width: usize,
     pub height: usize,
     /// Filetypes whose windows are reported with `gui_sidebar`.
@@ -299,6 +301,7 @@ impl Default for SpawnOptions {
             nvim: "nvim".into(),
             args: vec![],
             cwd: None,
+            env: None,
             width: 80,
             height: 24,
             sidebar_filetypes: vec![],
@@ -567,6 +570,9 @@ async fn run(
     cmd.arg("--embed");
     if let Some(dir) = &opts.cwd {
         cmd.current_dir(dir);
+    }
+    if let Some(env) = &opts.env {
+        cmd.env_clear().envs(env.iter().map(|(k, v)| (k, v)));
     }
     // snacks.image draws with the kitty graphics protocol's unicode
     // placeholders, which the GUI renders (see `ui_send`); this is its own

@@ -1094,6 +1094,7 @@ impl VimApp {
         };
         let mut opts = term::SpawnOptions::new(argv, size);
         opts.cwd = cwd;
+        opts.base_env = self.request.env.clone();
         opts.env = env;
         opts.before = before;
         opts.scrollback = self.config.terminal.scrollback;

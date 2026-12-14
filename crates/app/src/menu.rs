@@ -93,7 +93,7 @@ impl ItemState {
 }
 
 #[cfg(target_os = "macos")]
-pub use native::MenuBar;
+pub use native::{dock_menu, MenuBar};
 
 /// No native menu bar elsewhere (yet).
 #[cfg(not(target_os = "macos"))]
@@ -149,10 +149,36 @@ mod native {
         id.strip_prefix("eshvi-")?.split('-').next()?.parse().ok()
     }
 
+    const DOCK_NEW: &str = "dock-new-window";
+    static DOCK: std::sync::OnceLock<crate::join::Door> = std::sync::OnceLock::new();
+
+    /// The menu of Eshvi's icon in the Dock, above what macOS puts there (the windows, Quit):
+    /// an `NSMenu`, kept for good. What is chosen goes to `door`.
+    pub fn dock_menu(door: &crate::join::Door) -> *mut std::ffi::c_void {
+        use muda::ContextMenu;
+        thread_local!(static MENU: std::cell::OnceCell<Submenu> = const { std::cell::OnceCell::new() });
+        let _ = DOCK.set(door.clone());
+        listen();
+        MENU.with(|menu| {
+            let menu = menu.get_or_init(|| {
+                let menu = Submenu::new("Dock", true);
+                let _ = menu.append(&MenuItem::with_id(DOCK_NEW, "New Window…", true, None));
+                menu
+            });
+            menu.ns_menu()
+        })
+    }
+
     fn listen() {
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
             MenuEvent::set_event_handler(Some(|e: MenuEvent| {
+                if e.id.0 == DOCK_NEW {
+                    if let Some(door) = DOCK.get() {
+                        door.ask(crate::join::Asked::NewWindow);
+                    }
+                    return;
+                }
                 let routes = ROUTES.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some((_, tx, ctx)) = routes.iter().find(|(w, ..)| window_of(&e.id.0) == Some(*w)) {
                     let _ = tx.send(e);
