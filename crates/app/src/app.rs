@@ -55,10 +55,7 @@ use tabs::{digits_middle, problems_filter_id, truncate_chars};
 pub const DEFAULT_FONT_SIZE: f32 = 13.0;
 
 pub struct Options {
-    pub nvim: String,
-    pub nvim_args: Vec<String>,
-    /// `--font-size`; overrides the config file's size.
-    pub font_size: Option<f32>,
+    pub request: crate::open_windows::Request,
     pub config: Config,
     /// Why the config file was ignored, if it was (`config::load`).
     pub config_error: Option<String>,
@@ -105,8 +102,15 @@ pub struct VimApp {
     old_folders_note: Option<String>,
     /// Closing the window while Neovim doesn't answer.
     close_ask: CloseAsk,
-    /// The question of the quit dialog while it is up (`quit_confirm::warning`).
-    quit_question: Option<String>,
+    /// The question of the quit dialog while it is up (`quit_confirm::warning`), and whether
+    /// it is about all windows.
+    quit_question: Option<(String, bool)>,
+    /// While all windows are closed one by one: this one's turn, as last seen, and since when.
+    quit_turn: Option<(u32, Instant)>,
+    /// Some buffer has unsaved changes.
+    unsaved: bool,
+    /// The open or save dialog that is up.
+    dialog: Option<crate::file_dialog::FileDialog>,
     pending_start: Option<SpawnOptions>,
     /// Why Neovim didn't start, or how it ended when it didn't quit, shown
     /// in the window instead of the grid.
@@ -140,6 +144,8 @@ pub struct VimApp {
     term_bars: Vec<crate::scrollbar::Target>,
     /// Sizes asked for external windows' grids (grid, cols, rows).
     external_resized: Vec<(u64, usize, usize)>,
+    /// Where they were drawn: the mouse there is theirs, not the text's behind them.
+    external_rects: Vec<Rect>,
     /// What the agents changed, and the Changes popup.
     changes: crate::changes::Changes,
     /// Last frame's click targets.
@@ -246,14 +252,14 @@ pub struct VimApp {
     /// A press the GUI took (opening or closing that menu): its release
     /// isn't Neovim's.
     swallow_release: Option<egui::PointerButton>,
-    /// The settings in effect, the config file's time, when it was last
-    /// looked at (`None`: look now), and `--font-size`.
+    /// The settings in effect, the config file's time, and when it was last
+    /// looked at (`None`: look now).
     config: Config,
     config_modified: Option<std::time::SystemTime>,
     config_checked: Option<Instant>,
-    cli_font_size: Option<f32>,
-    /// `--nvim`, for a new window.
-    cli_nvim: String,
+    /// What this window was opened with: its folder, `--nvim`, `--font-size`.
+    request: crate::open_windows::Request,
+    os_window: Option<Arc<winit::window::Window>>,
     /// `[terminal] problems_font = "ui"`: the Problems tab in the sidebar's
     /// proportional font.
     problems_proportional: bool,
@@ -303,6 +309,8 @@ pub struct VimApp {
     bottom: bottom_panel::BottomPanel,
     /// The agent panel (`[agent]`).
     agents: agent_panel::NativeAgents,
+    /// Its place among the open windows. (Last: given up once the rest is gone.)
+    seat: crate::open_windows::Seat,
 }
 
 /// The click targets the last frame's painting made, so the input that comes before the next
@@ -428,7 +436,7 @@ struct Drag {
 }
 
 impl VimApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, opts: Options) -> anyhow::Result<Self> {
+    pub fn new(cc: &eframe::CreationContext<'_>, opts: Options, seat: crate::open_windows::Seat) -> Self {
         let ctx = cc.egui_ctx.clone();
         let config = opts.config;
         crate::web_images::set_enabled(config.preview.web_images);
@@ -443,7 +451,7 @@ impl VimApp {
             .as_deref()
             .and_then(|f| FontSpec::parse_guifont(f, DEFAULT_FONT_SIZE))
             .unwrap_or(FontSpec::default_with_size(DEFAULT_FONT_SIZE));
-        if let Some(size) = opts.font_size {
+        if let Some(size) = opts.request.font_size {
             config_font.size = size;
         }
         let ui_font = config.ui_font.as_deref().and_then(|f| FontSpec::parse_guifont(f, config_font.size - 1.0));
@@ -475,10 +483,10 @@ impl VimApp {
             config.neovim.config == crate::config::NeovimConfigKind::Shared,
             std::env::var("NVIM_APPNAME").ok().as_deref(),
         );
-        let cli_nvim = opts.nvim.clone();
         let pending_start = Some(SpawnOptions {
-            nvim: opts.nvim,
-            args: opts.nvim_args,
+            nvim: opts.request.nvim.clone(),
+            args: opts.request.nvim_args.clone(),
+            cwd: Some(opts.request.folder.clone()),
             width: 0,
             height: 0,
             sidebar_filetypes,
@@ -532,6 +540,9 @@ impl VimApp {
             old_folders_note: crate::config::old_folders_note(),
             close_ask: CloseAsk::default(),
             quit_question: None,
+            quit_turn: None,
+            unsaved: false,
+            dialog: None,
             pending_start,
             start_error: None,
             grid_fonts,
@@ -567,6 +578,7 @@ impl VimApp {
             scrollbars: crate::scrollbar::Scrollbars::new(config.scrollbar.unwrap_or_default()),
             term_bars: Vec::new(),
             external_resized: Vec::new(),
+            external_rects: Vec::new(),
             agent_font,
             terminal_font,
             sidebar_wins: HashSet::new(),
@@ -608,15 +620,16 @@ impl VimApp {
             lsp_progress: None,
             tty_progress: None,
             panel_enabled: config.terminal.enabled,
-            menu_bar: menu_enabled.then(|| crate::menu::MenuBar::new(&cc.egui_ctx)),
+            menu_bar: menu_enabled.then(|| crate::menu::MenuBar::new(&cc.egui_ctx, seat.no())),
             popup_menu: None,
             popup_open: None,
             preview: Default::default(),
             swallow_release: None,
             config_modified: crate::config::modified(),
             config_checked: Some(Instant::now()),
-            cli_font_size: opts.font_size,
-            cli_nvim,
+            request: opts.request.clone(),
+            os_window: cc.winit_window().cloned(),
+            seat,
             problems_proportional: config.terminal.problems_font == crate::config::ListFont::Ui,
             sent_root: None,
             session_sync: Default::default(),
@@ -637,9 +650,9 @@ impl VimApp {
                 e.outline_enabled = config.outline.enabled;
                 e.outline_follow = config.outline.follow_cursor;
                 e.outline().sort = config.outline.sort;
-                // The workspace is the launch directory; Neovim reports
+                // The workspace is the window's folder; Neovim reports
                 // explicit `:cd`s later.
-                let root = std::env::current_dir().ok().and_then(|d| explorer_view::initial_root(&d));
+                let root = explorer_view::initial_root(&opts.request.folder);
                 if let (true, Some(root)) = (config.explorer.enabled, root) {
                     e.set_root(root, &ctx);
                 }
@@ -667,7 +680,7 @@ impl VimApp {
         };
         // (Queued until Neovim is up.)
         app.send_outline_config();
-        Ok(app)
+        app
     }
 
     /// Take the editor back from the bridge, where it waits between frames
@@ -681,23 +694,45 @@ impl VimApp {
         applied
     }
 
-    /// Ask Neovim to quit, so unsaved changes prompt (closing the window,
-    /// Quit in the menu). One that doesn't answer is said so the second time
-    /// and left behind the third (`CloseAsk`).
-    pub(super) fn request_quit(&mut self, ctx: &egui::Context) {
+    /// Close the window, or with `all` every window (Quit): asks first when something runs in
+    /// it, then Neovim asks about unsaved changes.
+    pub(super) fn request_quit(&mut self, ctx: &egui::Context, all: bool) {
+        if all && self.seat.is_quitting() {
+            // ⌘Q again while a window holds the rest up: that one is asked again.
+            self.seat.quit_all();
+            return;
+        }
         // Working agents (and, if asked, running terminals) end with the window: ask first.
         // Asked again with the dialog up (a second ⌘Q, the window's close button), it is Quit.
         if self.quit_question.take().is_none() {
-            if let Some(question) = self.quit_warning() {
-                self.quit_question = Some(question);
+            let busy = if all { self.seat.all_busy(self.busy()) } else { self.busy() };
+            let verb = if all || self.seat.alone() { "Quit" } else { "Close" };
+            let question = crate::quit_confirm::warning(&busy, self.config.agent.confirm_quit, self.config.terminal.confirm_quit, verb);
+            if let Some(question) = question {
+                self.quit_question = Some((question, all));
                 ctx.request_repaint();
                 return;
             }
         }
+        if all && !self.seat.alone() {
+            self.seat.quit_all();
+        } else {
+            self.ask_neovim_to_quit(ctx);
+        }
+    }
+
+    /// Ask Neovim to quit, so unsaved changes prompt. One that doesn't answer is said so the
+    /// second time and left behind the third (`CloseAsk`).
+    fn ask_neovim_to_quit(&mut self, ctx: &egui::Context) {
+        if self.exited {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
         match self.close_ask.request(Instant::now()) {
             CloseStep::Ask => {
                 self.flush_session(ctx);
-                self.bridge.send(UiCommand::Command("confirm qa".into()));
+                // (When that is cancelled it says `quit_stopped`: the other windows then stay too.)
+                self.bridge.send(UiCommand::Lua { code: nvim_bridge::QUIT.into(), args: vec![] });
             }
             CloseStep::Warn => self.editor.push_message(
                 "wmsg",
@@ -712,31 +747,76 @@ impl VimApp {
         }
     }
 
-    /// What quitting would end, as a question; `None` when nothing counts.
-    fn quit_warning(&self) -> Option<String> {
-        let agents: Vec<(String, crate::agent_status::AgentState)> = self
-            .agents
-            .data
-            .values()
-            .filter(|t| !t.exited)
-            .map(|t| (t.shown_title().to_owned(), t.activity.state))
-            .collect();
-        let terminals: Vec<String> = self
+    /// What would end with this window.
+    fn busy(&self) -> crate::open_windows::Busy {
+        let agents = self.agents.data.values().filter(|t| !t.exited).map(|t| (t.shown_title().to_owned(), t.activity.state)).collect();
+        let terminals = self
             .bottom
             .tabs
             .tabs
             .iter()
             .filter(|t| !t.exited)
             .filter_map(|t| t.foreground.clone())
+            .map(|name| crate::open_windows::Program { name, folder: None })
             .collect();
-        let busy = crate::quit_confirm::Busy { agents: &agents, terminals: &terminals };
-        crate::quit_confirm::warning(&busy, self.config.agent.confirm_quit, self.config.terminal.confirm_quit)
+        crate::open_windows::Busy { agents, terminals }
+    }
+
+    /// Keep up with the other windows: the menu bar is the front one's, and quitting closes
+    /// them one by one.
+    fn sync_windows(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().focused) == Some(true) && !self.seat.is_front() {
+            self.seat.focused();
+        }
+        if self.seat.is_front() {
+            if let Some(bar) = &mut self.menu_bar {
+                bar.keep_installed();
+            }
+        }
+        // (A tab page's own folder isn't the window's.)
+        let folder = self.explorer.root().filter(|root| !self.tab_dirs.values().any(|d| d == root));
+        // (What isn't asked about doesn't hold up macOS's quit either.)
+        let mut busy = self.busy();
+        if !self.config.agent.confirm_quit {
+            busy.agents.clear();
+        }
+        if !self.config.terminal.confirm_quit {
+            busy.terminals.clear();
+        }
+        self.seat.report(folder, busy, self.unsaved);
+        if self.seat.take_quit_wanted() {
+            self.request_quit(ctx, true);
+        }
+        let Some(asks) = self.seat.turn() else {
+            self.quit_turn = None;
+            return;
+        };
+        match self.quit_turn {
+            Some((seen, since)) if seen == asks => {
+                // Still here: it has a question. Where the user sees it, then.
+                let wait = Duration::from_millis(400);
+                if since.elapsed() < wait {
+                    ctx.request_repaint_after(wait);
+                } else if !self.seat.is_front() && !self.exited {
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    self.seat.focused();
+                }
+            }
+            _ => {
+                self.quit_turn = Some((asks, Instant::now()));
+                self.quit_question = None;
+                self.ask_neovim_to_quit(ctx);
+                ctx.request_repaint_after(Duration::from_millis(400));
+            }
+        }
     }
 
     /// The quit dialog, in the look of the explorer's and Source Control's confirmations
     /// (`style::dialog`): Enter and the button quit, Esc and Cancel go back.
     fn show_quit_confirm(&mut self, ctx: &egui::Context) {
-        let Some(question) = self.quit_question.clone() else { return };
+        let Some((question, all)) = self.quit_question.clone() else { return };
+        let verb = if all || self.seat.alone() { "Quit" } else { "Close" };
         let theme = crate::popup::PopupTheme::from_editor(&self.editor);
         let theme = &theme;
         let modal = style::dialog(ctx, egui::Id::unique("eshvi-quit-confirm"), theme, 340.0, |ui| {
@@ -746,7 +826,7 @@ impl VimApp {
             ui.add_space(10.0);
             let mut quit = None;
             ui.horizontal(|ui| {
-                if style::dialog_button(ui, theme, "Quit", true).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                if style::dialog_button(ui, theme, verb, true).clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     quit = Some(true);
                 }
                 if style::dialog_button(ui, theme, "Cancel", false).clicked() {
@@ -758,7 +838,7 @@ impl VimApp {
         match modal.inner {
             // `request_quit` takes the question down and goes on to `confirm qa`.
             Some(true) => {
-                self.request_quit(ctx);
+                self.request_quit(ctx, all);
             }
             Some(false) => self.quit_question = None,
             None if modal.should_close() => self.quit_question = None,
@@ -839,6 +919,12 @@ impl VimApp {
                 self.renderer.set_fonts(self.grid_fonts.clone(), self.linespace);
             }
         }
+    }
+
+    /// Where a terminal or an agent starts: the explorer's root, or the window's folder
+    /// when there is none (started in the home folder, or the explorer is off).
+    pub(super) fn start_folder(&self) -> std::path::PathBuf {
+        self.explorer.root().unwrap_or(&self.request.folder).to_path_buf()
     }
 
     /// The folder git status is read in: the explorer's root, or the tab page's
@@ -1062,6 +1148,7 @@ impl eframe::App for VimApp {
                     }
                 }
                 BridgeEvent::Gui(GuiEvent::DiffEdit { op, path, ok, message }) => self.diff_edit_done(&op, &path, ok, &message),
+                BridgeEvent::Gui(GuiEvent::Unsaved(unsaved)) => self.unsaved = unsaved,
                 BridgeEvent::Gui(GuiEvent::TabsModified(tabs)) => self.tabs_modified = tabs.into_iter().collect(),
                 BridgeEvent::Gui(GuiEvent::TabDirs(tabs)) => {
                     self.tab_dirs = tabs.into_iter().filter(|(_, _, own)| *own).map(|(t, dir, _)| (t, std::path::PathBuf::from(dir))).collect();
@@ -1074,7 +1161,7 @@ impl eframe::App for VimApp {
                 BridgeEvent::Gui(GuiEvent::Status(status)) => self.set_status(status),
                 BridgeEvent::Gui(GuiEvent::Menu(menus)) => {
                     if let Some(bar) = &mut self.menu_bar {
-                        bar.set_menus(&menus);
+                        bar.set_menus(&menus, self.seat.is_front());
                     }
                 }
                 BridgeEvent::Gui(GuiEvent::PopupMenu(items)) => self.popup_menu = Some((items, Instant::now())),
@@ -1162,8 +1249,10 @@ impl eframe::App for VimApp {
         // Closing the window asks Neovim to quit, so unsaved changes prompt.
         if ctx.input(|i| i.viewport().close_requested()) && !self.exited {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.request_quit(ctx);
+            self.request_quit(ctx, false);
         }
+        self.sync_windows(ctx);
+        self.poll_dialog(ctx);
 
         self.run_menu_commands(ctx);
         self.update_menu_state(ctx);
@@ -1291,7 +1380,8 @@ impl VimApp {
             self.sync_size(&ctx, rect.size() - inset - Vec2::new(0.0, panel_h));
         }
         if let Some(error) = &self.start_error {
-            let color = ui.visuals().strong_text_color();
+            // (The strong color is the selected row's here, unreadable without its background.)
+            let color = ui.visuals().text_color();
             let width = (rect.width() - 64.0).clamp(0.0, 640.0);
             let galley = painter.layout(error.clone(), egui::FontId::proportional(14.0), color, width);
             painter.galley(rect.center() - galley.size() / 2.0, galley, color);
@@ -1404,7 +1494,7 @@ impl VimApp {
             ctx.set_cursor_icon(icon);
         }
 
-        self.popup_rects.clear();
+        self.popup_rects.clone_from(&self.external_rects);
         if self.changes.popup {
             match self.hits.agent_strip {
                 Some(strip) => {
@@ -1525,7 +1615,7 @@ fn start_error_text(error: &str) -> String {
 /// What the window says when Neovim ended without quitting.
 fn crash_text(error: &str) -> String {
     format!(
-        "Neovim ended unexpectedly: {error}\n\nUnsaved changes may be in swap files: open the file again and choose Recover.\n\nClose the window to quit."
+        "Neovim ended unexpectedly: {error}\n\nUnsaved changes may be in swap files: open the file again and choose Recover.\n\nClose this window and open the folder again."
     )
 }
 

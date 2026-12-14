@@ -1,6 +1,7 @@
 //! Menu items, GUI actions and explorer commands.
 
 use super::*;
+use crate::file_dialog::{FileDialog, Purpose};
 
 impl VimApp {
     /// The native explorer as a resizable left panel; colors follow the
@@ -103,13 +104,44 @@ impl VimApp {
         }
     }
 
-    /// The folder picker, starting in the current folder.
-    fn pick_folder(&self, title: &str) -> Option<std::path::PathBuf> {
-        let mut dialog = rfd::FileDialog::new().set_title(title);
-        if let Some(dir) = self.explorer.root() {
-            dialog = dialog.set_directory(dir);
+    /// Show an open or save dialog on the window (one at a time); `poll_dialog` has the answer.
+    fn ask_path(&mut self, ctx: &egui::Context, purpose: Purpose) {
+        if self.dialog.is_some() {
+            return;
         }
-        dialog.pick_folder()
+        let root = self.explorer.root().map(std::path::Path::to_path_buf);
+        let dir = match purpose {
+            Purpose::OpenFolder | Purpose::TabFolder => root,
+            Purpose::NewWindow => root.and_then(|r| r.parent().map(std::path::Path::to_path_buf)),
+            Purpose::OpenFile | Purpose::SaveAs => {
+                self.active_file.as_ref().and_then(|f| f.parent().map(std::path::Path::to_path_buf)).or(root)
+            }
+        };
+        let name = self.active_file.as_ref().filter(|_| purpose == Purpose::SaveAs).and_then(|f| f.file_name());
+        let name = name.map(|n| n.to_string_lossy().into_owned());
+        self.dialog = Some(FileDialog::open(purpose, ctx, self.os_window.as_deref(), dir.as_deref(), name.as_deref()));
+    }
+
+    /// Act on what was chosen in the open dialog.
+    pub(super) fn poll_dialog(&mut self, ctx: &egui::Context) {
+        let Some(answer) = self.dialog.as_ref().and_then(FileDialog::poll) else { return };
+        let (Some(dialog), Some(path)) = (self.dialog.take(), answer) else { return };
+        match dialog.purpose {
+            Purpose::OpenFile => self.bridge.send(UiCommand::OpenFile { path, split: false }),
+            Purpose::OpenFolder => self.explorer_action(ctx, explorer_view::Action::SetRoot(path)),
+            Purpose::TabFolder => self.bridge.send(UiCommand::TabFolder(path)),
+            Purpose::SaveAs => {
+                self.bridge.send(UiCommand::Lua { code: "return Eshvi.save_as(...)".into(), args: vec![RpcValue::from(path.to_string_lossy().as_ref())] });
+            }
+            Purpose::NewWindow => {
+                // Offset from this window, so it doesn't land exactly on top.
+                let pos = ctx.input(|i| i.viewport().outer_rect).map(|r| [r.min.x + 40.0, r.min.y + 40.0]);
+                let request = crate::open_windows::Request { size: crate::open_windows::SIZE, pos, ..self.request.clone() };
+                if let Err(e) = self.seat.open(request.on_folder(path)) {
+                    self.editor.push_message("emsg", &e);
+                }
+            }
+        }
     }
 
     pub(super) fn explorer_action(&mut self, ctx: &egui::Context, action: explorer_view::Action) {
@@ -128,18 +160,10 @@ impl VimApp {
                 self.explorer.set_root(path.clone(), ctx);
                 self.bridge.send(UiCommand::Cd(path));
             }
-            Action::PickRoot => {
-                if let Some(path) = self.pick_folder("Open Folder") {
-                    self.explorer_action(ctx, Action::SetRoot(path));
-                }
-            }
+            Action::PickRoot => self.ask_path(ctx, Purpose::OpenFolder),
             // (The explorer follows the new tab's directory when Neovim reports it.)
             Action::OpenInNewTab(path) => self.bridge.send(UiCommand::TabFolder(path)),
-            Action::PickTabRoot => {
-                if let Some(path) = self.pick_folder("Open Folder in New Tab") {
-                    self.bridge.send(UiCommand::TabFolder(path));
-                }
-            }
+            Action::PickTabRoot => self.ask_path(ctx, Purpose::TabFolder),
             Action::Renamed { from, to } => self.bridge.send(UiCommand::Renamed { from, to }),
             Action::Deleted(path) => self.bridge.send(UiCommand::Deleted(path)),
             Action::CopyText(text) => ctx.copy_text(text),
@@ -165,7 +189,7 @@ impl VimApp {
         let Some(bar) = &mut self.menu_bar else { return };
         for command in bar.poll() {
             match command {
-                MenuCommand::Quit => self.request_quit(ctx),
+                MenuCommand::Quit => self.request_quit(ctx, true),
                 MenuCommand::Settings => self.open_settings(),
                 // Edit › Copy etc. while a GUI text field (the explorer's
                 // name field, the picker's) has the keyboard: the field gets
@@ -375,46 +399,16 @@ impl VimApp {
 
     /// What a menu item asked the GUI to do (`gui_action`).
     pub(super) fn gui_action(&mut self, ctx: &egui::Context, action: &str) {
-        let dir = self
-            .active_file
-            .as_ref()
-            .and_then(|f| f.parent().map(|p| p.to_path_buf()))
-            .or_else(|| self.explorer.root().map(|p| p.to_path_buf()));
         match action {
-            "open_file" => {
-                let mut dialog = rfd::FileDialog::new().set_title("Open");
-                if let Some(dir) = &dir {
-                    dialog = dialog.set_directory(dir);
-                }
-                if let Some(path) = dialog.pick_file() {
-                    self.bridge.send(UiCommand::OpenFile { path, split: false });
-                }
-            }
-            "open_folder" => self.explorer_action(ctx, explorer_view::Action::PickRoot),
-            "open_folder_tab" => self.explorer_action(ctx, explorer_view::Action::PickTabRoot),
-            "new_window" => {
-                let mut dialog = rfd::FileDialog::new().set_title("New Window");
-                if let Some(parent) = self.explorer.root().and_then(|r| r.parent()) {
-                    dialog = dialog.set_directory(parent);
-                }
-                if let Some(path) = dialog.pick_folder() {
-                    // Offset from this window, so it doesn't land exactly on top.
-                    let pos = ctx.input(|i| i.viewport().outer_rect).map(|r| [r.min.x + 40.0, r.min.y + 40.0]);
-                    if let Err(e) = crate::new_window::spawn(&path, &self.cli_nvim, self.cli_font_size, pos) {
-                        self.editor.push_message("emsg", &e);
-                    }
-                }
-            }
-            "save_as" => {
-                let mut dialog = rfd::FileDialog::new().set_title("Save As");
-                if let Some(dir) = &dir {
-                    dialog = dialog.set_directory(dir);
-                }
-                if let Some(name) = self.active_file.as_ref().and_then(|f| f.file_name()) {
-                    dialog = dialog.set_file_name(name.to_string_lossy());
-                }
-                if let Some(path) = dialog.save_file() {
-                    self.bridge.send(UiCommand::Lua { code: "return Eshvi.save_as(...)".into(), args: vec![RpcValue::from(path.to_string_lossy().as_ref())] });
+            "open_file" => self.ask_path(ctx, Purpose::OpenFile),
+            "open_folder" => self.ask_path(ctx, Purpose::OpenFolder),
+            "open_folder_tab" => self.ask_path(ctx, Purpose::TabFolder),
+            "new_window" => self.ask_path(ctx, Purpose::NewWindow),
+            "save_as" => self.ask_path(ctx, Purpose::SaveAs),
+            "close_window" => self.request_quit(ctx, false),
+            "quit_stopped" => {
+                if self.seat.turn().is_some() {
+                    self.seat.stop_quit();
                 }
             }
             "zoom_in" => self.set_zoom(ctx, self.zoom + 1.0),

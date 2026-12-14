@@ -26,6 +26,11 @@ local gui_state = nil
 -- Neovim got files on its command line: no automatic session, either way.
 local started_with_files = vim.fn.argc() > 0
 
+local function now()
+  local sec, usec = vim.uv.gettimeofday()
+  return sec + usec / 1e6
+end
+
 local function notify(msg, level)
   vim.notify(msg, level or vim.log.levels.INFO)
 end
@@ -344,7 +349,8 @@ local function capture(how)
     data = {
       version = 1,
       cwd = cwd(),
-      saved = os.time(),
+      -- (With the fraction: windows quit together are saved within the same second.)
+      saved = now(),
       gui = gui_state,
       previews = previews,
       geometry = geo,

@@ -206,6 +206,10 @@ pub fn poll(ctx: &Context, source: &str, colors: Colors) -> Poll {
     let Ok(mut s) = state().lock() else { return Poll::Failed("the diagram cache is broken".to_owned()) };
     let key = (source.to_owned(), colors);
     if let Some(p) = s.results.get(&key) {
+        if matches!(p, Poll::Pending) {
+            // (The thread wakes the window that asked first: another one looks again itself.)
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
         return p.clone();
     }
     if s.results.len() >= CACHE_MAX {

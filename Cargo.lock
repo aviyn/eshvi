@@ -320,6 +320,7 @@ dependencies = [
  "trash",
  "ttf-parser",
  "ureq",
+ "winit",
 ]
 
 [[package]]

@@ -1044,7 +1044,7 @@ impl VimApp {
     /// Start a terminal: the login shell in the explorer's folder. Shown (beside the
     /// shown one with `as_split`), and focused.
     fn new_terminal(&mut self, ctx: &egui::Context, as_split: bool) -> Option<u64> {
-        let cwd = self.explorer.root().map(std::path::Path::to_path_buf);
+        let cwd = Some(self.start_folder());
         let id = self.add_terminal(ctx, cwd, as_split, "".into())?;
         self.bottom.shown = true;
         self.bottom.view = View::Terminals;
@@ -1695,7 +1695,7 @@ impl VimApp {
             return Some(dir);
         }
         log::warn!("session: {saved} is gone, using the explorer's folder");
-        self.explorer.root().map(std::path::Path::to_path_buf)
+        Some(self.start_folder())
     }
 }
 

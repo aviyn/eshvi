@@ -52,6 +52,7 @@ grep-matcher.workspace = true
 notify.workspace = true
 trash.workspace = true
 rfd.workspace = true
+winit.workspace = true
 # Clipboard text for Edit › Paste into a GUI text field.
 arboard.workspace = true
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }

@@ -180,6 +180,7 @@ impl LspPopups {
             | GuiEvent::Navigate(_)
             | GuiEvent::Windows(_)
             | GuiEvent::TabsModified(_)
+            | GuiEvent::Unsaved(_)
             | GuiEvent::TabDirs(_)
             | GuiEvent::Saved(_)
             | GuiEvent::DiffSaved(_)

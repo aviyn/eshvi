@@ -2,6 +2,8 @@
 //! defaults from `menu.lua` and the user's own `:amenu` items, reported as
 //! `gui_menu`) plus the standard app and Window menu items. Built with muda.
 //!
+//! Each window has its own, and the one in front has its own installed (`MenuBar::keep_installed`).
+//!
 //! A shortcut is the text after `<Tab>` in a menu name, in macOS notation:
 //! `⌘S`, `⇧⌘S`, `⌥⌘S`, `⌃\``, `F12`, `⇧F12`.
 
@@ -99,10 +101,11 @@ pub struct MenuBar;
 
 #[cfg(not(target_os = "macos"))]
 impl MenuBar {
-    pub fn new(_ctx: &egui::Context) -> Self {
+    pub fn new(_ctx: &egui::Context, _window: u64) -> Self {
         Self
     }
-    pub fn set_menus(&mut self, _nodes: &[MenuNode]) {}
+    pub fn keep_installed(&mut self) {}
+    pub fn set_menus(&mut self, _nodes: &[MenuNode], _front: bool) {}
     pub fn update(&mut self, _state: &dyn Fn(&str) -> Option<ItemState>) {}
     pub fn poll(&mut self) -> Vec<MenuCommand> {
         Vec::new()
@@ -112,7 +115,8 @@ impl MenuBar {
 #[cfg(target_os = "macos")]
 mod native {
     use std::collections::HashMap;
-    use std::sync::mpsc;
+    use std::cell::RefCell;
+    use std::sync::{mpsc, Mutex, Once};
 
     use muda::accelerator::{Accelerator, Code, Modifiers};
     use muda::{AboutMetadata, CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
@@ -120,8 +124,7 @@ mod native {
     use super::{is_toggle, parse_shortcut, ItemState, MenuCommand, MenuNode, Shortcut};
 
     pub struct MenuBar {
-        /// Kept alive while it is the app's menu.
-        _menu: Menu,
+        window: u64,
         commands: HashMap<String, MenuCommand>,
         events: mpsc::Receiver<MenuEvent>,
         /// Neovim's menus as last built (a report of the same menus
@@ -131,6 +134,38 @@ mod native {
         live: Vec<Live>,
         /// Chosen items read while a right-click menu was open.
         later: Vec<MenuEvent>,
+    }
+
+    thread_local!(
+        /// The app's menu and its window's number: kept alive, as that window may be gone.
+        static INSTALLED: RefCell<Option<(u64, Menu)>> = const { RefCell::new(None) }
+    );
+
+    /// Where each window's chosen items go.
+    static ROUTES: Mutex<Vec<(u64, mpsc::Sender<MenuEvent>, egui::Context)>> = Mutex::new(Vec::new());
+
+    /// The window an item is of, from its id (`eshvi-<window>-<n>`).
+    fn window_of(id: &str) -> Option<u64> {
+        id.strip_prefix("eshvi-")?.split('-').next()?.parse().ok()
+    }
+
+    fn listen() {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            MenuEvent::set_event_handler(Some(|e: MenuEvent| {
+                let routes = ROUTES.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((_, tx, ctx)) = routes.iter().find(|(w, ..)| window_of(&e.id.0) == Some(*w)) {
+                    let _ = tx.send(e);
+                    ctx.request_repaint();
+                }
+            }));
+        });
+    }
+
+    impl Drop for MenuBar {
+        fn drop(&mut self) {
+            ROUTES.lock().unwrap_or_else(|e| e.into_inner()).retain(|(w, ..)| *w != self.window);
+        }
     }
 
     /// One of eshvi's items, with the state last set.
@@ -149,31 +184,46 @@ mod native {
     }
 
     impl MenuBar {
-        /// Install the menu bar (app and Window menus until Neovim reports
-        /// its menus). Wakes the UI when an item is chosen.
-        pub fn new(ctx: &egui::Context) -> Self {
+        /// The menu bar of window number `window` (app and Window menus until Neovim reports
+        /// its menus), installed. Wakes the UI when an item is chosen.
+        pub fn new(ctx: &egui::Context, window: u64) -> Self {
             let (tx, events) = mpsc::channel();
-            let ctx = ctx.clone();
-            MenuEvent::set_event_handler(Some(move |e| {
-                let _ = tx.send(e);
-                ctx.request_repaint();
-            }));
-            let b = build(&[]);
-            b.menu.init_for_nsapp();
-            Self { _menu: b.menu, commands: b.commands, events, nodes: Vec::new(), live: b.live, later: Vec::new() }
+            listen();
+            ROUTES.lock().unwrap_or_else(|e| e.into_inner()).push((window, tx, ctx.clone()));
+            let mut new = Self { window, commands: HashMap::new(), events, nodes: Vec::new(), live: Vec::new(), later: Vec::new() };
+            new.install();
+            new
         }
 
-        /// Replace the menus with Neovim's.
-        pub fn set_menus(&mut self, nodes: &[MenuNode]) {
+        /// Their window is in front: make these the app's menus unless they are.
+        pub fn keep_installed(&mut self) {
+            if INSTALLED.with(|i| i.borrow().as_ref().map(|(window, _)| *window)) != Some(self.window) {
+                self.install();
+            }
+        }
+
+        /// (Built anew each time: macOS adds items of its own to the Window menu whenever it is
+        /// made that, so one put back would have them twice.)
+        fn install(&mut self) {
+            let Builder { menu, window, help, commands, live, .. } = build(&self.nodes, self.window);
+            menu.init_for_nsapp();
+            window.set_as_windows_menu_for_nsapp();
+            if let Some(help) = &help {
+                help.set_as_help_menu_for_nsapp();
+            }
+            (self.commands, self.live) = (commands, live);
+            INSTALLED.with(|i| *i.borrow_mut() = Some((self.window, menu)));
+        }
+
+        /// Replace the menus with Neovim's: now if the window is in `front`, else once it is.
+        pub fn set_menus(&mut self, nodes: &[MenuNode], front: bool) {
             if nodes == self.nodes {
                 return;
             }
-            let b = build(nodes);
-            b.menu.init_for_nsapp();
-            self._menu = b.menu;
-            self.commands = b.commands;
-            self.live = b.live;
             self.nodes = nodes.to_vec();
+            if front {
+                self.install();
+            }
         }
 
         /// Grey out or check eshvi's items as the GUI's state says (only
@@ -249,7 +299,13 @@ mod native {
     }
 
     struct Builder {
+        /// The window's number, in the items' ids.
+        of: u64,
         menu: Menu,
+        /// The two that macOS knows apart: it lists the app's windows in one and puts its
+        /// search field in the other.
+        window: Submenu,
+        help: Option<Submenu>,
         commands: HashMap<String, MenuCommand>,
         live: Vec<Live>,
     }
@@ -263,7 +319,7 @@ mod native {
         }
 
         fn add(&mut self, command: MenuCommand) -> String {
-            let id = format!("eshvi-{}", self.commands.len());
+            let id = format!("eshvi-{}-{}", self.of, self.commands.len());
             self.commands.insert(id.clone(), command);
             id
         }
@@ -306,8 +362,9 @@ mod native {
         }
     }
 
-    fn build(nodes: &[MenuNode]) -> Builder {
-        let mut b = Builder { menu: Menu::new(), commands: HashMap::new(), live: Vec::new() };
+    fn build(nodes: &[MenuNode], of: u64) -> Builder {
+        let window = Submenu::new("Window", true);
+        let mut b = Builder { of, menu: Menu::new(), window: window.clone(), help: None, commands: HashMap::new(), live: Vec::new() };
         let menu = b.menu.clone();
         let sep = PredefinedMenuItem::separator;
 
@@ -352,7 +409,6 @@ mod native {
             }
         }
 
-        let window = Submenu::new("Window", true);
         let _ = window.append_items(&[
             &PredefinedMenuItem::minimize(None),
             &PredefinedMenuItem::maximize(Some("Zoom")),
@@ -364,15 +420,24 @@ mod native {
         }
         let _ = window.append_items(&[&sep(), &PredefinedMenuItem::bring_all_to_front(None)]);
         let _ = menu.append(&window);
-        window.set_as_windows_menu_for_nsapp();
 
         if let Some(node) = help {
             let sub = Submenu::new("Help", true);
             b.fill(&sub, node.children.as_deref().unwrap_or_default(), &["Help".to_owned()]);
             let _ = menu.append(&sub);
-            sub.set_as_help_menu_for_nsapp();
+            b.help = Some(sub);
         }
         b
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn an_item_says_whose_window_it_is_of() {
+            assert_eq!(super::window_of("eshvi-12-3"), Some(12));
+            assert_eq!(super::window_of("eshvi-1-30"), Some(1));
+            assert_eq!(super::window_of("hide"), None);
+        }
     }
 }
 

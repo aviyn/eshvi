@@ -15,13 +15,16 @@ mod doc_access;
 mod explorer;
 mod explorer_view;
 mod file_clipboard;
+mod file_dialog;
 mod focus;
 mod fonts;
 mod git;
+mod host;
 mod html;
 mod icons;
 mod images;
 mod input;
+mod launch_args;
 mod links;
 mod login_path;
 mod lsp_popups;
@@ -30,7 +33,7 @@ mod math;
 mod mermaid;
 mod menu;
 mod messages;
-mod new_window;
+mod open_windows;
 mod picker;
 mod popup;
 mod popupmenu;
@@ -55,79 +58,59 @@ fn usage() -> ! {
 }
 
 fn main() -> anyhow::Result<()> {
-    let (launch_pos, activate) = new_window::take_launch_env();
     env_logger::init();
     login_path::adopt();
 
-    let (config, config_error) = config::load();
-    let mut opts = app::Options { nvim: "nvim".into(), nvim_args: vec![], font_size: None, config, config_error };
-    let mut size = [1100.0_f32, 720.0];
+    let here = std::env::current_dir().unwrap_or_else(|_| "/".into());
+    let mut first = open_windows::Request {
+        folder: here.clone(),
+        nvim: "nvim".into(),
+        nvim_args: vec![],
+        font_size: None,
+        size: open_windows::SIZE,
+        pos: None,
+    };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--nvim" => opts.nvim = args.next().unwrap_or_else(|| usage()),
-            "--font-size" => opts.font_size = Some(args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage())),
+            "--nvim" => first.nvim = args.next().unwrap_or_else(|| usage()),
+            "--font-size" => first.font_size = Some(args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage())),
             "--geometry" => {
                 let g = args.next().unwrap_or_else(|| usage());
                 let (w, h) = g.split_once('x').unwrap_or_else(|| usage());
-                size = [w.parse().unwrap_or_else(|_| usage()), h.parse().unwrap_or_else(|_| usage())];
+                first.size = [w.parse().unwrap_or_else(|_| usage()), h.parse().unwrap_or_else(|_| usage())];
             }
             "-h" | "--help" => usage(),
             "--" => {
-                opts.nvim_args.extend(args.by_ref());
+                first.nvim_args.extend(args.by_ref());
             }
-            _ => opts.nvim_args.push(a),
+            _ => first.nvim_args.push(a),
         }
     }
 
-    // A relative `--nvim` is from where Eshvi was started: made absolute before the
-    // folder argument moves it, so it holds there and in New Window's, which start
-    // elsewhere too.
-    if let Ok(here) = std::env::current_dir() {
-        opts.nvim = new_window::absolute_program(&opts.nvim, &here);
-    }
+    // A relative `--nvim` is from where Eshvi was started: made absolute, so it holds in a
+    // window on another folder too.
+    first.nvim = launch_args::absolute_program(&first.nvim, &here);
 
-    // `eshvi <folder>`: start there, as if run from there. Neovim is told it was asked
-    // for (`g:eshvi_folder_given`): the home folder, given, isn't "started from the
-    // Dock", which restores the latest session of any folder.
-    if let Some(folder) = new_window::folder_arg(&opts.nvim_args) {
-        if std::env::set_current_dir(&folder).is_ok() {
-            opts.nvim_args = vec!["--cmd".into(), "let g:eshvi_folder_given = 1".into()];
-        }
+    // `eshvi <folder>`: the window is on that folder, as if run from there.
+    if let Some(folder) = launch_args::folder_arg(&first.nvim_args).and_then(|f| f.canonicalize().ok()) {
+        first = first.on_folder(folder);
     }
+    host::run(first)
+}
 
-    let mut viewport = egui::ViewportBuilder::default().with_title("Eshvi").with_inner_size(size);
-    if let Some(icon) = icon() {
-        viewport = viewport.with_icon(icon);
-    }
-    if let Some(pos) = launch_pos {
-        viewport = viewport.with_position(pos);
-    }
-    if opts.config.window.titlebar().is_some() {
-        // Content extends under a transparent title bar; the app paints its
-        // own thin bar there and the traffic-light buttons stay.
-        viewport = viewport.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
-    }
-    let native = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native(
-        "eshvi",
-        native,
-        Box::new(|cc| {
-            // Cmd/Ctrl +/- are for Neovim (and our own zoom), not egui's.
-            new_window::activate_if_asked(activate);
-            cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
-            // Images in Markdown previews (local files and https).
-            egui_extras::install_image_loaders(&cc.egui_ctx);
-            // (After theirs, so asked first: an `<img width>` is drawn at its size.)
-            cc.egui_ctx.add_image_loader(std::sync::Arc::new(preview::ImageSizer::default()));
-            // (Ahead of its file loader: regular files of a sane size only.)
-            cc.egui_ctx.add_bytes_loader(std::sync::Arc::new(preview::ImageFileGuard));
-            // (After the guard, so first: it takes https and `[preview] web_images` switches it.)
-            cc.egui_ctx.add_bytes_loader(std::sync::Arc::new(web_images::WebImageLoader::new()));
-            Ok(Box::new(app::VimApp::new(cc, opts)?))
-        }),
-    )
-    .map_err(|e| anyhow::anyhow!("{e}"))
+/// What every window's egui needs before its first frame.
+fn prepare_egui(ctx: &egui::Context) {
+    // Cmd/Ctrl +/- are for Neovim (and our own zoom), not egui's.
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
+    // Images in Markdown previews (local files and https).
+    egui_extras::install_image_loaders(ctx);
+    // (After theirs, so asked first: an `<img width>` is drawn at its size.)
+    ctx.add_image_loader(std::sync::Arc::new(preview::ImageSizer::default()));
+    // (Ahead of its file loader: regular files of a sane size only.)
+    ctx.add_bytes_loader(std::sync::Arc::new(preview::ImageFileGuard));
+    // (After the guard, so first: it takes https and `[preview] web_images` switches it.)
+    ctx.add_bytes_loader(std::sync::Arc::new(web_images::WebImageLoader::new()));
 }
 
 /// The app icon (the window's, and the Dock's when not run from a bundle):

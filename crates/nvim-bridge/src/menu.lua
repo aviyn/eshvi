@@ -120,6 +120,9 @@ local actions = {
   open_folder_tab = function()
     gui('open_folder_tab')
   end,
+  close_window = function()
+    gui('close_window')
+  end,
   new_window = function()
     gui('new_window')
   end,
@@ -292,6 +295,7 @@ local menus = {
     { 'Save Session…', '', 'save_session' },
     '-',
     { 'Close Editor', '⌘W', 'close' },
+    { 'Close Window', '⇧⌘W', 'close_window' },
   } },
   { 'Edit', 20, {
     { 'Undo', '⌘Z', 'undo' },

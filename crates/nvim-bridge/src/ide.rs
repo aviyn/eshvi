@@ -44,6 +44,22 @@ struct Inner {
     state: Mutex<State>,
 }
 
+impl Inner {
+    /// (Only while it is ours: the port may be another window's by now.)
+    fn remove_lock(&self) {
+        if std::fs::read_to_string(&self.lock).is_ok_and(|text| text.contains(&self.token)) {
+            let _ = std::fs::remove_file(&self.lock);
+        }
+    }
+}
+
+impl Drop for Inner {
+    /// (A window closed on a Neovim that hangs never gets to `shutdown`.)
+    fn drop(&mut self) {
+        self.remove_lock();
+    }
+}
+
 #[derive(Default)]
 struct State {
     clients: HashMap<u64, Client>,
@@ -122,7 +138,7 @@ impl Ide {
 
     /// Remove the lock file (Neovim exited).
     pub fn shutdown(&self) {
-        let _ = std::fs::remove_file(&self.inner.lock);
+        self.inner.remove_lock();
     }
 
     fn write_lock(&self) -> std::io::Result<()> {

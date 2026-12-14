@@ -37,7 +37,7 @@ impl VimApp {
                 };
                 let size = term::Size { cols: 80, rows: 24, cell_w: 8, cell_h: 16 };
                 let mut opts = term::SpawnOptions::new(term::shell_argv(self.config.terminal.shell.as_deref(), &self.config.terminal.shell_args), size);
-                opts.cwd = self.explorer.root().map(std::path::Path::to_path_buf);
+                opts.cwd = Some(self.start_folder());
                 opts.scrollback = self.config.terminal.scrollback;
                 opts.keys = term::keys::KeyOptions { option_as_meta: self.config.terminal.option_as_meta };
                 opts.wake = Some(wake);

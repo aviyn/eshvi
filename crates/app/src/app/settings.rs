@@ -67,7 +67,7 @@ impl VimApp {
                 .as_deref()
                 .and_then(|f| FontSpec::parse_guifont(f, DEFAULT_FONT_SIZE))
                 .unwrap_or(FontSpec::default_with_size(DEFAULT_FONT_SIZE));
-            if let Some(size) = self.cli_font_size {
+            if let Some(size) = self.request.font_size {
                 font.size = size;
             }
             self.ui_font = c.ui_font.as_deref().and_then(|f| FontSpec::parse_guifont(f, font.size - 1.0));

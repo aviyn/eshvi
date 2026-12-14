@@ -110,8 +110,8 @@ pub struct StatusFiles {
     /// Bumped by the watcher when something in the folder changed.
     generation: Arc<AtomicU64>,
     seen: u64,
-    /// The number of the next file.
-    next: u64,
+    /// The files of this window's agents.
+    mine: std::collections::HashSet<PathBuf>,
     _watcher: Option<notify::RecommendedWatcher>,
 }
 
@@ -145,7 +145,7 @@ impl StatusFiles {
         if let Err(e) = &watcher {
             log::warn!("agent status: can't watch {}: {e}", dir.display());
         }
-        Some(Self { dir, settings, generation, seen: 0, next: 0, _watcher: watcher.ok() })
+        Some(Self { dir, settings, generation, seen: 0, mine: Default::default(), _watcher: watcher.ok() })
     }
 
     /// The settings file for `--settings`.
@@ -153,20 +153,24 @@ impl StatusFiles {
         &self.settings
     }
 
-    /// The file for a new agent (this instance's: another Eshvi has its own).
+    /// The file for a new agent: no other window's, of this Eshvi or another.
     pub fn new_file(&mut self) -> PathBuf {
-        self.next += 1;
-        self.dir.join(format!("agent-{}-{}.status", std::process::id(), self.next))
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let file = self.dir.join(format!("agent-{}-{n}.status", std::process::id()));
+        self.mine.insert(file.clone());
+        file
     }
 
-    /// Whether an agent of another running Eshvi is in conversation `id`: two Claudes must not
-    /// write to one.
+    /// Whether an agent of another window, of this Eshvi or another running one, is in
+    /// conversation `id`: two Claudes must not write to one.
     pub fn open_elsewhere(&self, id: &str) -> bool {
         let Ok(entries) = std::fs::read_dir(&self.dir) else { return false };
         entries.flatten().any(|e| {
             let path = e.path();
             path.extension().is_some_and(|x| x == "session")
-                && owner(&path).is_some_and(|pid| pid != std::process::id() as i32 && alive(pid))
+                && !self.mine.contains(&path.with_extension("status"))
+                && owner(&path).is_some_and(alive)
                 && conversation(&path).is_some_and(|c| c.id == id)
         })
     }
@@ -314,9 +318,16 @@ mod tests {
         let other = dir.join(format!("agent-{}-1.session", std::os::unix::process::parent_id()));
         std::fs::write(&other, r#"{"session_id":"abc","transcript_path":"/t/abc.jsonl"}"#).unwrap();
         assert!(files.open_elsewhere("abc") && !files.open_elsewhere("abd"));
-        // This one's own don't count, nor those of one that is gone.
-        std::fs::rename(&other, dir.join(format!("agent-{}-9.session", std::process::id()))).unwrap();
+        // Another window's of this Eshvi too; this window's own don't count, nor those of an
+        // Eshvi that is gone.
+        let mut window = StatusFiles::in_dir(dir.clone(), || {}).unwrap();
+        let (theirs, mine) = (window.new_file(), files.new_file());
+        assert_ne!(theirs, mine);
+        std::fs::rename(&other, theirs.with_extension("session")).unwrap();
+        assert!(files.open_elsewhere("abc") && !window.open_elsewhere("abc"));
+        std::fs::rename(theirs.with_extension("session"), mine.with_extension("session")).unwrap();
         assert!(!files.open_elsewhere("abc"));
+        std::fs::remove_file(mine.with_extension("session")).unwrap();
         std::fs::write(dir.join("agent-4194303-1.session"), r#"{"session_id":"abc","transcript_path":"/t/abc.jsonl"}"#).unwrap();
         assert!(!files.open_elsewhere("abc"));
         std::fs::remove_dir_all(dir).unwrap();

@@ -642,6 +642,7 @@ vim.api.nvim_create_autocmd('DiagnosticChanged', {
 local last_windows = nil
 local last_tabs = nil
 local last_tab_dirs = nil
+local last_unsaved = false
 local function report_windows()
   local wins = {}
   for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
@@ -670,6 +671,16 @@ local function report_windows()
   if tkey ~= last_tabs then
     last_tabs = tkey
     vim.rpcnotify(chan, 'gui_tabs_modified', { tabs = tabs })
+  end
+  -- Whether any buffer has changes that quitting asks about (shown or not).
+  local unsaved = false
+  for _, b in ipairs(vim.fn.getbufinfo({ bufmodified = 1 })) do
+    local kind = vim.bo[b.bufnr].buftype
+    unsaved = unsaved or kind == '' or kind == 'acwrite'
+  end
+  if unsaved ~= last_unsaved then
+    last_unsaved = unsaved
+    vim.rpcnotify(chan, 'gui_unsaved', { unsaved = unsaved })
   end
   -- Each tab page's own directory (`:tcd`; empty without one: the global directory
   -- follows 'autochdir', and says nothing about the tab), for its tooltip and the

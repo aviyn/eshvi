@@ -740,7 +740,7 @@ impl VimApp {
         let status = if has_hooks(tool) { self.status_files(ctx).map(|f| (f.settings().to_path_buf(), f.new_file())) } else { None };
         let argv = term::in_shell(shell, &start_argv(tool, extra, status.as_ref().map(|(settings, _)| settings.as_path())));
         let env = agent_env(&self.agents.env, status.as_ref().map(|(_, file)| file.as_path()));
-        let cwd = cwd.or_else(|| self.explorer.root().map(std::path::Path::to_path_buf)).or_else(|| std::env::current_dir().ok());
+        let cwd = cwd.or_else(|| Some(self.start_folder()));
         // The size it will have, roughly: it is set again at the first frame.
         let (cols, rows) = match self.agents.rect {
             Some(r) => (((r.width() / 8.0) as u16).max(20), ((r.height() / 16.0) as u16).max(10)),

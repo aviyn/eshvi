@@ -3100,6 +3100,40 @@ fn a_select_is_a_picker_and_answers_once() {
 }
 
 #[test]
+fn a_cancelled_quit_says_so_only_once_it_is_answered() {
+    use nvim_bridge::gui::GuiEvent;
+    if !nvim_available() {
+        return;
+    }
+    let (bridge, mut ed) = picker_session(true, &[]);
+    wait_for(&bridge, &mut ed, "vim.v.vim_did_enter", "1");
+    bridge.send(UiCommand::Command("call setline(1, 'unsaved')".into()));
+    wait_for(&bridge, &mut ed, "vim.bo.modified", "true");
+    let stopped = |g: &GuiEvent| matches!(g, GuiEvent::Action(a) if a == "quit_stopped");
+    bridge.send(UiCommand::Lua { code: nvim_bridge::QUIT.into(), args: vec![] });
+    // The question is up: other calls are answered meanwhile, and the quit isn't over.
+    assert!(wait_gui(&bridge, &mut ed, stopped).is_none(), "stopped before the answer");
+    bridge.send(UiCommand::Input("c".into()));
+    assert!(wait_gui(&bridge, &mut ed, stopped).is_some(), "cancelled");
+    assert_eq!(ask(&bridge, &mut ed, "vim.fn.getline(1)"), "unsaved");
+    // Answered No: it quits, and says nothing.
+    bridge.send(UiCommand::Lua { code: nvim_bridge::QUIT.into(), args: vec![] });
+    std::thread::sleep(Duration::from_millis(300));
+    bridge.send(UiCommand::Input("n".into()));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let ended = loop {
+        match bridge.try_recv() {
+            Some(BridgeEvent::Exited { error }) => break error.is_none(),
+            Some(BridgeEvent::Gui(g)) if stopped(&g) => break false,
+            Some(_) => {}
+            None if Instant::now() > deadline => break false,
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    assert!(ended, "it ends, and doesn't say that it stays");
+}
+
+#[test]
 fn quitting_cancels_an_open_select_once_and_tells_the_gui() {
     use nvim_bridge::gui::GuiEvent;
     if !nvim_available() {
@@ -9277,7 +9311,7 @@ fn the_folders_session_is_saved_on_quit_and_restored_at_start_unless_there_are_f
     let json = files.iter().find(|f| f.ends_with(".json")).unwrap();
     let data = json_file(&sessions.join("auto").join(json));
     assert!(data["cwd"].as_str().unwrap().ends_with(dir.file_name().unwrap().to_str().unwrap()), "{data}");
-    assert!(data["saved"].as_i64().unwrap() > 1_700_000_000, "{data}");
+    assert!(data["saved"].as_f64().unwrap() > 1.7e9, "{data}");
 
     // Started in the folder with no files: the same windows, tabs and cursor.
     let (bridge, mut ed) = session_nvim(&sessions, &dir, &[], true);
@@ -10457,4 +10491,77 @@ fn a_loaded_session_reports_the_tab_directory_it_ends_in() {
     bridge.send(UiCommand::Command("qa!".into()));
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(sessions);
+}
+
+/// Whether our Neovim `pid` runs (one that ended and wasn't waited for counts as running).
+#[cfg(unix)]
+fn runs(pid: i32) -> bool {
+    std::process::Command::new("kill").args(["-0", &pid.to_string()]).stderr(std::process::Stdio::null()).status().unwrap().success()
+}
+
+/// Two windows of one Eshvi: each Neovim in its own folder, and dropping one window's bridge
+/// ends only its Neovim and removes only its IDE lock file.
+#[cfg(unix)]
+#[test]
+fn each_bridge_has_its_folder_and_ends_by_itself() {
+    let base = std::env::temp_dir().join(format!("eshvi-two-bridges-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let locks = base.join("ide");
+    let here = std::env::current_dir().unwrap();
+    let open = |name: &str| {
+        let folder = base.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let folder = folder.canonicalize().unwrap();
+        // (In the folder Neovim started in: by a relative name.)
+        let args = vec!["--clean".into(), "-n".into(), "-c".into(), "call writefile([getpid(), getcwd()], 'started')".into()];
+        let bridge = Bridge::spawn(
+            SpawnOptions {
+                args: plain_shell(args),
+                cwd: Some(folder.clone()),
+                agent: Some(AgentOptions {
+                    command: vec!["sh".into(), "-c".into(), "read x".into()],
+                    ide_dir: Some(locks.clone()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            Arc::new(|| {}),
+        )
+        .unwrap();
+        (bridge, folder)
+    };
+    let wait = |what: &str, limit: u64, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(limit);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let started = |folder: &std::path::Path| {
+        let read = || std::fs::read_to_string(folder.join("started")).unwrap_or_default();
+        wait("Neovim starts in its folder", 10, &|| read().lines().count() == 2);
+        let text = read();
+        let (pid, cwd) = text.trim().split_once('\n').unwrap();
+        assert_eq!(std::path::Path::new(cwd), folder);
+        pid.parse::<i32>().unwrap()
+    };
+    let locked = || std::fs::read_dir(&locks).map_or(0, |d| d.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "lock")).count());
+
+    let ((one, one_dir), (two, two_dir)) = (open("one"), open("two"));
+    let (first, second) = (started(&one_dir), started(&two_dir));
+    assert_eq!(std::env::current_dir().unwrap(), here);
+    wait("a lock file each", 10, &|| locked() == 2);
+
+    drop(one);
+    wait("the first Neovim ends", 10, &|| !runs(first));
+    wait("its lock file goes", 5, &|| locked() == 1);
+    assert!(runs(second), "the other one runs on");
+
+    // One that hangs doesn't outlive its window for long either.
+    two.send(UiCommand::Command("call writefile([], 'hangs') | lua while true do end".into()));
+    wait("the second hangs", 5, &|| two_dir.join("hangs").exists());
+    drop(two);
+    wait("the hung Neovim is killed", 20, &|| !runs(second));
+    wait("its lock file goes too", 5, &|| locked() == 0);
+    let _ = std::fs::remove_dir_all(base);
 }

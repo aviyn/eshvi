@@ -191,6 +191,8 @@ impl Drop for ExitGuard {
 pub struct SpawnOptions {
     pub nvim: String,
     pub args: Vec<String>,
+    /// Where Neovim starts; `None`: in this process's folder.
+    pub cwd: Option<std::path::PathBuf>,
     pub width: usize,
     pub height: usize,
     /// Filetypes whose windows are reported with `gui_sidebar`.
@@ -296,6 +298,7 @@ impl Default for SpawnOptions {
         Self {
             nvim: "nvim".into(),
             args: vec![],
+            cwd: None,
             width: 80,
             height: 24,
             sidebar_filetypes: vec![],
@@ -327,6 +330,9 @@ pub struct Bridge {
     events: Arc<Mutex<Inbox>>,
     /// The commands' other end, handed to the bridge thread once it starts.
     unstarted: Option<UnboundedReceiver<UiCommand>>,
+    /// Dropped with the bridge, which tells the thread that its window is gone.
+    _open: tokio::sync::oneshot::Sender<()>,
+    gone: Option<tokio::sync::oneshot::Receiver<()>>,
 }
 
 impl Default for Bridge {
@@ -340,7 +346,8 @@ impl Bridge {
     /// `start` are queued and delivered after attach.
     pub fn new() -> Self {
         let (cmd_tx, cmd_rx) = unbounded_channel();
-        Self { commands: cmd_tx, events: Default::default(), unstarted: Some(cmd_rx) }
+        let (open, gone) = tokio::sync::oneshot::channel();
+        Self { commands: cmd_tx, events: Default::default(), unstarted: Some(cmd_rx), _open: open, gone: Some(gone) }
     }
 
     pub fn is_started(&self) -> bool {
@@ -350,6 +357,7 @@ impl Bridge {
     /// Spawn Neovim on a dedicated thread. Never blocks on Neovim.
     pub fn start(&mut self, opts: SpawnOptions, waker: Waker) -> std::io::Result<()> {
         let Some(cmd_rx) = self.unstarted.take() else { return Ok(()) };
+        let gone = self.gone.take();
         let sink = Sink(self.events.clone());
         std::thread::Builder::new().name("nvim-bridge".into()).spawn(move || {
             let mut guard = ExitGuard { sink: sink.clone(), waker: waker.clone(), sent: false };
@@ -358,8 +366,25 @@ impl Bridge {
                 .enable_all()
                 .build()
                 .expect("tokio runtime");
-            let error = rt.block_on(run(opts, sink, cmd_rx, waker)).err();
+            let running = std::sync::atomic::AtomicI32::new(0);
+            let error = rt.block_on(async {
+                // (`run` sees the window go too, unless it is waiting for a Neovim that hangs.)
+                let abandoned = async {
+                    if let Some(gone) = gone {
+                        let _ = gone.await;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                };
+                tokio::select! {
+                    ended = run(opts, sink, cmd_rx, waker, &running) => ended.err(),
+                    _ = abandoned => None,
+                }
+            });
             guard.exited(error.map(|e| format!("{e:#}")));
+            // With the runtime go the pipes: a Neovim left running sees its UI gone, and ends.
+            rt.shutdown_background();
+            #[cfg(unix)]
+            see_out(running.into_inner(), NVIM_GRACE);
         })?;
         Ok(())
     }
@@ -501,11 +526,38 @@ impl Handler for NvimHandler {
     }
 }
 
+/// How long a Neovim whose window is gone may take to end by itself.
+const NVIM_GRACE: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Wait for a Neovim left behind (`pid`; 0: none), and kill it if it doesn't end: one that hangs
+/// would otherwise run on, unseen, for as long as Eshvi does.
+#[cfg(unix)]
+fn see_out(pid: i32, grace: std::time::Duration) {
+    if pid <= 0 {
+        return;
+    }
+    let deadline = std::time::Instant::now() + grace;
+    // SAFETY: our own child, by its pid: not reused before it is waited for, and a `waitpid`
+    // that says 0 says that it wasn't. (-1: tokio has waited for it.)
+    unsafe {
+        while libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) == 0 {
+            if std::time::Instant::now() >= deadline {
+                log::warn!("Neovim ({pid}) didn't end with its window: killed");
+                libc::kill(pid, libc::SIGKILL);
+                libc::waitpid(pid, std::ptr::null_mut(), 0);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
 async fn run(
     opts: SpawnOptions,
     events: Sink,
     mut commands: UnboundedReceiver<UiCommand>,
     waker: Waker,
+    running: &std::sync::atomic::AtomicI32,
 ) -> anyhow::Result<()> {
     use anyhow::Context;
 
@@ -513,6 +565,9 @@ async fn run(
     let handler = NvimHandler { ide: ide_slot.clone(), pending: Default::default(), events, waker };
     let mut cmd = Command::new(&opts.nvim);
     cmd.arg("--embed");
+    if let Some(dir) = &opts.cwd {
+        cmd.current_dir(dir);
+    }
     // snacks.image draws with the kitty graphics protocol's unicode
     // placeholders, which the GUI renders (see `ui_send`); this is its own
     // switch for terminals it doesn't detect.
@@ -532,6 +587,7 @@ async fn run(
     cmd.args(&opts.args);
     let (nvim, io, mut child) =
         new_child_cmd(&mut cmd, handler).await.with_context(|| format!("failed to start `{}`", opts.nvim))?;
+    running.store(child.id().map_or(0, |pid| pid as i32), std::sync::atomic::Ordering::Relaxed);
 
     // Our channel id lets Lua code (clipboard fallback, gui_bridge plugin)
     // talk back to the GUI. Asked before attaching, so a Neovim that is too
@@ -695,6 +751,9 @@ async fn run(
             status = child.wait() => break Some((status.ok(), None)),
         }
     };
+    if matches!(ended, Some((Some(_), _))) {
+        running.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
     // What was sent last (a `qa!`) still goes out.
     drop(lane);
     let _ = tokio::time::timeout(std::time::Duration::from_millis(500), lane_task).await;
@@ -984,6 +1043,16 @@ async fn handle_command(nvim: &Nvim, lane: &UnboundedSender<LaneCall>, cmd: UiCo
         log::warn!("rpc call failed: {e}");
     }
 }
+
+/// Lua for `UiCommand::Lua`: quit, asking about unsaved changes. When Neovim stays (cancelled,
+/// or it can't quit), it says `quit_stopped` (a `GuiEvent::Action`). One piece of code, since a
+/// call sent after it would run while the question is up.
+pub const QUIT: &str = "\
+local ok, err = pcall(vim.cmd, 'confirm qa')
+vim.rpcnotify(vim.g.gui_bridge_chan, 'gui_action', 'quit_stopped')
+if not ok then
+  vim.api.nvim_echo({ { tostring(err) } }, true, { err = true })
+end";
 
 /// A call for the lane.
 struct LaneCall {

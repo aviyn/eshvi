@@ -112,6 +112,8 @@ pub enum GuiEvent {
     /// The tab pages whose current window's buffer has unsaved changes (their handles):
     /// the tab strip's dots, for every tab page (Neovim's windows are the current one's).
     TabsModified(Vec<i64>),
+    /// Some buffer, shown or not, has unsaved changes.
+    Unsaved(bool),
     /// Every tab page's own directory (`:tcd`): `(handle, directory, has_local)`; the directory
     /// is empty for a tab without one.
     TabDirs(Vec<(i64, String, bool)>),
@@ -149,7 +151,7 @@ pub enum GuiEvent {
     /// are done.
     Progress(Option<Progress>),
     /// Something only the GUI can do, asked for by a menu item:
-    /// "open_file", "open_folder", "open_folder_tab", "new_window", "save_as", "zoom_in", "zoom_out",
+    /// "open_file", "open_folder", "open_folder_tab", "new_window", "close_window", "save_as", "zoom_in", "zoom_out",
     /// "zoom_reset".
     Action(String),
     /// Open the picker (`picker.lua`).
@@ -1075,6 +1077,7 @@ pub fn parse(name: &str, args: &[Value]) -> Option<GuiEvent> {
                 .collect(),
         ),
         "gui_tabs_modified" => GuiEvent::TabsModified(list(p, "tabs").iter().filter_map(Value::as_i64).collect()),
+        "gui_unsaved" => GuiEvent::Unsaved(get(p, "unsaved").and_then(Value::as_bool).unwrap_or(false)),
         "gui_diff_saved" => GuiEvent::DiffSaved(p.as_str().unwrap_or_default().to_owned()),
         "gui_diff_edit" => GuiEvent::DiffEdit {
             op: string(p, "op"),
