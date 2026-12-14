@@ -1528,6 +1528,13 @@ local function one_line(text, max)
   return s
 end
 
+-- What a user command (`nvim_get_commands`) says it does: its description, else what it runs.
+-- Neovim 0.12 has the description of a Lua command in `definition`, 0.13 in `desc`.
+local function about_command(info)
+  local text = info and (info.desc and info.desc ~= '' and info.desc or info.definition)
+  return text and one_line(text, 120) or ''
+end
+
 local function history_items(kind)
   local rows, seen = {}, {}
   for i = vim.fn.histnr(kind), 1, -1 do
@@ -1620,7 +1627,7 @@ function P.palette()
   for _, name in ipairs(names) do
     local info = cmds[name]
     table.insert(entries, {
-      row = { text = ':' .. name, desc = info.definition and one_line(info.definition, 120) or '', search = ':' .. name .. ' ' .. (info.definition and one_line(info.definition, 120) or '') },
+      row = { text = ':' .. name, desc = about_command(info), search = ':' .. name .. ' ' .. about_command(info) },
       run = function()
         run_user_command(name, info.nargs)
       end,
@@ -1673,7 +1680,7 @@ function P.commands()
   local rows, entries = {}, {}
   for i, name in ipairs(vim.fn.getcompletion('', 'command')) do
     local info = user[name]
-    rows[i] = { text = ':' .. name, desc = info and info.definition and one_line(info.definition, 120) or '', search = ':' .. name .. ' ' .. (info and info.definition and one_line(info.definition, 120) or '') }
+    rows[i] = { text = ':' .. name, desc = about_command(info), search = ':' .. name .. ' ' .. about_command(info) }
     entries[i] = { name = name, nargs = info and info.nargs }
   end
   open({

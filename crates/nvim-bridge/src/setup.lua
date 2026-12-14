@@ -726,8 +726,17 @@ local function report_windows()
     vim.rpcnotify(chan, 'gui_tab_dirs', { tabs = dirs })
   end
 end
-vim.api.nvim_create_autocmd({ 'BufWinEnter', 'WinNew', 'WinClosed', 'TabEnter', 'TabClosed', 'BufFilePost', 'VimEnter', 'BufModifiedSet', 'DirChanged' }, {
+vim.api.nvim_create_autocmd({ 'BufWinEnter', 'WinNew', 'WinClosed', 'TabEnter', 'TabClosed', 'BufFilePost', 'VimEnter', 'DirChanged' }, {
   group = explorer_group,
+  callback = function()
+    vim.schedule(report_windows)
+  end,
+})
+-- (Neovim 0.13 has no BufModifiedSet: there OptionSet tells of every change of 'modified'.)
+local has_modified_set = vim.fn.exists('##BufModifiedSet') == 1
+vim.api.nvim_create_autocmd(has_modified_set and 'BufModifiedSet' or 'OptionSet', {
+  group = explorer_group,
+  pattern = has_modified_set and '*' or 'modified',
   callback = function()
     vim.schedule(report_windows)
   end,

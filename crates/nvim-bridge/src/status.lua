@@ -62,10 +62,17 @@ end
 
 local group = vim.api.nvim_create_augroup('eshvi_status', { clear = true })
 vim.api.nvim_create_autocmd(
-  { 'ModeChanged', 'BufEnter', 'WinEnter', 'BufModifiedSet', 'FileType', 'BufFilePost', 'BufWritePost', 'CursorMoved', 'CursorMovedI' },
+  { 'ModeChanged', 'BufEnter', 'WinEnter', 'FileType', 'BufFilePost', 'BufWritePost', 'CursorMoved', 'CursorMovedI' },
   { group = group, callback = send }
 )
 vim.api.nvim_create_autocmd('OptionSet', { group = group, pattern = { 'readonly', 'modifiable' }, callback = send })
+-- 'modified': see setup.lua.
+local has_modified_set = vim.fn.exists('##BufModifiedSet') == 1
+vim.api.nvim_create_autocmd(has_modified_set and 'BufModifiedSet' or 'OptionSet', {
+  group = group,
+  pattern = has_modified_set and '*' or 'modified',
+  callback = send,
+})
 
 -- One bar: the GUI draws a single status bar whatever the config says.
 local function global()
