@@ -9364,6 +9364,39 @@ fn the_folders_session_is_saved_on_quit_and_restored_at_start_unless_there_are_f
     let _ = std::fs::remove_dir_all(sessions);
 }
 
+/// 'autochdir' makes Neovim's directory the current file's: the session is still the folder's
+/// the window was opened on, and brings the window back to it.
+#[test]
+fn with_autochdir_the_session_is_the_windows_folders_and_not_the_files() {
+    if !nvim_available() || cfg!(windows) {
+        return;
+    }
+    let (dir, sessions) = session_dir("autochdir");
+    let (other, _) = session_dir("autochdir-other");
+    std::fs::create_dir_all(dir.join("sub dir")).unwrap();
+    std::fs::write(dir.join("sub dir/deep.txt"), "deep\n").unwrap();
+    let start = || session_nvim(&sessions, &dir, &["--cmd", "set autochdir"], true);
+    let root = "vim.uv.fs_realpath(Eshvi.workspace())";
+    let real = |p: &std::path::Path| p.canonicalize().unwrap().to_string_lossy().into_owned();
+    let (bridge, mut ed) = start();
+    bridge.send(UiCommand::Command(format!("edit sub\\ dir/deep.txt | split {}/b.txt", other.display())));
+    wait_for(&bridge, &mut ed, "vim.uv.fs_realpath(vim.fn.getcwd())", &real(&other));
+    assert_eq!(ask(&bridge, &mut ed, root), real(&dir));
+    quit(&bridge);
+    let files: Vec<_> = std::fs::read_dir(sessions.join("auto")).unwrap().map(|e| e.unwrap().path()).collect();
+    let json = files.iter().find(|f| f.extension().is_some_and(|x| x == "json")).unwrap();
+    assert_eq!(json_file(json)["cwd"], real(&dir));
+
+    let (bridge, mut ed) = start();
+    wait_for(&bridge, &mut ed, "vim.fn.winnr('$') .. vim.fn.expand('%:t')", "2b.txt");
+    assert_eq!(ask(&bridge, &mut ed, root), real(&dir));
+    assert_eq!(ask(&bridge, &mut ed, "vim.fn.bufname(vim.fn.winbufnr(2)):match('[^/]*$')"), "deep.txt");
+    quit(&bridge);
+    for d in [dir, other, sessions] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
 /// The folder's session is saved as things change, without a quit, and without the user seeing
 /// it: the windows, the mode and the side preview stay. One Neovim per folder does it; the next
 /// takes over when that one is gone, however it went.

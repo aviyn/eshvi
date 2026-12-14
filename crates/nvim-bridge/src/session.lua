@@ -54,8 +54,9 @@ local function real(path)
   return vim.uv.fs_realpath(path) or path
 end
 
+-- The folder a session is for (under 'autochdir' Neovim's own is the current file's).
 local function cwd()
-  return real(vim.fn.getcwd(-1, -1))
+  return real(Eshvi.workspace())
 end
 
 -- The folders that get no automatic session, and from where the latest one restores: `/`
@@ -320,6 +321,14 @@ local function capture(how)
   pcall(vim.api.nvim_set_vvar, 'this_session', old_this)
   local text = ok and read_file(tmp) or nil
   os.remove(tmp)
+  if text and vim.o.autochdir then
+    -- `:mksession` starts with a `cd` to the current file's folder: loading it would make that
+    -- the window's. (The files have their whole paths under 'autochdir'.)
+    local line = 'cd ' .. vim.fn.fnameescape(Eshvi.workspace())
+    text = ('\n' .. text):gsub('\ncd [^\n]*', function()
+      return '\n' .. line
+    end, 1):sub(2)
+  end
 
   if how == 'restore' then
     local equal = vim.o.equalalways

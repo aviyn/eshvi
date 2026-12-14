@@ -386,6 +386,12 @@ end
 -- The last global directory reported (a `:cd`): what a tab without a directory of its
 -- own shows under 'autochdir', where the global directory is just the current file's.
 local workspace
+local started_in = vim.fn.getcwd(-1, -1)
+-- The window's folder: the global directory, but not the current file's under 'autochdir'.
+_G.Eshvi = _G.Eshvi or {}
+function Eshvi.workspace()
+  return vim.o.autochdir and (workspace or started_in) or vim.fn.getcwd(-1, -1)
+end
 local function report_cwd()
   if vim.v.event and vim.v.event.changed_window then
     return
