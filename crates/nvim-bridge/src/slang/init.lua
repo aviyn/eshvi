@@ -805,7 +805,13 @@ local function setup_svtrace()
   if vim.fn.executable(svtrace) ~= 1 or vim.fn.executable(slang) ~= 1 then
     return
   end
-  local defaults = { cmd = { svtrace, '--slang', slang }, root_markers = { '.slang' }, filetypes = { 'systemverilog', 'verilog' } }
+  local defaults = {
+    cmd = { svtrace, '--slang', slang },
+    root_markers = { '.slang' },
+    -- (Without one it has no design to read, and would quit with an error.)
+    workspace_required = true,
+    filetypes = { 'systemverilog', 'verilog' },
+  }
   -- (Only what the config hasn't given, so it can set its own filetypes without a cmd.)
   local missing = {}
   for key, value in pairs(defaults) do

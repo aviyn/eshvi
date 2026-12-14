@@ -8793,6 +8793,33 @@ fn svtrace_is_set_up_from_eshvi_bin_and_a_cmd_the_config_set_wins_in_either_orde
     let _ = std::fs::remove_dir_all(empty);
 }
 
+#[test]
+fn svtrace_starts_only_for_a_file_with_a_slang_folder_above_it() {
+    if !nvim_available() {
+        return;
+    }
+    let bin = fake_bin("svtrace-root");
+    let started = bin.join("started");
+    std::fs::write(bin.join("svtrace"), format!("#!/bin/sh\necho x >> '{}'\n", started.display())).unwrap();
+    let (alone, design) = (bin.join("alone"), bin.join("design"));
+    std::fs::create_dir_all(&alone).unwrap();
+    std::fs::create_dir_all(design.join(".slang")).unwrap();
+    for dir in [&alone, &design] {
+        std::fs::write(dir.join("x.sv"), "module x; endmodule\n").unwrap();
+    }
+    let (bridge, mut ed) = svtrace_session(&bin, &[]);
+    // It would quit at once, with an error shown.
+    bridge.send(UiCommand::Command(format!("edit {}", alone.join("x.sv").display())));
+    wait_for(&bridge, &mut ed, "tostring(vim.lsp.is_enabled('svtrace'))", "true");
+    gui_for(&bridge, &mut ed, 500);
+    assert!(!started.exists(), "no design there");
+    bridge.send(UiCommand::Command(format!("edit {}", design.join("x.sv").display())));
+    let check = format!("tostring(vim.uv.fs_stat('{}') ~= nil)", started.display());
+    wait_for(&bridge, &mut ed, &check, "true");
+    bridge.send(UiCommand::Command("qa!".into()));
+    let _ = std::fs::remove_dir_all(bin);
+}
+
 // ---- Chosen builds: svtrace follows the build slang-server uses ----
 
 #[test]
