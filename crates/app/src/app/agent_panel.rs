@@ -80,13 +80,18 @@ fn without_continue(tool: &Tool) -> Tool {
 }
 
 /// The command a start runs: the tool's, with Claude Code's hooks (`--settings`, right after the
-/// program) when given, and `extra` arguments for this start only (`--resume`; the tab keeps
-/// the plain tool, so its restart doesn't). Claude's `--continue` wins over `--resume`, so a
-/// configured one is left out of a resume.
-pub(super) fn start_argv(tool: &Tool, extra: &[String], settings: Option<&std::path::Path>) -> Vec<String> {
+/// program) when given, the window's `others`, the folders it doesn't start in (`--add-dir`:
+/// Claude Code may read them and, as it is allowed, change them), and `extra` arguments for this
+/// start only (`--resume`; the tab keeps the plain tool, so its restart doesn't). Claude's
+/// `--continue` wins over `--resume`, so a configured one is left out of a resume.
+pub(super) fn start_argv(tool: &Tool, extra: &[String], settings: Option<&std::path::Path>, others: &[PathBuf]) -> Vec<String> {
     let mut argv = if extra.iter().any(|a| a == "--resume") { without_continue(tool).cmd } else { tool.cmd.clone() };
     if let (Some(file), true) = (settings, has_hooks(tool)) {
         argv.splice(1..1, ["--settings".to_owned(), file.to_string_lossy().into_owned()]);
+    }
+    if has_hooks(tool) {
+        // (With "=": on its own the option takes every argument after it as a folder.)
+        argv.splice(1..1, others.iter().map(|dir| format!("--add-dir={}", dir.to_string_lossy())));
     }
     argv.extend(extra.iter().cloned());
     argv
@@ -738,9 +743,10 @@ impl VimApp {
         // Claude Code reports its state through hooks (`agent_status`): its settings, and the
         // file it writes to for this agent. The others keep the output rule.
         let status = if has_hooks(tool) { self.status_files(ctx).map(|f| (f.settings().to_path_buf(), f.new_file())) } else { None };
-        let argv = term::in_shell(shell, &start_argv(tool, extra, status.as_ref().map(|(settings, _)| settings.as_path())));
-        let env = agent_env(&self.agents.env, status.as_ref().map(|(_, file)| file.as_path()));
         let cwd = cwd.or_else(|| Some(self.start_folder()));
+        let others: Vec<PathBuf> = self.explorer.folders().into_iter().map(|(_, dir)| dir).filter(|dir| cwd.as_ref() != Some(dir)).collect();
+        let argv = term::in_shell(shell, &start_argv(tool, extra, status.as_ref().map(|(settings, _)| settings.as_path()), &others));
+        let env = agent_env(&self.agents.env, status.as_ref().map(|(_, file)| file.as_path()));
         // The size it will have, roughly: it is set again at the first frame.
         let (cols, rows) = match self.agents.rect {
             Some(r) => (((r.width() / 8.0) as u16).max(20), ((r.height() / 16.0) as u16).max(10)),
@@ -1403,12 +1409,21 @@ mod tests {
         let tool = app_tools.tools[0].clone();
         // The argv of a resume: the command and `--resume`, for this start only; of a start,
         // a restart, or "+" with an argument-taking tool: as configured.
-        assert_eq!(start_argv(&tool, &["--resume".to_owned()], None), ["claude", "--resume"]);
-        assert_eq!(start_argv(&tool, &[], None), ["claude"]);
+        assert_eq!(start_argv(&tool, &["--resume".to_owned()], None, &[]), ["claude", "--resume"]);
+        assert_eq!(start_argv(&tool, &[], None, &[]), ["claude"]);
+        // The window's other folders, before anything that could be taken for one.
+        let others = [PathBuf::from("/w/two"), PathBuf::from("/w/a b")];
+        let settings = std::path::Path::new("/s.json");
+        assert_eq!(
+            start_argv(&tool, &["--resume".to_owned()], Some(settings), &others),
+            ["claude", "--add-dir=/w/two", "--add-dir=/w/a b", "--settings", "/s.json", "--resume"]
+        );
+        let codex = Tool { name: "codex".into(), cmd: vec!["codex".into()] };
+        assert_eq!(start_argv(&codex, &[], None, &others), ["codex"]);
         let continued = Tool { name: "claude".into(), cmd: vec!["claude".into(), "--continue".into()] };
         // (`--continue` would win over `--resume`.)
-        assert_eq!(start_argv(&continued, &["--resume".to_owned()], None), ["claude", "--resume"]);
-        assert_eq!(start_argv(&continued, &["--resume".to_owned(), "1-2".to_owned()], None), ["claude", "--resume", "1-2"]);
+        assert_eq!(start_argv(&continued, &["--resume".to_owned()], None, &[]), ["claude", "--resume"]);
+        assert_eq!(start_argv(&continued, &["--resume".to_owned(), "1-2".to_owned()], None, &[]), ["claude", "--resume", "1-2"]);
         assert_eq!(without_continue(&continued).cmd, ["claude"]);
         // (Another tool's `-c` is its own.)
         let codex = Tool { name: "codex".into(), cmd: vec!["codex".into(), "-c".into(), "a=b".into()] };
@@ -1878,18 +1893,18 @@ mod tests {
         let settings = std::path::Path::new("/c/eshvi/agent/claude-hooks.json");
         let claude = Tool { name: "claude".into(), cmd: vec!["claude".into(), "--continue".into()] };
         let resume = ["--resume".to_owned()];
-        assert_eq!(start_argv(&claude, &[], Some(settings)), ["claude", "--settings", "/c/eshvi/agent/claude-hooks.json", "--continue"]);
-        assert_eq!(start_argv(&claude, &resume, Some(settings)), ["claude", "--settings", "/c/eshvi/agent/claude-hooks.json", "--resume"]);
+        assert_eq!(start_argv(&claude, &[], Some(settings), &[]), ["claude", "--settings", "/c/eshvi/agent/claude-hooks.json", "--continue"]);
+        assert_eq!(start_argv(&claude, &resume, Some(settings), &[]), ["claude", "--settings", "/c/eshvi/agent/claude-hooks.json", "--resume"]);
         // A full path is still Claude; without the file, no settings.
         let full = Tool { name: "claude".into(), cmd: vec!["/opt/bin/claude".into()] };
         assert!(has_hooks(&full));
-        assert_eq!(start_argv(&full, &[], None), ["/opt/bin/claude"]);
+        assert_eq!(start_argv(&full, &[], None, &[]), ["/opt/bin/claude"]);
         // Other agents get nothing, whatever they are given.
         let codex = Tool { name: "codex".into(), cmd: vec!["codex".into(), "--full-auto".into()] };
         assert!(!has_hooks(&codex));
-        assert_eq!(start_argv(&codex, &resume, Some(settings)), ["codex", "--full-auto", "--resume"]);
+        assert_eq!(start_argv(&codex, &resume, Some(settings), &[]), ["codex", "--full-auto", "--resume"]);
         // And through the shell, the path is one quoted word.
-        let argv = term::in_shell(vec!["/bin/sh".into()], &start_argv(&claude, &[], Some(std::path::Path::new("/a b/c.json"))));
+        let argv = term::in_shell(vec!["/bin/sh".into()], &start_argv(&claude, &[], Some(std::path::Path::new("/a b/c.json")), &[]));
         assert!(argv.last().unwrap().contains("'--settings' '/a b/c.json'"));
     }
 

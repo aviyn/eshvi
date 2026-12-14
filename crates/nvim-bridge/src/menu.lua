@@ -120,6 +120,9 @@ local actions = {
   open_folder_tab = function()
     gui('open_folder_tab')
   end,
+  add_folder = function()
+    gui('add_folder')
+  end,
   close_window = function()
     gui('close_window')
   end,
@@ -286,6 +289,7 @@ local menus = {
     { 'Open…', '⌘O', 'open_file' },
     { 'Open Folder…', '', 'open_folder' },
     { 'Open Folder in New Tab…', '', 'open_folder_tab' },
+    { 'Add Folder to Window…', '', 'add_folder' },
     { 'New Window…', '⇧⌘N', 'new_window' },
     '-',
     { 'Save', '⌘S', 'save' },

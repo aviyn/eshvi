@@ -11,6 +11,7 @@ pub enum Purpose {
     OpenFile,
     OpenFolder,
     TabFolder,
+    AddFolder,
     NewWindow,
     SaveAs,
 }
@@ -27,6 +28,7 @@ impl FileDialog {
             Purpose::OpenFile => "Open",
             Purpose::OpenFolder => "Open Folder",
             Purpose::TabFolder => "Open Folder in New Tab",
+            Purpose::AddFolder => "Add Folder to Window",
             Purpose::NewWindow => "New Window",
             Purpose::SaveAs => "Save As",
         });

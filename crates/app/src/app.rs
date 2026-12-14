@@ -228,8 +228,8 @@ pub struct VimApp {
     saved: bool,
     /// Root whose git status was last requested.
     git_root: Option<std::path::PathBuf>,
-    /// The current tab page's directory, as Neovim last reported it (the explorer's
-    /// root follows it; Source Control uses it when there is no explorer).
+    /// The current tab page's directory, as Neovim last reported it (the explorer
+    /// follows it; Source Control uses it when there is no explorer).
     tab_dir: Option<std::path::PathBuf>,
     /// The status bar's problems indicator (click: diagnostics list).
     problems_rect: Option<Rect>,
@@ -265,8 +265,8 @@ pub struct VimApp {
     /// `[terminal] problems_font = "ui"`: the Problems tab in the sidebar's
     /// proportional font.
     problems_proportional: bool,
-    /// Explorer root last sent to Neovim (where panel terminals start).
-    sent_root: Option<std::path::PathBuf>,
+    /// The current folder and all the window's, as last sent to Neovim.
+    sent_workspace: Option<(std::path::PathBuf, Vec<nvim_bridge::WorkspaceFolder>)>,
     /// The side bar for a session: what was sent to Neovim, its width in points as last
     /// drawn, a width to give it at the next draw (a loaded session's), and a tree view
     /// the session wants shown once it registers.
@@ -642,7 +642,7 @@ impl VimApp {
             os_window: cc.winit_window().cloned(),
             seat,
             problems_proportional: config.terminal.problems_font == crate::config::ListFont::Ui,
-            sent_root: None,
+            sent_workspace: None,
             session_sync: Default::default(),
             side_width: config.explorer.width.clamp(120.0, 800.0),
             force_side_width: None,
@@ -656,6 +656,7 @@ impl VimApp {
                     fonts::explorer_base_size(config.explorer.font_size, ui_font.as_ref()),
                 );
                 e.agent = config.agent.enabled;
+                e.terminal = config.terminal.enabled;
                 (e.bookmarks, e.bookmarks_note) = crate::bookmarks::Bookmarks::load();
                 e.nesting = config.explorer.nesting;
                 e.outline_enabled = config.outline.enabled;
@@ -665,7 +666,7 @@ impl VimApp {
                 // explicit `:cd`s later.
                 let root = explorer_view::initial_root(&opts.request.folder);
                 if let (true, Some(root)) = (config.explorer.enabled, root) {
-                    e.set_root(root, &ctx);
+                    e.set_folder(root, false, &ctx);
                 }
                 e
             },
@@ -798,8 +799,7 @@ impl VimApp {
                 bar.keep_installed();
             }
         }
-        // (A tab page's own folder isn't the window's.)
-        let folder = self.explorer.root().filter(|root| !self.tab_dirs.values().any(|d| d == root));
+        let folder = self.explorer.main();
         // (What isn't asked about doesn't hold up macOS's quit either.)
         let mut busy = self.busy();
         if !self.config.agent.confirm_quit {
@@ -967,18 +967,18 @@ impl VimApp {
         }
     }
 
-    /// Where a terminal or an agent starts: the explorer's root, or the window's folder
+    /// Where a terminal or an agent starts: the current tab's folder, or the window's
     /// when there is none (started in the home folder, or the explorer is off).
     pub(super) fn start_folder(&self) -> std::path::PathBuf {
-        self.explorer.root().unwrap_or(&self.request.folder).to_path_buf()
+        self.explorer.current().unwrap_or(&self.request.folder).to_path_buf()
     }
 
-    /// The folder git status is read in: the explorer's root, or the tab page's
+    /// The folder git status is read in: the explorer's current one, or the tab page's
     /// directory when the explorer is off.
     pub(super) fn git_dir(&self) -> Option<std::path::PathBuf> {
         git_folder(
             self.explorer_enabled,
-            self.explorer.root(),
+            self.explorer.current(),
             self.tab_dir.as_deref(),
         )
     }
@@ -1132,10 +1132,10 @@ impl eframe::App for VimApp {
                 BridgeEvent::Gui(GuiEvent::DiffColors(colors)) => self.editor.diff_theme = colors.into_iter().collect(),
                 BridgeEvent::Gui(GuiEvent::TermColors(colors)) => self.editor.term_colors = colors,
                 BridgeEvent::Gui(GuiEvent::Copy(text)) => ctx.copy_text(text),
-                BridgeEvent::Gui(GuiEvent::Cwd(cwd)) => {
-                    let cwd = std::path::PathBuf::from(cwd);
+                BridgeEvent::Gui(GuiEvent::Cwd { dir, own }) => {
+                    let cwd = std::path::PathBuf::from(dir);
                     if self.explorer_enabled {
-                        self.explorer.set_root(cwd.clone(), ctx);
+                        self.explorer.set_folder(cwd.clone(), own, ctx);
                     }
                     self.tab_dir = Some(cwd);
                 }
@@ -1153,6 +1153,7 @@ impl eframe::App for VimApp {
                     self.active_file = path;
                 }
                 BridgeEvent::Gui(GuiEvent::Session(gui)) => self.apply_session(ctx, gui),
+                BridgeEvent::Gui(GuiEvent::Folder { op, path }) => self.change_folder(ctx, &op, path.into()),
                 BridgeEvent::Gui(GuiEvent::Explorer(action)) => self.explorer_command(&action),
                 BridgeEvent::Gui(GuiEvent::Git(action)) => self.git_command(&action),
                 BridgeEvent::Gui(GuiEvent::TermDebug(action)) => self.term_debug_command(ctx, &action),
@@ -1197,6 +1198,9 @@ impl eframe::App for VimApp {
                 BridgeEvent::Gui(GuiEvent::Unsaved(unsaved)) => self.unsaved = unsaved,
                 BridgeEvent::Gui(GuiEvent::TabsModified(tabs)) => self.tabs_modified = tabs.into_iter().collect(),
                 BridgeEvent::Gui(GuiEvent::TabDirs(tabs)) => {
+                    if self.explorer_enabled {
+                        self.explorer.set_tab_folders(tabs.iter().filter(|(_, _, own)| *own).map(|(_, dir, _)| dir.into()).collect(), ctx);
+                    }
                     self.tab_dirs = tabs.into_iter().filter(|(_, _, own)| *own).map(|(t, dir, _)| (t, std::path::PathBuf::from(dir))).collect();
                 }
                 BridgeEvent::Gui(GuiEvent::Windows(wins)) => {
@@ -1314,9 +1318,13 @@ impl eframe::App for VimApp {
                 d.on_disk_changed(Instant::now());
             }
         }
-        if let Some(root) = self.explorer.root().filter(|r| self.sent_root.as_deref() != Some(*r)) {
-            self.sent_root = Some(root.to_path_buf());
-            self.bridge.send(UiCommand::WorkspaceRoot(root.to_path_buf()));
+        if let Some(root) = self.explorer.current().map(std::path::Path::to_path_buf) {
+            let folder = |(name, path): (String, std::path::PathBuf)| nvim_bridge::WorkspaceFolder { name, added: self.explorer.added().contains(&path), path };
+            let now = (root, self.explorer.folders().into_iter().map(folder).collect::<Vec<_>>());
+            if self.sent_workspace.as_ref() != Some(&now) {
+                self.sent_workspace = Some(now.clone());
+                self.bridge.send(UiCommand::Workspace { root: now.0, folders: now.1 });
+            }
         }
         self.sync_session(ctx);
         self.refresh_git(ctx, disk_changed);

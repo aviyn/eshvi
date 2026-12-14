@@ -89,11 +89,14 @@ fn view_of(name: &str, views: &SideViews) -> Option<SideView> {
 impl VimApp {
     /// The side bar as it is now.
     fn gui_session(&self) -> GuiSession {
+        let paths = |list: &[PathBuf]| list.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         GuiSession {
             visible: self.explorer.visible,
             width: self.side_width.round(),
             view: view_name(self.side, &self.side_views),
-            expanded: self.explorer.expanded_dirs().iter().map(|p| p.to_string_lossy().into_owned()).collect(),
+            expanded: paths(&self.explorer.expanded_dirs()),
+            folders: paths(self.explorer.added()),
+            closed: paths(&self.explorer.closed_folders()),
             panel: self.panel_session(),
             agent: self.agent_session(),
         }
@@ -136,6 +139,11 @@ impl VimApp {
             self.side_width = width;
             self.force_side_width = Some(width);
         }
+        // (Before the agents, which are told of them.)
+        let paths = |list: &[String]| list.iter().map(PathBuf::from).collect();
+        for gone in self.explorer.restore(paths(&s.folders), paths(&s.expanded), paths(&s.closed), ctx) {
+            self.editor.push_message("wmsg", &format!("{} is gone; it is no longer in the window", gone.display()));
+        }
         if let Some(p) = &s.panel {
             self.apply_panel_session(ctx, p);
         }
@@ -152,8 +160,6 @@ impl VimApp {
                 self.session_view = Some(s.view.clone());
             }
         }
-        let dirs: Vec<PathBuf> = s.expanded.iter().map(PathBuf::from).collect();
-        self.explorer.set_expanded_dirs(&dirs);
         if let Some(active) = self.active_file.clone() {
             self.explorer.reveal(&active);
         }
@@ -178,7 +184,7 @@ mod tests {
     use super::*;
 
     fn state(width: f32) -> GuiSession {
-        GuiSession { visible: true, width, view: "explorer".into(), expanded: vec!["/p/src".into()], panel: None, agent: None }
+        GuiSession { visible: true, width, view: "explorer".into(), expanded: vec!["/p/src".into()], ..Default::default() }
     }
 
     #[test]

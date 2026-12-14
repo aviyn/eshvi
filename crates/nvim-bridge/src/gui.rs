@@ -82,8 +82,10 @@ pub enum GuiEvent {
     Status(Status),
     /// Editor options the GUI cares about.
     Options { laststatus: i64 },
-    /// Global working directory.
-    Cwd(String),
+    /// The current tab page's folder: its `own` (`:tcd`), else the window's.
+    Cwd { dir: String, own: bool },
+    /// `:EshviAddFolder` and `:EshviRemoveFolder`: "add" or "remove" folder `path`.
+    Folder { op: String, path: String },
     /// The current file buffer: full path ("" if unnamed) and filetype.
     Buffer { path: String, filetype: String },
     /// `:EshviExplorer <action>`.
@@ -151,7 +153,7 @@ pub enum GuiEvent {
     /// are done.
     Progress(Option<Progress>),
     /// Something only the GUI can do, asked for by a menu item:
-    /// "open_file", "open_folder", "open_folder_tab", "new_window", "close_window", "save_as", "zoom_in", "zoom_out",
+    /// "open_file", "open_folder", "open_folder_tab", "add_folder", "new_window", "close_window", "save_as", "zoom_in", "zoom_out",
     /// "zoom_reset".
     Action(String),
     /// Open the picker (`picker.lua`).
@@ -200,6 +202,10 @@ pub struct GuiSession {
     pub view: String,
     /// The explorer's expanded folders, parents before their children.
     pub expanded: Vec<String>,
+    /// The folders added to the window, beside its main one.
+    pub folders: Vec<String>,
+    /// Those of the window's folders whose sections are closed in the explorer.
+    pub closed: Vec<String>,
     /// The bottom panel; none when the GUI has none to save.
     pub panel: Option<PanelSession>,
     /// The agent panel; none when the GUI has none to save.
@@ -264,11 +270,14 @@ fn push_index(map: &mut Vec<(Value, Value)>, key: &str, index: Option<usize>) {
 
 impl GuiSession {
     pub fn to_value(&self) -> Value {
+        let paths = |list: &[String]| Value::Array(list.iter().map(|p| Value::from(p.as_str())).collect());
         let mut map = vec![
             ("visible".into(), self.visible.into()),
             ("width".into(), Value::F64(self.width as f64)),
             ("view".into(), self.view.as_str().into()),
-            ("expanded".into(), Value::Array(self.expanded.iter().map(|p| Value::from(p.as_str())).collect())),
+            ("expanded".into(), paths(&self.expanded)),
+            ("folders".into(), paths(&self.folders)),
+            ("closed".into(), paths(&self.closed)),
         ];
         if let Some(p) = &self.panel {
             let terminal = |t: &TerminalSession| Value::Map(vec![("dir".into(), t.dir.as_str().into()), ("text".into(), Value::from(&*t.text))]);
@@ -301,11 +310,14 @@ impl GuiSession {
     /// Reads what `to_value` made, and what came back from JSON (an empty list can
     /// have become an empty object).
     pub fn from_value(v: &Value) -> Self {
+        let paths = |key| list(v, key).iter().filter_map(|p| p.as_str().map(str::to_owned)).collect();
         Self {
             visible: get(v, "visible").and_then(Value::as_bool).unwrap_or(true),
             width: get(v, "width").and_then(Value::as_f64).unwrap_or(0.0) as f32,
             view: string(v, "view"),
-            expanded: list(v, "expanded").iter().filter_map(|p| p.as_str().map(str::to_owned)).collect(),
+            expanded: paths("expanded"),
+            folders: paths("folders"),
+            closed: paths("closed"),
             panel: get(v, "panel").filter(|p| p.is_map()).map(|p| PanelSession {
                 shown: get(p, "shown").and_then(Value::as_bool).unwrap_or(false),
                 height: get(p, "height").and_then(Value::as_f64).unwrap_or(0.0) as f32,
@@ -425,6 +437,9 @@ pub struct PickerOpen {
     /// `items` first, then the walk) or "items" (Neovim's alone).
     pub source: String,
     pub cwd: String,
+    /// The window's other folders, by name: walked and searched too, and what their files
+    /// are shown with ("two/src/a.rs").
+    pub folders: Vec<(String, std::path::PathBuf)>,
     /// Rows are files: an icon, the name, then the folder.
     pub files: bool,
     /// Tab marks rows.
@@ -886,6 +901,7 @@ pub fn parse(name: &str, args: &[Value]) -> Option<GuiEvent> {
             title: string(p, "title"),
             source: string(p, "source"),
             cwd: string(p, "cwd"),
+            folders: list(p, "folders").iter().map(|f| (string(f, "name"), string(f, "path").into())).collect(),
             files: get(p, "files").and_then(Value::as_bool).unwrap_or(false),
             multi: get(p, "multi").and_then(Value::as_bool).unwrap_or(false),
             exclude: get(p, "exclude").and_then(Value::as_str).map(str::to_owned),
@@ -969,7 +985,8 @@ pub fn parse(name: &str, args: &[Value]) -> Option<GuiEvent> {
         },
         "gui_tree_unregister" => GuiEvent::TreeUnregister(string(p, "view")),
         "gui_outline" => GuiEvent::Outline(string(p, "action")),
-        "gui_cwd" => GuiEvent::Cwd(string(p, "cwd")),
+        "gui_cwd" => GuiEvent::Cwd { dir: string(p, "cwd"), own: get(p, "own").and_then(Value::as_bool).unwrap_or(false) },
+        "gui_folder" => GuiEvent::Folder { op: string(p, "op"), path: string(p, "path") },
         "gui_buffer" => GuiEvent::Buffer { path: string(p, "path"), filetype: string(p, "filetype") },
         "gui_explorer" => GuiEvent::Explorer(string(p, "action")),
         "gui_git" => GuiEvent::Git(string(p, "action")),
@@ -1142,6 +1159,8 @@ mod tests {
             width: 312.5,
             view: "git".into(),
             expanded: vec!["/p/src".into(), "/p/src/app".into()],
+            folders: vec!["/two".into(), "/three".into()],
+            closed: vec!["/two".into()],
             panel: Some(PanelSession {
                 shown: true,
                 height: 240.0,
@@ -1351,12 +1370,14 @@ mod tests {
             ("title", "Find files".into()),
             ("source", "smart".into()),
             ("cwd", "/w".into()),
+            ("folders", Value::Array(vec![map(vec![("name", "two".into()), ("path", "/two".into()), ("added", true.into())])])),
             ("files", true.into()),
             ("exclude", "/w/here.rs".into()),
             ("items", Value::Array(vec![item, map(vec![("text", "plain".into())])])),
         ]);
         let Some(GuiEvent::PickerOpen(open)) = parse("gui_picker_open", &[open]) else { panic!() };
         assert_eq!((open.id, open.source.as_str(), open.files, open.multi), (7, "smart", true, false));
+        assert_eq!(open.folders, [("two".to_owned(), "/two".into())]);
         assert_eq!(open.exclude.as_deref(), Some("/w/here.rs"));
         assert_eq!(open.items[0].path.as_deref(), Some("/w/src/a.rs"));
         assert_eq!((open.items[0].lnum, open.items[0].col, open.items[0].group.as_deref()), (Some(3), None, Some("buffer")));

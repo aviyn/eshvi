@@ -129,6 +129,8 @@ pub struct Model {
     pub current: Option<PathBuf>,
     /// The workspace's folder, which file folders are shown relative to.
     pub root: Option<PathBuf>,
+    /// The window's folders by name: a file in another is shown with its folder's.
+    pub folders: Vec<(String, PathBuf)>,
 }
 
 impl Model {
@@ -213,10 +215,7 @@ impl Model {
         let dir = file.parent().unwrap_or(file);
         match self.root.as_deref() {
             Some(root) if dir == root => String::new(),
-            Some(root) => match dir.strip_prefix(root) {
-                Ok(rel) => rel.to_string_lossy().into_owned(),
-                Err(_) => home_relative(dir),
-            },
+            Some(root) => crate::folders::shown(dir, root, &self.folders).unwrap_or_else(|| home_relative(dir)),
             None => home_relative(dir),
         }
     }

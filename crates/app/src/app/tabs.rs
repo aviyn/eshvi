@@ -37,10 +37,8 @@ impl VimApp {
                 tab.name = n.to_string_lossy().into_owned();
             }
             let parent = path.parent().unwrap_or(path);
-            tab.dir = match self.explorer.root().and_then(|r| parent.strip_prefix(r).ok()) {
-                Some(rel) => rel.to_string_lossy().into_owned(),
-                None => parent.to_string_lossy().into_owned(),
-            };
+            let shown = self.explorer.current().and_then(|r| crate::folders::shown(parent, r, &self.explorer.folders()));
+            tab.dir = shown.unwrap_or_else(|| parent.to_string_lossy().into_owned());
             deco = Some(self.decos.get(path, false));
         }
         let deco_colors = DecoColors::from_editor(&self.editor);

@@ -24,6 +24,16 @@ type Nvim = Neovim<Writer>;
 /// UI can request a repaint.
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
+/// One of the window's folders, as the explorer shows them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorkspaceFolder {
+    /// What it is called beside the others.
+    pub name: String,
+    pub path: std::path::PathBuf,
+    /// Added by hand (not the main one, and not a tab page's).
+    pub added: bool,
+}
+
 /// Requests from the UI to Neovim.
 #[derive(Debug, Clone)]
 pub enum UiCommand {
@@ -43,8 +53,8 @@ pub enum UiCommand {
     Cd(std::path::PathBuf),
     /// A new tab page in this folder (its own `:tcd`).
     TabFolder(std::path::PathBuf),
-    /// The explorer's root: where new panel terminals start.
-    WorkspaceRoot(std::path::PathBuf),
+    /// The current folder (the explorer's), where the pickers work, and all the window's.
+    Workspace { root: std::path::PathBuf, folders: Vec<WorkspaceFolder> },
     /// A file or folder was renamed in the GUI: move matching buffers.
     Renamed { from: std::path::PathBuf, to: std::path::PathBuf },
     /// A file or folder was moved to the Trash: wipe unmodified buffers.
@@ -737,8 +747,9 @@ async fn run(
         tokio::select! {
             cmd = commands.recv() => {
                 let Some(cmd) = cmd else { break None };
-                if let (UiCommand::WorkspaceRoot(root), Some(ide)) = (&cmd, ide_slot.get()) {
-                    ide.set_workspace(vec![root.to_string_lossy().into_owned()]);
+                if let (UiCommand::Workspace { root, folders }, Some(ide)) = (&cmd, ide_slot.get()) {
+                    let others = folders.iter().map(|f| &f.path).filter(|f| *f != root);
+                    ide.set_workspace(std::iter::once(root).chain(others).map(|f| f.to_string_lossy().into_owned()).collect());
                 }
                 handle_command(&nvim, &lane, cmd).await;
             }
@@ -1021,7 +1032,13 @@ async fn handle_command(nvim: &Nvim, lane: &UnboundedSender<LaneCall>, cmd: UiCo
         }
         UiCommand::Cd(path) => file_op(nvim, "cd", &[&path]),
         UiCommand::TabFolder(path) => file_op(nvim, "tab", &[&path]),
-        UiCommand::WorkspaceRoot(path) => file_op(nvim, "root", &[&path]),
+        UiCommand::Workspace { root, folders } => {
+            let folder = |f: &WorkspaceFolder| {
+                Value::Map(vec![("name".into(), f.name.as_str().into()), ("path".into(), path_value(&f.path)), ("added".into(), f.added.into())])
+            };
+            let folders = Value::Array(folders.iter().map(folder).collect());
+            file_op_with(nvim, "root", vec![path_value(&root), folders])
+        }
         UiCommand::Renamed { from, to } => file_op(nvim, "rename", &[&from, &to]),
         UiCommand::Deleted(path) => file_op(nvim, "delete", &[&path]),
         UiCommand::Paste(text) => {
@@ -1146,9 +1163,13 @@ fn clipboard_set(args: &[Value]) {
 /// Run `file_ops.lua` on a task of its own, by the rule's third way: buffer reloads can prompt,
 /// and these follow a change on disk that nothing sent after them depends on.
 fn file_op(nvim: &Nvim, op: &str, paths: &[&std::path::Path]) -> Result<(), Box<nvim_rs::error::CallError>> {
+    file_op_with(nvim, op, paths.iter().copied().map(path_value).collect())
+}
+
+fn file_op_with(nvim: &Nvim, op: &str, with: Vec<Value>) -> Result<(), Box<nvim_rs::error::CallError>> {
     let nvim = nvim.clone();
     let mut args = vec![Value::from(op)];
-    args.extend(paths.iter().copied().map(path_value));
+    args.extend(with);
     let op = op.to_owned();
     tokio::spawn(async move {
         if let Err(e) = nvim.exec_lua(include_str!("file_ops.lua"), args).await {

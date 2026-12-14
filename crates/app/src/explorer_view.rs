@@ -9,7 +9,7 @@ use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
 use egui::{Align2, Color32, FontId, Id, Key, Modifiers, Pos2, Rect, ScrollArea, Sense, Stroke, Vec2};
 
 use crate::decorations::{DecoColors, Decorations};
-use crate::explorer::{Row, Tree, TreeWatcher};
+use crate::explorer::{Row, Settle, Tree, TreeWatcher};
 use crate::fonts::GridFonts;
 use crate::icons::{IconTextures, IconTheme};
 use crate::scm_view::{pane_body, title_button};
@@ -67,6 +67,14 @@ pub enum Action {
     OpenInNewTab(PathBuf),
     /// Ask for a folder to open in a new tab page (native dialog).
     PickTabRoot,
+    /// Add a folder to the window, beside the one it was opened with.
+    AddFolder(PathBuf),
+    /// Ask for a folder to add to the window (native dialog).
+    PickAddFolder,
+    /// Take a folder added to the window out of it.
+    RemoveFolder(PathBuf),
+    /// Start a terminal in a folder.
+    Terminal(PathBuf),
     /// A file or folder was renamed; open buffers should follow.
     Renamed { from: PathBuf, to: PathBuf },
     /// A file or folder was moved to the Trash.
@@ -113,9 +121,40 @@ fn valid_name(name: &str, allow_nested: bool) -> bool {
         && parts.iter().all(|p| !p.is_empty() && *p != "." && *p != "..")
 }
 
-/// A tree left by a tab switch (another folder shown), with its selection.
+/// A folder of the window, with its tree: a section of the explorer when there are several.
+struct Section {
+    tree: Tree,
+    watcher: Option<TreeWatcher>,
+    /// Changed directories waiting to be read again (`poll`).
+    settle: Settle,
+    /// Its rows show. (The only folder's always do.)
+    open: bool,
+}
+
+impl Section {
+    fn new(tree: Tree, open: bool, ctx: &egui::Context) -> Self {
+        let ctx = ctx.clone();
+        let watcher = TreeWatcher::new(&tree.root, move || ctx.request_repaint())
+            .map_err(|e| log::warn!("explorer: cannot watch {}: {e}", tree.root.display()))
+            .ok();
+        Self { tree, watcher, settle: Settle::default(), open }
+    }
+
+    fn has(&self, path: &Path) -> bool {
+        path.starts_with(&self.tree.root)
+    }
+
+    fn refresh_all(&mut self) {
+        for dir in self.tree.loaded_dirs() {
+            self.tree.refresh(&dir);
+        }
+    }
+}
+
+/// The tree of a folder that left the window, with its selection.
 struct CachedTree {
     tree: Tree,
+    open: bool,
     selected: Option<PathBuf>,
     multi: Vec<PathBuf>,
 }
@@ -123,21 +162,51 @@ struct CachedTree {
 /// How many folders' trees are kept for coming back to.
 const KEEP_TREES: usize = 8;
 
+/// A row as drawn: a folder's title (with several folders) or a row of its tree.
+struct Line {
+    /// Whose it is, in `sections`.
+    section: usize,
+    title: bool,
+    row: Row,
+}
+
+/// What a context menu is of.
+enum Of<'a> {
+    /// The window: the header's "⋯" with several folders, or none.
+    Window,
+    /// A folder of the window, in `sections`: its title, or the header's "⋯" when it is the only one.
+    Folder(usize),
+    Row(&'a Line),
+}
+
 pub struct ExplorerView {
-    tree: Option<Tree>,
-    /// Trees of other folders, oldest first: a tab page's folder shows as it was left
-    /// (the scroll position is per root too: the list's id).
+    /// The folder the window was opened with, or went to since (a `:cd`).
+    main: Option<PathBuf>,
+    /// Folders added by hand, in their order. They stay until they are removed.
+    added: Vec<PathBuf>,
+    /// The tab pages' own folders (`:tcd`), in the tabs' order.
+    tabs: Vec<PathBuf>,
+    /// The current tab page's own folder, if it has one.
+    tab: Option<PathBuf>,
+    /// The folders shown (`wanted`): the main one, the added ones, then the tabs'.
+    sections: Vec<Section>,
+    /// Trees of folders that left, oldest first: one that comes back shows as it was left.
     cache: Vec<CachedTree>,
-    watcher: Option<TreeWatcher>,
-    /// Changed directories waiting to be read again (`poll`).
-    settle: crate::explorer::Settle,
+    /// Open folders and closed sections of a session, for folders that aren't there yet
+    /// (a tab's: Neovim reports it later).
+    restored: (Vec<PathBuf>, Vec<PathBuf>),
     pub visible: bool,
     /// Keyboard input goes to the explorer instead of Neovim.
     pub focused: bool,
     selected: Option<PathBuf>,
+    /// The folder of the section `selected` was chosen in: one folder can be inside another,
+    /// and its files in both.
+    selected_in: Option<PathBuf>,
     /// The file shown in Neovim's current window.
     active: Option<PathBuf>,
     scroll_to_selected: bool,
+    /// A folder to scroll to on the next frame: the current tab page's.
+    scroll_to_folder: Option<PathBuf>,
     /// Where a file drag from the Finder is (the app asks: `file_drop`).
     pub drop_pos: Option<Pos2>,
     textures: IconTextures,
@@ -147,6 +216,8 @@ pub struct ExplorerView {
     pub font_size: f32,
     /// Offer "Send to Agent" (the agent panel exists).
     pub agent: bool,
+    /// Offer "Open in Terminal" (the terminal panel exists).
+    pub terminal: bool,
     /// Folders to switch the root to, in the "⋯" menu.
     pub bookmarks: crate::bookmarks::Bookmarks,
     /// What to tell the user about the bookmarks file, once the window shows.
@@ -186,35 +257,45 @@ impl ExplorerView {
     /// `[explorer] show_ignored` and `nesting`, changed in the config file.
     pub fn set_filters(&mut self, show_ignored: bool, nesting: bool) {
         self.nesting = nesting;
-        if let Some(t) = &mut self.tree {
-            t.nesting = nesting;
+        for s in &mut self.sections {
+            s.tree.nesting = nesting;
         }
         if self.show_ignored != show_ignored {
-            self.show_ignored = show_ignored;
-            if let Some(t) = &mut self.tree {
-                t.show_ignored = show_ignored;
-            }
-            self.refresh_all();
+            self.set_show_ignored(show_ignored);
         }
+    }
+
+    fn set_show_ignored(&mut self, show_ignored: bool) {
+        self.show_ignored = show_ignored;
+        for s in &mut self.sections {
+            s.tree.show_ignored = show_ignored;
+        }
+        self.refresh_all();
     }
 
     pub fn new(visible: bool, show_ignored: bool, font_size: f32) -> Self {
         Self {
-            tree: None,
+            main: None,
+            added: Vec::new(),
+            tabs: Vec::new(),
+            tab: None,
+            sections: Vec::new(),
             cache: Vec::new(),
-            watcher: None,
-            settle: Default::default(),
+            restored: Default::default(),
             visible,
             focused: false,
             selected: None,
+            selected_in: None,
             active: None,
             scroll_to_selected: false,
+            scroll_to_folder: None,
             drop_pos: None,
             textures: IconTextures::default(),
             show_ignored,
             nesting: true,
             font_size,
             agent: false,
+            terminal: false,
             bookmarks: Default::default(),
             bookmarks_note: None,
             copies: std::sync::mpsc::channel(),
@@ -234,69 +315,260 @@ impl ExplorerView {
         }
     }
 
-    pub fn root(&self) -> Option<&Path> {
-        self.tree.as_ref().map(|t| t.root.as_path())
+    /// The window's main folder: the one it was opened with, or went to since.
+    pub fn main(&self) -> Option<&Path> {
+        self.main.as_deref()
     }
 
-    /// Show a new root (Neovim's working directory).
-    pub fn set_root(&mut self, root: PathBuf, ctx: &egui::Context) {
-        // Real paths, like Neovim's buffer names (symlinks resolved).
-        let root = root.canonicalize().unwrap_or(root);
-        if self.root() == Some(root.as_path()) || !root.is_dir() {
-            return;
-        }
-        let ctx = ctx.clone();
-        self.watcher = TreeWatcher::new(&root, move || ctx.request_repaint())
-            .map_err(|e| log::warn!("explorer: cannot watch {}: {e}", root.display()))
-            .ok();
-        self.edit = None;
-        self.confirm_delete = None;
-        let left = self.tree.take().map(|tree| CachedTree {
-            tree,
-            selected: self.selected.take(),
-            multi: std::mem::take(&mut self.multi),
-        });
-        self.cache.extend(left);
-        if self.cache.len() > KEEP_TREES {
-            self.cache.remove(0);
-        }
-        // A folder seen before comes back as it was left, read again: it wasn't
-        // watched meanwhile.
-        if let Some(i) = self.cache.iter().position(|c| c.tree.root == root) {
-            let CachedTree {
-                mut tree,
-                selected,
-                multi,
-            } = self.cache.remove(i);
-            tree.show_ignored = self.show_ignored;
-            tree.nesting = self.nesting;
-            for dir in tree.loaded_dirs() {
-                tree.refresh(&dir);
+    /// The folder of the current tab page: its own (`:tcd`), else the main one. Source
+    /// Control, new agents and terminals go by it.
+    pub fn current(&self) -> Option<&Path> {
+        self.tab.as_deref().or(self.main())
+    }
+
+    /// The current tab page has a folder of its own.
+    pub fn tab_has_folder(&self) -> bool {
+        self.tab.is_some()
+    }
+
+    /// All the folders shown, and what each is called.
+    pub fn folders(&self) -> Vec<(String, PathBuf)> {
+        let roots: Vec<PathBuf> = self.sections.iter().map(|s| s.tree.root.clone()).collect();
+        crate::folders::names(&roots).into_iter().zip(roots).collect()
+    }
+
+    /// The folders added by hand.
+    pub fn added(&self) -> &[PathBuf] {
+        &self.added
+    }
+
+    fn several(&self) -> bool {
+        self.sections.len() > 1
+    }
+
+    /// The folders to show, each once: the main one, the added ones, and the tab pages' own
+    /// that aren't inside another (those are shown in place).
+    fn wanted(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = Vec::new();
+        for dir in self.main.iter().chain(&self.added) {
+            if !out.contains(dir) {
+                out.push(dir.clone());
             }
-            self.tree = Some(tree);
-            self.selected = selected;
-            self.multi = multi;
-            self.sync_watched();
+        }
+        let tabs: Vec<&PathBuf> = self.tabs.iter().chain(&self.tab).collect();
+        for &dir in &tabs {
+            let inside = |other: &PathBuf| dir.starts_with(other) && other != dir;
+            if !out.iter().any(|o| dir.starts_with(o)) && !tabs.iter().any(|t| inside(t)) {
+                out.push(dir.clone());
+            }
+        }
+        out
+    }
+
+    /// Make the sections the folders there are now: those that stay keep their trees, those
+    /// that go are kept for coming back.
+    fn sync_sections(&mut self, ctx: &egui::Context) {
+        let wanted = self.wanted();
+        if wanted.iter().eq(self.sections.iter().map(|s| &s.tree.root)) {
             return;
         }
-        let mut tree = Tree::new(root, self.show_ignored);
-        tree.nesting = self.nesting;
-        self.tree = Some(tree);
-        self.selected = None;
-        if let Some(active) = self.active.clone() {
+        let (mut stay, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.sections).into_iter().partition(|s| wanted.contains(&s.tree.root));
+        for s in gone {
+            // (The selection leaves with its folder.)
+            let mine = self.selected.as_ref().is_some_and(|p| s.has(p) && !stay.iter().any(|o| o.has(p)));
+            let (selected, multi) = if mine { (self.selected.take(), std::mem::take(&mut self.multi)) } else { (None, Vec::new()) };
+            self.cache.push(CachedTree { tree: s.tree, open: s.open, selected, multi });
+        }
+        if self.cache.len() > KEEP_TREES {
+            self.cache.drain(..self.cache.len() - KEEP_TREES);
+        }
+        for root in wanted {
+            let section = match stay.iter().position(|s| s.tree.root == root) {
+                Some(i) => stay.swap_remove(i),
+                None => self.make_section(root, ctx),
+            };
+            self.sections.push(section);
+        }
+        let shown = |dir: &Path| self.sections.iter().any(|s| s.has(dir));
+        if self.edit.as_ref().is_some_and(|e| !shown(&e.dir)) {
+            self.edit = None;
+        }
+        if self.confirm_delete.as_ref().is_some_and(|paths| !paths.iter().all(|p| shown(p))) {
+            self.confirm_delete = None;
+        }
+        if self.selected.is_none() {
+            if let Some(active) = self.active.clone() {
+                self.reveal(&active);
+            }
+        }
+        self.sync_watched();
+    }
+
+    /// The section of a folder that joins: as it was left if it was here before, read again
+    /// (it wasn't watched meanwhile).
+    fn make_section(&mut self, root: PathBuf, ctx: &egui::Context) -> Section {
+        let mut section = match self.cache.iter().position(|c| c.tree.root == root) {
+            Some(i) => {
+                let CachedTree { mut tree, open, selected, multi } = self.cache.remove(i);
+                tree.show_ignored = self.show_ignored;
+                tree.nesting = self.nesting;
+                if self.selected.is_none() && selected.is_some() {
+                    self.selected = selected;
+                    self.selected_in = Some(root);
+                    self.multi = multi;
+                }
+                let mut section = Section::new(tree, open, ctx);
+                section.refresh_all();
+                section
+            }
+            None => {
+                let mut tree = Tree::new(root, self.show_ignored);
+                tree.nesting = self.nesting;
+                Section::new(tree, true, ctx)
+            }
+        };
+        // What a session says of it.
+        let (expanded, closed) = &mut self.restored;
+        let mine: Vec<PathBuf> = expanded.extract_if(.., |d| section.has(d)).collect();
+        if !mine.is_empty() {
+            section.tree.set_expanded_dirs(&mine);
+        }
+        if let Some(i) = closed.iter().position(|d| *d == section.tree.root) {
+            closed.remove(i);
+            section.open = false;
+        }
+        section
+    }
+
+    /// The current tab page's folder, as Neovim reports it: the tab's `own` (`:tcd`), else
+    /// the window's, which becomes the main folder. It is opened and scrolled to.
+    pub fn set_folder(&mut self, dir: PathBuf, own: bool, ctx: &egui::Context) {
+        // Real paths, like Neovim's buffer names (symlinks resolved).
+        let dir = dir.canonicalize().unwrap_or(dir);
+        if !dir.is_dir() {
+            return;
+        }
+        let before = self.current().map(Path::to_path_buf);
+        if own {
+            self.tab = Some(dir.clone());
+        } else {
+            self.tab = None;
+            self.main = Some(dir.clone());
+        }
+        self.sync_sections(ctx);
+        if before.as_ref() != Some(&dir) {
+            self.show_folder(&dir);
+        }
+    }
+
+    /// The tab pages' own folders, in the tabs' order.
+    pub fn set_tab_folders(&mut self, dirs: Vec<PathBuf>, ctx: &egui::Context) {
+        self.tabs = dirs.into_iter().map(|d| d.canonicalize().unwrap_or(d)).filter(|d| d.is_dir()).collect();
+        self.sync_sections(ctx);
+    }
+
+    /// Add a folder to the window, or show it if it is there.
+    pub fn add_folder(&mut self, dir: &Path, ctx: &egui::Context) -> Result<(), String> {
+        let dir = dir.canonicalize().unwrap_or(dir.to_path_buf());
+        if !dir.is_dir() {
+            return Err(format!("Not a folder: {}", dir.display()));
+        }
+        if self.main.as_ref() != Some(&dir) && !self.added.contains(&dir) {
+            self.added.push(dir.clone());
+            self.sync_sections(ctx);
+        }
+        self.show_folder(&dir);
+        Ok(())
+    }
+
+    /// Take an added folder out of the window. (While a tab page has it, it stays as that tab's.)
+    pub fn remove_folder(&mut self, dir: &Path, ctx: &egui::Context) -> Result<(), String> {
+        let dir = dir.canonicalize().unwrap_or(dir.to_path_buf());
+        let Some(i) = self.added.iter().position(|a| *a == dir) else {
+            return Err(if self.main.as_ref() == Some(&dir) {
+                format!("{} is the window's main folder", dir.display())
+            } else {
+                format!("{} was not added to the window", dir.display())
+            });
+        };
+        self.added.remove(i);
+        self.sync_sections(ctx);
+        Ok(())
+    }
+
+    /// Open folder `dir` and scroll to it, or to the current file when that is in it.
+    fn show_folder(&mut self, dir: &Path) {
+        let Some(i) = self.section_for(dir) else { return };
+        let s = &mut self.sections[i];
+        s.open = true;
+        if s.tree.root != dir {
+            s.tree.reveal(dir);
+            s.tree.set_expanded(dir, true);
+        }
+        self.scroll_to_folder = Some(dir.to_path_buf());
+        if let Some(active) = self.active.clone().filter(|a| a.starts_with(dir)) {
             self.reveal(&active);
         }
         self.sync_watched();
     }
 
+    /// The section `path` is shown in: the current tab's if it is in that, else the one whose
+    /// folder is nearest.
+    fn section_for(&self, path: &Path) -> Option<usize> {
+        let nearest = |path: &Path| {
+            let having = self.sections.iter().enumerate().filter(|(_, s)| s.has(path));
+            having.max_by_key(|(_, s)| s.tree.root.iter().count()).map(|(i, _)| i)
+        };
+        let current = self.current().and_then(nearest).filter(|&i| self.sections[i].has(path));
+        current.or_else(|| nearest(path))
+    }
+
+    /// The section the selected row is in.
+    fn selected_section(&self) -> Option<usize> {
+        let path = self.selected.as_ref()?;
+        let chosen = self.sections.iter().position(|s| Some(&s.tree.root) == self.selected_in.as_ref() && s.has(path));
+        chosen.or_else(|| self.section_for(path))
+    }
+
+    /// The selected row is a folder's title.
+    fn title_selected(&self) -> bool {
+        self.several() && self.multi.is_empty() && self.selected_section().is_some_and(|i| Some(&self.sections[i].tree.root) == self.selected.as_ref())
+    }
+
+    /// The rows as drawn, top to bottom.
+    fn lines(&self) -> Vec<Line> {
+        let several = self.several();
+        let mut lines = Vec::new();
+        for (section, (s, (name, root))) in self.sections.iter().zip(self.folders()).enumerate() {
+            if several {
+                lines.push(Line { section, title: true, row: Row { path: root, name, depth: 0, is_dir: true, expanded: s.open, nest: None } });
+            }
+            if s.open || !several {
+                lines.extend(s.tree.rows().into_iter().map(|row| Line { section, title: false, row }));
+            }
+        }
+        lines
+    }
+
+    /// The selected row among `lines`.
+    fn selected_line(&self, lines: &[Line]) -> Option<usize> {
+        let (path, section) = (self.selected.as_ref()?, self.selected_section()?);
+        lines.iter().position(|l| l.section == section && l.row.path == *path)
+    }
+
+    fn select_line(&mut self, line: &Line) {
+        self.selected = Some(line.row.path.clone());
+        self.selected_in = Some(self.sections[line.section].tree.root.clone());
+    }
+
     /// Neovim switched to another file: reveal and select it. Without a
-    /// root yet (launched from `/`, e.g. from Finder), the file's git root
-    /// (or its folder) becomes the root.
+    /// folder yet (launched from `/`, e.g. from Finder), the file's git root
+    /// (or its folder) becomes the main one.
     pub fn set_active(&mut self, path: PathBuf, ctx: &egui::Context) {
-        if self.tree.is_none() {
+        if self.sections.is_empty() {
             if let Some(root) = workspace_root_for(&path) {
                 self.active = Some(path.clone());
-                self.set_root(root, ctx);
+                self.set_folder(root, false, ctx);
                 return;
             }
         }
@@ -308,10 +580,14 @@ impl ExplorerView {
     }
 
     pub fn reveal(&mut self, path: &Path) {
-        if let Some(tree) = &mut self.tree {
-            if tree.reveal(path) {
+        if let Some(i) = self.section_for(path) {
+            let s = &mut self.sections[i];
+            if s.tree.reveal(path) {
+                s.open = true;
                 self.selected = Some(path.to_path_buf());
+                self.selected_in = Some(s.tree.root.clone());
                 self.scroll_to_selected = true;
+                self.scroll_to_folder = None;
             }
         }
         self.sync_watched();
@@ -319,61 +595,86 @@ impl ExplorerView {
 
     /// The expanded folders (a session keeps them).
     pub fn expanded_dirs(&self) -> Vec<PathBuf> {
-        self.tree.as_ref().map(|t| t.expanded_dirs()).unwrap_or_default()
+        self.sections.iter().flat_map(|s| s.tree.expanded_dirs()).collect()
     }
 
-    /// Exactly these folders expanded (a session's).
-    pub fn set_expanded_dirs(&mut self, dirs: &[PathBuf]) {
-        if let Some(tree) = &mut self.tree {
-            tree.set_expanded_dirs(dirs);
+    /// The folders whose sections are closed (a session keeps them).
+    pub fn closed_folders(&self) -> Vec<PathBuf> {
+        if !self.several() {
+            return Vec::new();
         }
+        self.sections.iter().filter(|s| !s.open).map(|s| s.tree.root.clone()).collect()
+    }
+
+    /// The folders as a session has them: exactly these added (those that are gone are
+    /// returned), expanded and closed.
+    pub fn restore(&mut self, added: Vec<PathBuf>, expanded: Vec<PathBuf>, closed: Vec<PathBuf>, ctx: &egui::Context) -> Vec<PathBuf> {
+        let (added, gone) = added.into_iter().partition(|d| d.is_dir());
+        self.added = added;
+        // (For the sections made from here on.)
+        self.restored = Default::default();
+        self.sync_sections(ctx);
+        for s in &mut self.sections {
+            let mine: Vec<PathBuf> = expanded.iter().filter(|d| s.has(d)).cloned().collect();
+            s.tree.set_expanded_dirs(&mine);
+            s.open = !closed.contains(&s.tree.root);
+        }
+        let later = |d: &PathBuf| !self.sections.iter().any(|s| s.has(d));
+        self.restored = (expanded.into_iter().filter(later).collect(), closed.into_iter().filter(later).collect());
         self.sync_watched();
+        gone
     }
 
     fn sync_watched(&mut self) {
-        if let (Some(tree), Some(w)) = (&self.tree, &self.watcher) {
-            *w.loaded.write().unwrap() = tree.loaded_dirs();
+        for s in &self.sections {
+            if let Some(w) = &s.watcher {
+                *w.loaded.write().unwrap() = s.tree.loaded_dirs();
+            }
         }
     }
 
-    /// Apply changes reported by the file watcher, a moment after the first
+    /// Apply changes reported by the file watchers, a moment after the first
     /// of a burst (`Settle`). Returns true if anything changed on disk.
     pub fn poll(&mut self, ctx: &egui::Context) -> bool {
-        let (Some(tree), Some(w)) = (&mut self.tree, &self.watcher) else { return false };
         let now = std::time::Instant::now();
-        self.settle.add(w.changed.try_iter(), now);
-        let dirs = match self.settle.take(now) {
-            Ok(dirs) => dirs,
-            Err(wait) => {
-                ctx.request_repaint_after(wait);
-                return false;
+        let mut changed = false;
+        for s in &mut self.sections {
+            let Some(w) = &s.watcher else { continue };
+            s.settle.add(w.changed.try_iter(), now);
+            match s.settle.take(now) {
+                Ok(dirs) => {
+                    changed |= !dirs.is_empty();
+                    for d in dirs {
+                        s.tree.refresh(&d);
+                    }
+                }
+                Err(wait) => ctx.request_repaint_after(wait),
             }
-        };
-        if dirs.is_empty() {
-            return false;
         }
-        for d in dirs {
-            tree.refresh(&d);
+        if changed {
+            self.sync_watched();
         }
-        self.sync_watched();
-        true
+        changed
     }
 
-    fn toggle_dir(&mut self, path: &Path) {
-        if let Some(tree) = &mut self.tree {
-            tree.toggle(path);
+    /// Read `dir` again wherever it is shown.
+    fn refresh(&mut self, dir: &Path) {
+        for s in self.sections.iter_mut().filter(|s| s.has(dir)) {
+            s.tree.refresh(dir);
+        }
+    }
+
+    /// Open or close a row's folder, or a section by its title.
+    fn set_open(&mut self, line: &Line, open: bool) {
+        let s = &mut self.sections[line.section];
+        if line.title {
+            s.open = open;
+        } else {
+            s.tree.set_expanded(&line.row.path, open);
         }
         self.sync_watched();
     }
 
-    fn set_dir(&mut self, path: &Path, expanded: bool) {
-        if let Some(tree) = &mut self.tree {
-            tree.set_expanded(path, expanded);
-        }
-        self.sync_watched();
-    }
-
-    /// An inline editor or the delete confirmation has the keyboard.
     /// Move `paths` into folder `dir` (dragged there): open buffers follow
     /// (`Renamed`). Not into themselves, not over an existing name.
     fn move_into(&mut self, paths: &[PathBuf], dir: &Path) -> Vec<Action> {
@@ -394,8 +695,8 @@ impl ExplorerView {
                     actions.push(Action::Error(format!("{} already exists", to.display())));
                 }
                 Ok(()) => {
-                    if let (Some(tree), Some(parent)) = (&mut self.tree, from.parent()) {
-                        tree.refresh(parent);
+                    if let Some(parent) = from.parent() {
+                        self.refresh(parent);
                     }
                     actions.push(Action::Renamed { from: from.clone(), to: to.clone() });
                     moved.push(to);
@@ -454,18 +755,16 @@ impl ExplorerView {
 
     /// What a row's menu acts on: the selection when the row is in it, else
     /// just the row (which becomes the selection).
-    fn targets_for(&mut self, row: &Row) -> Vec<PathBuf> {
-        if !self.is_selected(&row.path) {
-            self.selected = Some(row.path.clone());
+    fn targets_for(&mut self, line: &Line) -> Vec<PathBuf> {
+        if !self.is_selected(&line.row.path) {
+            self.select_line(line);
             self.multi.clear();
         }
         self.selection()
     }
 
-    fn set_nest(&mut self, path: &Path, open: bool) {
-        if let Some(tree) = &mut self.tree {
-            tree.set_nest(path, open);
-        }
+    fn set_nest(&mut self, line: &Line, open: bool) {
+        self.sections[line.section].tree.set_nest(&line.row.path, open);
     }
 
     /// The pane that has the keyboard (while the side bar does) is the Outline.
@@ -516,13 +815,15 @@ impl ExplorerView {
         self.trees.entry("outline".to_owned()).or_default()
     }
 
+    /// An inline editor or the delete confirmation has the keyboard.
     pub fn wants_keyboard(&self) -> bool {
         self.edit.is_some() || self.confirm_delete.is_some()
     }
 
     fn selected_row(&self) -> Option<Row> {
         let sel = self.selected.as_ref()?;
-        let visible = self.tree.as_ref()?.rows().into_iter().find(|r| &r.path == sel);
+        let mut lines = self.lines();
+        let visible = self.selected_line(&lines).map(|i| lines.swap_remove(i).row);
         // The selection may be inside a collapsed folder.
         visible.or_else(|| {
             sel.exists().then(|| Row {
@@ -537,20 +838,22 @@ impl ExplorerView {
     }
 
     /// Folder for a new entry: the selected folder, else the selected
-    /// file's folder, else the root.
+    /// file's folder, else the current one.
     fn target_dir(&self, at: Option<&Row>) -> Option<PathBuf> {
         match at {
             Some(r) if r.is_dir => Some(r.path.clone()),
             Some(r) => r.path.parent().map(Path::to_path_buf),
-            None => self.root().map(Path::to_path_buf),
+            None => self.current().map(Path::to_path_buf),
         }
     }
 
-    fn start_new(&mut self, folder: bool, at: Option<Row>) {
-        let Some(dir) = self.target_dir(at.as_ref()) else { return };
-        if self.root() != Some(dir.as_path()) {
-            self.set_dir(&dir, true);
-        }
+    fn start_new(&mut self, folder: bool, dir: Option<PathBuf>) {
+        let Some((dir, i)) = dir.and_then(|d| self.section_for(&d).map(|i| (d, i))) else { return };
+        let s = &mut self.sections[i];
+        s.open = true;
+        // (The folder itself is no row of its tree.)
+        s.tree.set_expanded(&dir, true);
+        self.sync_watched();
         let kind = if folder { EditKind::NewFolder } else { EditKind::NewFile };
         self.edit = Some(Edit { kind, dir, text: String::new(), focus: true });
         self.focused = true;
@@ -567,13 +870,11 @@ impl ExplorerView {
 
     /// Re-read `dir` and select `path` (after a change made here).
     fn show_path(&mut self, dir: &Path, path: &Path) {
-        if let Some(tree) = &mut self.tree {
-            tree.refresh(dir);
-            tree.reveal(path);
-            // A nested new path ("a/b.rs") created folders below `dir`.
-            if let Some(parent) = path.parent() {
-                tree.refresh(parent);
-            }
+        self.refresh(dir);
+        self.reveal(path);
+        // A nested new path ("a/b.rs") created folders below `dir`.
+        if let Some(parent) = path.parent() {
+            self.refresh(parent);
         }
         self.selected = Some(path.to_path_buf());
         self.scroll_to_selected = true;
@@ -644,30 +945,34 @@ impl ExplorerView {
             return vec![Action::Error(e)];
         }
         // Select the next row (or the previous one at the end).
-        if let Some(rows) = self.tree.as_ref().map(Tree::rows) {
-            if let Some(i) = rows.iter().position(|r| r.path == path) {
-                let after = rows[i + 1..].iter().find(|r| !r.path.starts_with(path));
-                let pick = after.or_else(|| rows[..i].last());
-                self.selected = pick.map(|r| r.path.clone());
+        let lines = self.lines();
+        if let Some(i) = lines.iter().position(|l| !l.title && l.row.path == path) {
+            let after = lines[i + 1..].iter().find(|l| !l.row.path.starts_with(path));
+            let pick = after.filter(|l| l.section == lines[i].section).or_else(|| lines[..i].last());
+            self.selected = None;
+            if let Some(line) = pick {
+                self.select_line(line);
             }
         }
-        if let (Some(tree), Some(parent)) = (&mut self.tree, path.parent()) {
-            tree.refresh(parent);
+        if let Some(parent) = path.parent() {
+            self.refresh(parent);
         }
         self.sync_watched();
         vec![Action::Deleted(path.to_path_buf())]
     }
 
+    /// `path` from the folder it is shown in. (That folder itself: its path.)
     fn relative(&self, path: &Path) -> String {
-        self.root()
-            .and_then(|r| path.strip_prefix(r).ok())
-            .unwrap_or(path)
-            .to_string_lossy()
-            .into_owned()
+        let root = self.section_for(path).map(|i| self.sections[i].tree.root.as_path());
+        let rel = root.and_then(|r| path.strip_prefix(r).ok()).filter(|r| !r.as_os_str().is_empty());
+        rel.unwrap_or(path).to_string_lossy().into_owned()
     }
 
-    /// Context menu entries for a row (or the root title when `row` is None).
-    fn menu(&mut self, ui: &mut egui::Ui, row: Option<&Row>, actions: &mut Vec<Action>) {
+    /// Context menu entries for a row, a folder of the window or the window.
+    fn menu(&mut self, ui: &mut egui::Ui, of: Of, actions: &mut Vec<Action>) {
+        let line = if let Of::Row(line) = of { Some(line) } else { None };
+        let row = line.map(|l| &l.row);
+        let folder = if let Of::Folder(i) = of { self.sections.get(i).map(|s| s.tree.root.clone()) } else { None };
         let is_dir = row.is_none_or(|r| r.is_dir);
         if let Some(r) = row.filter(|r| !r.is_dir) {
             if ui.button("Open").clicked() {
@@ -678,15 +983,18 @@ impl ExplorerView {
             }
             ui.separator();
         }
-        if ui.button("New File…").clicked() {
-            self.start_new(false, row.cloned());
+        if row.is_some() || folder.is_some() {
+            let dir = folder.clone().or_else(|| self.target_dir(row));
+            if ui.button("New File…").clicked() {
+                self.start_new(false, dir.clone());
+            }
+            if ui.button("New Folder…").clicked() {
+                self.start_new(true, dir);
+            }
+            ui.separator();
         }
-        if ui.button("New Folder…").clicked() {
-            self.start_new(true, row.cloned());
-        }
-        ui.separator();
-        let path = row.map(|r| r.path.clone()).or_else(|| self.root().map(Path::to_path_buf));
-        let targets = row.map(|r| self.targets_for(r)).unwrap_or_default();
+        let path = row.map(|r| r.path.clone()).or(folder.clone());
+        let targets = line.map(|l| self.targets_for(l)).unwrap_or_default();
         let many = targets.len() > 1;
         if let (true, Some(_)) = (self.agent, row) {
             if ui.button("Send to Agent").clicked() {
@@ -694,14 +1002,17 @@ impl ExplorerView {
             }
             ui.separator();
         }
-        if let Some(path) = path.clone() {
+        if let Some(path) = path {
             if is_dir && row.is_some() && ui.button("Open as Root").clicked() {
                 actions.push(Action::SetRoot(path.clone()));
             }
             if is_dir && row.is_some() && ui.button("Open in New Tab").clicked() {
                 actions.push(Action::OpenInNewTab(path.clone()));
             }
-            // (A folder row: that folder; the header: the root.)
+            if is_dir && self.terminal && ui.button("Open in Terminal").clicked() {
+                actions.push(Action::Terminal(path.clone()));
+            }
+            // (A folder row: that folder; a title or the header: the folder it is of.)
             if is_dir {
                 let marked = self.bookmarks.contains(&path);
                 if ui.button(if marked { "Remove Bookmark" } else { "Bookmark This Folder" }).clicked() {
@@ -722,56 +1033,67 @@ impl ExplorerView {
                 let text: Vec<String> = all.iter().map(|p| self.relative(p)).collect();
                 actions.push(Action::CopyText(text.join("\n")));
             }
+            ui.separator();
         }
         if let Some(r) = row {
-            ui.separator();
             if !many && ui.button("Rename…").clicked() {
                 self.start_rename(r.path.clone());
             }
             if ui.button("Move to Trash").clicked() {
                 self.confirm_delete = Some(targets.clone());
             }
-        } else {
-            ui.separator();
-            if ui.button("Refresh").clicked() {
-                self.refresh_all();
-            }
-            if ui.button("Collapse All").clicked() {
-                if let Some(t) = &mut self.tree {
-                    t.collapse_all();
-                }
-            }
-            ui.separator();
-            // Ignored files (.gitignore) shown or not; related files nested.
-            let mut ignored = self.show_ignored;
-            if ui.checkbox(&mut ignored, "Show Ignored Files").changed() {
-                self.show_ignored = ignored;
-                if let Some(t) = &mut self.tree {
-                    t.show_ignored = ignored;
-                }
-                self.refresh_all();
-            }
-            let mut nesting = self.tree.as_ref().is_none_or(|t| t.nesting);
-            if ui.checkbox(&mut nesting, "Nest Related Files").changed() {
-                self.nesting = nesting;
-                if let Some(t) = &mut self.tree {
-                    t.nesting = nesting;
-                }
-            }
-            ui.separator();
-            if ui.button("Open Folder…").clicked() {
-                actions.push(Action::PickRoot);
-            }
-            if ui.button("Open Folder in New Tab…").clicked() {
-                actions.push(Action::PickTabRoot);
-            }
-            if let Some(parent) = self.root().and_then(Path::parent) {
-                if ui.button("Go to Parent Folder").clicked() {
-                    actions.push(Action::SetRoot(parent.to_path_buf()));
-                }
-            }
-            actions.extend(self.bookmark_items(ui));
+            return;
         }
+        // Which folders the window has.
+        if ui.button("Add Folder to Window…").clicked() {
+            actions.push(Action::PickAddFolder);
+        }
+        if let Some(dir) = folder.clone().filter(|d| self.main.as_ref() != Some(d)) {
+            if self.added.contains(&dir) {
+                if ui.button("Remove from Window").clicked() {
+                    actions.push(Action::RemoveFolder(dir));
+                }
+            } else if ui.button("Keep in Window").on_hover_text("It is here for a tab, and goes with it").clicked() {
+                actions.push(Action::AddFolder(dir));
+            }
+        }
+        ui.separator();
+        if ui.button("Refresh").clicked() {
+            self.refresh_all();
+        }
+        if ui.button("Collapse All").clicked() {
+            // (A title's: that folder.)
+            for s in self.sections.iter_mut().filter(|s| folder.as_ref().is_none_or(|f| *f == s.tree.root)) {
+                s.tree.collapse_all();
+            }
+        }
+        ui.separator();
+        // Ignored files (.gitignore) shown or not; related files nested.
+        let mut ignored = self.show_ignored;
+        if ui.checkbox(&mut ignored, "Show Ignored Files").changed() {
+            self.set_show_ignored(ignored);
+        }
+        let mut nesting = self.nesting;
+        if ui.checkbox(&mut nesting, "Nest Related Files").changed() {
+            self.nesting = nesting;
+            for s in &mut self.sections {
+                s.tree.nesting = nesting;
+            }
+        }
+        ui.separator();
+        if ui.button("Open Folder…").clicked() {
+            actions.push(Action::PickRoot);
+        }
+        if ui.button("Open Folder in New Tab…").clicked() {
+            actions.push(Action::PickTabRoot);
+        }
+        // (It is the current tab's folder that changes.)
+        if let Some(parent) = folder.as_deref().filter(|f| self.current() == Some(*f)).and_then(Path::parent) {
+            if ui.button("Go to Parent Folder").clicked() {
+                actions.push(Action::SetRoot(parent.to_path_buf()));
+            }
+        }
+        actions.extend(self.bookmark_items(ui));
     }
 
     /// The bookmarks by name, the folder beside it dimmed. A folder that is
@@ -800,11 +1122,7 @@ impl ExplorerView {
     }
 
     fn refresh_all(&mut self) {
-        if let Some(tree) = &mut self.tree {
-            for dir in tree.loaded_dirs() {
-                tree.refresh(&dir);
-            }
-        }
+        self.sections.iter_mut().for_each(Section::refresh_all);
         self.sync_watched();
     }
 
@@ -825,13 +1143,16 @@ impl ExplorerView {
         let row = self.selected_row();
         match key {
             Key::A => {
-                self.start_new(mods.shift, row);
+                self.start_new(mods.shift, self.target_dir(row.as_ref()));
                 return None;
             }
             Key::R if mods.shift => {
                 self.refresh_all();
                 return None;
             }
+            // (Not a folder of the window itself.)
+            Key::R | Key::F2 | Key::D | Key::Delete if self.title_selected() => return None,
+            Key::Backspace if mods.mac_cmd && self.title_selected() => return None,
             Key::R | Key::F2 => {
                 if let Some(r) = row {
                     self.start_rename(r.path);
@@ -854,14 +1175,14 @@ impl ExplorerView {
             Key::V => return row.filter(|r| !r.is_dir).map(|r| Action::OpenSplit(r.path)),
             _ => {}
         }
-        let rows = self.tree.as_ref()?.rows();
-        if rows.is_empty() {
+        let lines = self.lines();
+        if lines.is_empty() {
             return (key == Key::Escape).then_some(Action::FocusEditor);
         }
-        let idx = self.selected.as_ref().and_then(|s| rows.iter().position(|r| &r.path == s));
-        let cur = idx.map(|i| rows[i].clone());
+        let idx = self.selected_line(&lines);
+        let cur = idx.map(|i| &lines[i]);
         let select = |this: &mut Self, i: usize| {
-            this.selected = Some(rows[i.min(rows.len() - 1)].path.clone());
+            this.select_line(&lines[i.min(lines.len() - 1)]);
             this.multi.clear();
             this.scroll_to_selected = true;
         };
@@ -870,23 +1191,24 @@ impl ExplorerView {
             Key::ArrowUp | Key::K => select(self, idx.map_or(0, |i| i.saturating_sub(1))),
             Key::ArrowDown | Key::J => select(self, idx.map_or(0, |i| i + 1)),
             Key::Home => select(self, 0),
-            Key::End => select(self, rows.len() - 1),
-            Key::ArrowRight | Key::L => match &cur {
-                Some(r) if r.is_dir && !r.expanded => self.set_dir(&r.path, true),
-                Some(r) if r.nest == Some(false) => self.set_nest(&r.path, true),
-                Some(r) if r.is_dir => {
+            Key::End => select(self, lines.len() - 1),
+            Key::ArrowRight | Key::L => match cur {
+                Some(l) if l.row.is_dir && !l.row.expanded => self.set_open(l, true),
+                Some(l) if l.row.nest == Some(false) => self.set_nest(l, true),
+                Some(l) if l.row.is_dir => {
                     let i = idx.unwrap();
-                    if rows.get(i + 1).is_some_and(|n| n.depth > r.depth) {
+                    if lines.get(i + 1).is_some_and(|n| !n.title && (l.title || n.row.depth > l.row.depth)) {
                         select(self, i + 1);
                     }
                 }
                 _ => {}
             },
-            Key::ArrowLeft | Key::H => match &cur {
-                Some(r) if r.is_dir && r.expanded => self.set_dir(&r.path, false),
-                Some(r) if r.nest == Some(true) => self.set_nest(&r.path, false),
-                Some(r) => {
-                    let parent = rows[..idx.unwrap()].iter().rposition(|p| p.depth < r.depth);
+            Key::ArrowLeft | Key::H => match cur {
+                Some(l) if l.row.is_dir && l.row.expanded => self.set_open(l, false),
+                Some(l) if l.row.nest == Some(true) => self.set_nest(l, false),
+                Some(l) if l.title => {}
+                Some(l) => {
+                    let parent = lines[..idx.unwrap()].iter().rposition(|p| p.title || p.row.depth < l.row.depth);
                     if let Some(p) = parent {
                         select(self, p);
                     }
@@ -894,8 +1216,8 @@ impl ExplorerView {
                 None => select(self, 0),
             },
             Key::Enter | Key::Space | Key::O => match cur {
-                Some(r) if r.is_dir => self.toggle_dir(&r.path),
-                Some(r) => return Some(Action::Open(r.path)),
+                Some(l) if l.row.is_dir => self.set_open(l, !l.row.expanded),
+                Some(l) => return Some(Action::Open(l.row.path.clone())),
                 None => select(self, 0),
             },
             _ => {}
@@ -968,28 +1290,34 @@ impl ExplorerView {
         }
         let dots_color = if btn_resp.hovered() { colors.fg } else { colors.dim };
         ui.painter().text(btn.center(), Align2::CENTER_CENTER, "⋯", font.clone(), dots_color);
-        egui::Popup::menu(&btn_resp).show(|ui| self.menu(ui, None, &mut actions));
+        let of = if self.sections.len() == 1 { Of::Folder(0) } else { Of::Window };
+        egui::Popup::menu(&btn_resp).show(|ui| self.menu(ui, of, &mut actions));
 
-        // The project name; right-click for the same menu.
-        let root_name = self
-            .root()
-            .and_then(|r| r.file_name())
-            .map(|n| n.to_string_lossy().to_uppercase())
-            .unwrap_or_default();
         let mut bold = fonts.sidebar_font_id(true);
         bold.size = (self.font_size * crate::style::BADGE).round();
-        let (title, title_resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::CLICK);
-        ui.painter().text(Pos2::new(title.min.x + 10.0, title.center().y), Align2::LEFT_CENTER, root_name, bold, colors.fg);
-        title_resp.context_menu(|ui| self.menu(ui, None, &mut actions));
-
-        let Some(rows) = self.tree.as_ref().map(Tree::rows) else { return actions };
+        let lines = self.lines();
+        let several = self.several();
+        if !several {
+            // The project name; right-click for the same menu. (Each of several folders has a
+            // title among the rows.)
+            let name = self.folders().first().map(|(name, _)| name.to_uppercase()).unwrap_or_default();
+            let (title, title_resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::CLICK);
+            ui.painter().text(Pos2::new(title.min.x + 10.0, title.center().y), Align2::LEFT_CENTER, name, bold.clone(), colors.fg);
+            let of = if self.sections.is_empty() { Of::Window } else { Of::Folder(0) };
+            title_resp.context_menu(|ui| self.menu(ui, of, &mut actions));
+        }
+        let Some(first) = self.sections.first().map(|s| s.tree.root.clone()) else { return actions };
         // Where an inline "new entry" row goes: right after its folder.
         let new_at = self.edit.as_ref().and_then(|e| match e.kind {
             EditKind::Rename(_) => None,
-            _ if Some(e.dir.as_path()) == self.root() => Some((0, 0)),
-            _ => rows.iter().position(|r| r.path == e.dir).map(|i| (i + 1, rows[i].depth + 1)),
+            _ if !several && e.dir == first => Some((0, 0)),
+            _ => lines.iter().position(|l| l.row.path == e.dir).map(|i| (i + 1, if lines[i].title { 0 } else { lines[i].row.depth + 1 })),
         });
         let scroll_to = std::mem::take(&mut self.scroll_to_selected);
+        let scroll_to_folder = self.scroll_to_folder.take();
+        // The current tab page's folder is marked when there is another it could be.
+        let current = self.current().filter(|c| several || *c != first).map(Path::to_path_buf);
+        let selected_section = self.selected_section();
         #[cfg(test)]
         {
             self.selected_row = Rect::NOTHING;
@@ -1003,22 +1331,23 @@ impl ExplorerView {
         let rest = ui.available_height();
         let body = if self.outline_enabled && self.outline_open { pane_body(rest, row_h, self.outline_height) } else { 0.0 };
         let lists = if self.outline_enabled { (rest - row_h - body).max(row_h * 2.0) } else { rest };
-        ScrollArea::vertical().id_salt(self.root().map(Path::to_path_buf)).max_height(lists).auto_shrink([false, false]).show(ui, |ui| {
+        ScrollArea::vertical().id_salt(&first).max_height(lists).auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
-            for (i, row) in rows.iter().enumerate() {
+            for (i, line) in lines.iter().enumerate() {
+                let row = &line.row;
                 if let Some((at, depth)) = new_at {
                     if at == i {
                         actions.extend(self.edit_row(ui, None, depth, row_h, &font, colors, ppp));
                     }
                 }
-                let renaming = matches!(&self.edit, Some(Edit { kind: EditKind::Rename(p), .. }) if p == &row.path);
+                let renaming = !line.title && matches!(&self.edit, Some(Edit { kind: EditKind::Rename(p), .. }) if p == &row.path);
                 if renaming {
                     actions.extend(self.edit_row(ui, Some(row), row.depth, row_h, &font, colors, ppp));
                     continue;
                 }
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::click_and_drag());
                 // Dragged: the selection if this row is in it, else the row.
-                if resp.drag_started() {
+                if resp.drag_started() && !line.title {
                     let paths = if self.is_selected(&row.path) { self.selection() } else { vec![row.path.clone()] };
                     resp.dnd_set_drag_payload(paths);
                 }
@@ -1030,8 +1359,13 @@ impl ExplorerView {
                 if let (Some(dir), Some(paths)) = (drop_dir.clone(), resp.dnd_release_payload::<Vec<PathBuf>>()) {
                     actions.extend(self.move_into(&paths, &dir));
                 }
-                resp.context_menu(|ui| self.menu(ui, Some(row), &mut actions));
-                let selected = self.is_selected(&row.path);
+                resp.context_menu(|ui| self.menu(ui, if line.title { Of::Folder(line.section) } else { Of::Row(line) }, &mut actions));
+                // (A file can be in two sections, one folder inside the other: only where it was chosen.)
+                let selected = self.is_selected(&row.path) && (!self.multi.is_empty() || selected_section == Some(line.section));
+                // (With its files below it.)
+                if scroll_to_folder.as_ref() == Some(&row.path) && (line.title || self.section_for(&row.path) == Some(line.section)) {
+                    resp.scroll_to_me(Some(egui::Align::Min));
+                }
                 // (Before the check below: a row out of sight is the one to scroll to.)
                 if selected && scroll_to {
                     resp.scroll_to_me(None);
@@ -1050,22 +1384,40 @@ impl ExplorerView {
                 if drop_here {
                     p.rect_stroke(rect.shrink(0.5), 0.0, Stroke::new(crate::style::HAIRLINE, colors.accent), egui::StrokeKind::Inside);
                 }
-                // The name keeps the text color; git status and problems show
-                // only in the badges after it.
-                let name_end = Self::paint_decoration(ui, row, rect, &font, decos, deco_colors);
-                self.paint_row(ui, row, rect, name_end, &font, colors, ppp);
+                let is_current = current.as_ref() == Some(&row.path);
+                if is_current {
+                    let bar = Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height()));
+                    p.rect_filled(bar, 0.0, colors.accent);
+                }
+                if line.title {
+                    if i > 0 {
+                        p.hline(rect.x_range(), rect.min.y + 0.5, Stroke::new(crate::style::HAIRLINE, colors.chrome().line()));
+                    }
+                    // (Closed, it says for its files what a folder's row does.)
+                    let end = if row.expanded { rect.max.x - 12.0 } else { Self::paint_decoration(ui, row, rect, &font, decos, deco_colors) };
+                    let x = rect.min.x + 10.0;
+                    paint_chevron(ui.painter(), Pos2::new(x + 5.0, rect.center().y), row.expanded, colors.dim);
+                    let color = if is_current { colors.fg } else { colors.fg.gamma_multiply(0.7) };
+                    let galley = truncated(ui.painter(), &row.name.to_uppercase(), &bold, color, end - x - 16.0);
+                    ui.painter().galley(Pos2::new(x + 16.0, rect.center().y - galley.size().y / 2.0), galley, color);
+                } else {
+                    // The name keeps the text color; git status and problems show
+                    // only in the badges after it.
+                    let name_end = Self::paint_decoration(ui, row, rect, &font, decos, deco_colors);
+                    self.paint_row(ui, row, rect, name_end, &font, colors, ppp);
+                }
                 // Cmd-click adds or removes a row; Shift-click selects the
                 // rows from the last one clicked.
                 let mods = ui.input(|i| i.modifiers);
-                if resp.clicked() && (mods.command || mods.shift) {
+                if resp.clicked() && (mods.command || mods.shift) && !line.title {
                     self.focused = true;
                     self.outline_focus = false;
                     if mods.shift {
-                        let anchor = self.selected.as_ref().and_then(|s| rows.iter().position(|r| &r.path == s)).unwrap_or(i);
+                        let anchor = self.selected_line(&lines).unwrap_or(i);
                         let (a, b) = (anchor.min(i), anchor.max(i));
-                        self.multi = rows[a..=b].iter().map(|r| r.path.clone()).collect();
+                        self.multi = lines[a..=b].iter().filter(|l| !l.title).map(|l| l.row.path.clone()).collect();
                     } else {
-                        if self.multi.is_empty() {
+                        if self.multi.is_empty() && !self.title_selected() {
                             self.multi.extend(self.selected.clone());
                         }
                         match self.multi.iter().position(|p| p == &row.path) {
@@ -1074,11 +1426,11 @@ impl ExplorerView {
                             }
                             None => self.multi.push(row.path.clone()),
                         }
-                        self.selected = Some(row.path.clone());
+                        self.select_line(line);
                     }
                 } else if resp.clicked() {
                     self.multi.clear();
-                    self.selected = Some(row.path.clone());
+                    self.select_line(line);
                     self.focused = true;
                     self.outline_focus = false;
                     // A nesting file's chevron shows or hides what's under
@@ -1087,29 +1439,28 @@ impl ExplorerView {
                     let chevron_x = rect.min.x + 10.0 + row.depth as f32 * indent + 12.0;
                     let on_chevron = resp.interact_pointer_pos().is_some_and(|p| p.x < chevron_x);
                     if row.is_dir {
-                        self.toggle_dir(&row.path);
+                        self.set_open(line, !row.expanded);
                     } else if row.nest.is_some() && on_chevron {
-                        self.set_nest(&row.path, row.nest != Some(true));
+                        self.set_nest(line, row.nest != Some(true));
                     } else {
                         actions.push(Action::Open(row.path.clone()));
                     }
                 }
             }
             if let Some((at, depth)) = new_at {
-                if at >= rows.len() {
+                if at >= lines.len() {
                     actions.extend(self.edit_row(ui, None, depth, row_h, &font, colors, ppp));
                 }
             }
-            // Below the rows: the root takes drops.
+            // Below the rows: the folder they are of (the last one) takes drops.
             let rest = ui.available_rect_before_wrap();
             if rest.height() > 0.0 {
                 let resp = ui.allocate_rect(rest, Sense::hover());
-                if let (Some(root), Some(paths)) = (self.root().map(Path::to_path_buf), resp.dnd_release_payload::<Vec<PathBuf>>()) {
-                    actions.extend(self.move_into(&paths, &root));
+                let last = self.sections.last().map_or(first.clone(), |s| s.tree.root.clone());
+                if let Some(paths) = resp.dnd_release_payload::<Vec<PathBuf>>() {
+                    actions.extend(self.move_into(&paths, &last));
                 }
-                if let Some(root) = self.root() {
-                    targets.push((rest, root.to_path_buf()));
-                }
+                targets.push((rest, last));
             }
         });
         if self.outline_enabled {
@@ -1570,7 +1921,8 @@ mod tests {
 
     fn view_with(root: &Path) -> ExplorerView {
         let mut v = ExplorerView::new(true, true, 13.0);
-        v.tree = Some(Tree::new(root.to_path_buf(), true));
+        v.main = Some(root.to_path_buf());
+        v.sections.push(Section::new(Tree::new(root.to_path_buf(), true), true, &egui::Context::default()));
         v
     }
 
@@ -1590,34 +1942,33 @@ mod tests {
         let ctx = egui::Context::default();
         let (a, b) = (folder("a", &["src/deep", "docs"]), folder("b", &["lib"]));
         let mut v = ExplorerView::new(true, true, 13.0);
-        v.set_root(a.clone(), &ctx);
-        v.set_dir(&a.join("src"), true);
-        v.set_dir(&a.join("src/deep"), true);
+        v.set_folder(a.clone(), false, &ctx);
+        v.sections[0].tree.set_expanded(&a.join("src"), true);
+        v.sections[0].tree.set_expanded(&a.join("src/deep"), true);
         v.selected = Some(a.join("src"));
-        v.set_root(b.clone(), &ctx);
-        assert_eq!(v.root(), Some(b.as_path()));
+        v.set_folder(b.clone(), false, &ctx);
+        assert_eq!(v.main(), Some(b.as_path()));
         assert!(v.expanded_dirs().is_empty() && v.selected.is_none());
-        v.set_dir(&b.join("lib"), true);
+        v.sections[0].tree.set_expanded(&b.join("lib"), true);
         // The folder changed while it was away: the open folders are read again.
         std::fs::create_dir_all(a.join("src/new")).unwrap();
-        v.set_root(a.clone(), &ctx);
+        v.set_folder(a.clone(), false, &ctx);
         assert_eq!(v.expanded_dirs(), [a.join("src"), a.join("src/deep")]);
         assert_eq!(v.selected, Some(a.join("src")));
         assert!(v
+            .sections[0]
             .tree
-            .as_ref()
-            .unwrap()
             .rows()
             .iter()
             .any(|r| r.path == a.join("src/new")));
         // The watcher is on the shown one.
         std::fs::write(a.join("src/x.txt"), "x").unwrap();
-        let w = v.watcher.as_ref().unwrap();
+        let w = v.sections[0].watcher.as_ref().unwrap();
         assert!(w
             .changed
             .recv_timeout(std::time::Duration::from_secs(5))
             .is_ok());
-        v.set_root(b.clone(), &ctx);
+        v.set_folder(b.clone(), false, &ctx);
         assert_eq!(v.expanded_dirs(), [b.join("lib")]);
         for d in [a, b] {
             let _ = std::fs::remove_dir_all(d);
@@ -1632,18 +1983,175 @@ mod tests {
             .collect();
         let mut v = ExplorerView::new(true, true, 13.0);
         for d in &dirs {
-            v.set_root(d.clone(), &ctx);
-            v.set_dir(&d.join("x"), true);
+            v.set_folder(d.clone(), false, &ctx);
+            v.sections[0].tree.set_expanded(&d.join("x"), true);
         }
         assert_eq!(v.cache.len(), KEEP_TREES);
         // The oldest is gone (comes back closed), a recent one kept its open folder.
-        v.set_root(dirs[0].clone(), &ctx);
+        v.set_folder(dirs[0].clone(), false, &ctx);
         assert!(v.expanded_dirs().is_empty());
-        v.set_root(dirs[dirs.len() - 2].clone(), &ctx);
+        v.set_folder(dirs[dirs.len() - 2].clone(), false, &ctx);
         assert_eq!(v.expanded_dirs(), [dirs[dirs.len() - 2].join("x")]);
         for d in dirs {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    /// Each line as `name`, or `[name]` for a title, indented, with a "*" where it is selected.
+    fn drawn(v: &ExplorerView) -> Vec<String> {
+        let lines = v.lines();
+        let selected = v.selected_line(&lines);
+        let one = |(i, l): (usize, &Line)| {
+            let name = if l.title { format!("[{}]", l.row.name) } else { format!("{}{}", "  ".repeat(l.row.depth), l.row.name) };
+            format!("{name}{}", if selected == Some(i) { " *" } else { "" })
+        };
+        lines.iter().enumerate().map(one).collect()
+    }
+
+    #[test]
+    fn folders_are_sections_the_main_one_the_added_then_the_tabs() {
+        let ctx = egui::Context::default();
+        let w = folder("sections", &["one/src", "two/lib", "three/doc", "four"]);
+        let dir = |d: &str| w.join(d);
+        let mut v = ExplorerView::new(true, true, 13.0);
+        v.set_folder(dir("one"), false, &ctx);
+        // One folder: no titles.
+        assert_eq!(drawn(&v), ["src"]);
+        v.add_folder(&dir("two"), &ctx).unwrap();
+        assert_eq!(drawn(&v), ["[one]", "src", "[two]", "lib"]);
+        assert_eq!((v.main(), v.current()), (Some(dir("one").as_path()), Some(dir("one").as_path())));
+        // Twice is once, the main one isn't added, and what is no folder isn't either.
+        v.add_folder(&dir("two"), &ctx).unwrap();
+        v.add_folder(&dir("one"), &ctx).unwrap();
+        assert!(v.add_folder(&dir("nowhere"), &ctx).is_err());
+        assert_eq!(v.added(), [dir("two")]);
+        // A tab goes to a folder of its own: a section more, the others as they were.
+        v.set_folder(dir("three"), true, &ctx);
+        v.set_tab_folders(vec![dir("three")], &ctx);
+        assert_eq!(drawn(&v), ["[one]", "src", "[two]", "lib", "[three]", "doc"]);
+        assert_eq!((v.main(), v.current()), (Some(dir("one").as_path()), Some(dir("three").as_path())));
+        assert_eq!(v.scroll_to_folder, Some(dir("three")));
+        // Two tabs in it: once. One in a folder inside another: shown there, opened.
+        v.set_tab_folders(vec![dir("three"), dir("three"), dir("one/src")], &ctx);
+        assert_eq!(v.folders().len(), 3);
+        v.set_folder(dir("one/src"), true, &ctx);
+        assert_eq!(v.current(), Some(dir("one/src").as_path()));
+        assert_eq!(v.expanded_dirs(), [dir("one/src")]);
+        // Back in the first tab: nothing goes while the others are there.
+        v.set_folder(dir("one"), false, &ctx);
+        assert_eq!(v.folders().len(), 3);
+        // `:tcd` elsewhere takes its section's place; the tabs closed take theirs along. The
+        // added one stays until it is removed.
+        v.set_tab_folders(vec![dir("four")], &ctx);
+        assert_eq!(drawn(&v), ["[one]", "src", "[two]", "lib", "[four]"]);
+        v.set_tab_folders(vec![], &ctx);
+        assert_eq!(drawn(&v), ["[one]", "src", "[two]", "lib"]);
+        assert!(v.remove_folder(&dir("one"), &ctx).unwrap_err().contains("main folder"));
+        assert!(v.remove_folder(&dir("four"), &ctx).is_err());
+        // Removed while a tab has it: it stays for the tab.
+        v.set_tab_folders(vec![dir("two")], &ctx);
+        v.remove_folder(&dir("two"), &ctx).unwrap();
+        assert_eq!(drawn(&v), ["[one]", "src", "[two]", "lib"]);
+        v.set_tab_folders(vec![], &ctx);
+        assert_eq!(drawn(&v), ["src"]);
+        let _ = std::fs::remove_dir_all(w);
+    }
+
+    #[test]
+    fn a_tabs_folder_around_the_main_one_gets_a_section_and_rows_are_told_apart() {
+        let ctx = egui::Context::default();
+        let w = folder("around", &["one/src"]);
+        std::fs::write(w.join("one/a.rs"), "").unwrap();
+        std::fs::write(w.join("one/b.rs"), "").unwrap();
+        let mut v = ExplorerView::new(true, true, 13.0);
+        v.set_folder(w.join("one"), false, &ctx);
+        v.add_folder(&w, &ctx).unwrap();
+        v.sections[1].tree.set_expanded(&w.join("one"), true);
+        // The file is in both; it is shown in the current tab's, the main one.
+        v.set_active(w.join("one/a.rs"), &ctx);
+        let name = w.file_name().unwrap().to_string_lossy();
+        let outer = format!("[{name}]");
+        assert_eq!(drawn(&v), ["[one]", "src", "a.rs *", "b.rs", outer.as_str(), "one", "  src", "  a.rs", "  b.rs"]);
+        // Chosen in the other section, the keys go on from there.
+        let lines = v.lines();
+        v.select_line(&lines[7]);
+        v.key(Key::J, Modifiers::NONE);
+        assert_eq!(v.selected_line(&v.lines()), Some(8));
+        let _ = std::fs::remove_dir_all(w);
+    }
+
+    #[test]
+    fn keys_go_over_the_titles_and_close_the_sections() {
+        let ctx = egui::Context::default();
+        let w = folder("titles", &["one/src", "two/lib"]);
+        let mut v = ExplorerView::new(true, true, 13.0);
+        v.set_folder(w.join("one"), false, &ctx);
+        v.add_folder(&w.join("two"), &ctx).unwrap();
+        let press = |v: &mut ExplorerView, keys: &[Key]| keys.iter().for_each(|&k| assert_eq!(v.key(k, Modifiers::NONE), None, "{k:?}"));
+        press(&mut v, &[Key::J, Key::J, Key::J]);
+        assert_eq!(drawn(&v), ["[one]", "src", "[two] *", "lib"]);
+        // A title is no file: no renaming, no Trash.
+        press(&mut v, &[Key::R, Key::D]);
+        assert!(v.edit.is_none() && v.confirm_delete.is_none());
+        press(&mut v, &[Key::H, Key::H]);
+        assert_eq!(drawn(&v), ["[one]", "src", "[two] *"]);
+        assert_eq!(v.closed_folders(), [w.join("two")]);
+        // A new file in a closed folder opens it.
+        press(&mut v, &[Key::A]);
+        assert_eq!(v.edit.take().unwrap().dir, w.join("two"));
+        assert_eq!(drawn(&v), ["[one]", "src", "[two] *", "lib"]);
+        press(&mut v, &[Key::L]);
+        assert_eq!(drawn(&v), ["[one]", "src", "[two]", "lib *"]);
+        // From a top row to its folder's title.
+        press(&mut v, &[Key::H]);
+        assert_eq!(drawn(&v), ["[one]", "src", "[two] *", "lib"]);
+        // The file edited opens a closed section it is in.
+        press(&mut v, &[Key::Enter]);
+        v.set_active(w.join("two/lib/x.rs"), &ctx);
+        assert!(v.closed_folders().is_empty());
+        let _ = std::fs::remove_dir_all(w);
+    }
+
+    #[test]
+    fn a_session_brings_the_folders_back_also_the_tabs_that_come_later() {
+        let ctx = egui::Context::default();
+        let w = folder("restore", &["one/src", "two/lib", "three/doc/deep"]);
+        let dir = |d: &str| w.join(d);
+        let mut v = ExplorerView::new(true, true, 13.0);
+        v.set_folder(dir("one"), false, &ctx);
+        let gone = v.restore(
+            vec![dir("two"), dir("gone")],
+            vec![dir("one/src"), dir("three/doc")],
+            vec![dir("two"), dir("three")],
+            &ctx,
+        );
+        assert_eq!(gone, [dir("gone")]);
+        assert_eq!(drawn(&v), ["[one]", "src", "[two]"]);
+        v.set_tab_folders(vec![dir("three")], &ctx);
+        assert_eq!(drawn(&v), ["[one]", "src", "[two]", "[three]"]);
+        assert_eq!(v.expanded_dirs(), [dir("one/src"), dir("three/doc")]);
+        // Exactly the session's: the ones added before go.
+        v.restore(vec![], vec![], vec![], &ctx);
+        assert_eq!(drawn(&v), ["[one]", "src", "[three]", "doc"]);
+        let _ = std::fs::remove_dir_all(w);
+    }
+
+    #[test]
+    fn every_folder_is_watched() {
+        let ctx = egui::Context::default();
+        let w = folder("watched", &["one", "two"]);
+        let mut v = ExplorerView::new(true, true, 13.0);
+        v.set_folder(w.join("one"), false, &ctx);
+        v.add_folder(&w.join("two"), &ctx).unwrap();
+        std::fs::write(w.join("one/a"), "").unwrap();
+        std::fs::write(w.join("two/b"), "").unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while drawn(&v) != ["[one]", "a", "[two]", "b"] {
+            assert!(std::time::Instant::now() < end, "{:?}", drawn(&v));
+            v.poll(&ctx);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_dir_all(w);
     }
 
     #[test]
@@ -1739,19 +2247,20 @@ mod tests {
             std::fs::write(root.join(f), "").unwrap();
         }
         let mut v = view_with(&root);
-        let row = |name: &str| v.tree.as_ref().unwrap().rows().into_iter().find(|r| r.name == name).unwrap();
-        let (a, b, c) = (row("a.rs"), row("b.rs"), row("c.rs"));
+        let line = |name: &str| v.lines().into_iter().find(|l| l.row.name == name).unwrap();
+        let (la, lb, lc) = (line("a.rs"), line("b.rs"), line("c.rs"));
+        let (a, b, c) = (&la.row, &lb.row, &lc.row);
         v.selected = Some(a.path.clone());
         v.multi = vec![a.path.clone(), b.path.clone()];
         assert!(v.is_selected(&b.path) && !v.is_selected(&c.path));
-        assert_eq!(v.targets_for(&b), vec![a.path.clone(), b.path.clone()]);
+        assert_eq!(v.targets_for(&lb), vec![a.path.clone(), b.path.clone()]);
         // A row outside the selection: just it, and it becomes the selection.
-        assert_eq!(v.targets_for(&c), vec![c.path.clone()]);
+        assert_eq!(v.targets_for(&lc), vec![c.path.clone()]);
         assert!(v.multi.is_empty() && v.selected == Some(c.path.clone()));
         // Delete confirms the whole selection.
         v.multi = vec![a.path.clone(), c.path.clone()];
         v.key(Key::D, Modifiers::NONE);
-        assert_eq!(v.confirm_delete, Some(vec![a.path, c.path]));
+        assert_eq!(v.confirm_delete, Some(vec![a.path.clone(), c.path.clone()]));
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1807,7 +2316,7 @@ mod tests {
 
         // Nested path creates folders.
         v.selected = None;
-        v.start_new(false, None);
+        v.start_new(false, v.target_dir(None));
         v.edit.as_mut().unwrap().text = "docs/guide/intro.md".into();
         v.commit_edit();
         assert!(root.join("docs/guide/intro.md").is_file());
@@ -1836,7 +2345,7 @@ mod tests {
         v.edit.as_mut().unwrap().text = "main.rs".into();
         assert!(matches!(v.commit_edit()[..], [Action::Error(_)]));
         assert!(root.join("src/core.rs").is_file() && root.join("src/main.rs").is_file(), "neither is replaced");
-        v.start_new(false, None);
+        v.start_new(false, v.target_dir(None));
         v.edit.as_mut().unwrap().text = "../escape".into();
         assert!(matches!(v.commit_edit()[..], [Action::Error(_)]));
         assert!(!v.wants_keyboard());
@@ -2065,6 +2574,69 @@ mod tests {
         results.unwrap();
     }
 
+    /// Three folders: the main one ("project"), an added one and a tab's, the current one.
+    fn three_folders(theme: &str, width: f32) -> Harness<'static, Pane> {
+        let mut h = pane(theme, width, 420.0, 4);
+        let s = h.state_mut();
+        let ctx = egui::Context::default();
+        for d in ["library/include", "tests"] {
+            std::fs::create_dir_all(s.dir.join(d)).unwrap();
+        }
+        std::fs::write(s.dir.join("library/lib.rs"), "").unwrap();
+        std::fs::write(s.dir.join("tests/run.sh"), "").unwrap();
+        // (As Neovim reports them.)
+        let dir = s.dir.canonicalize().unwrap();
+        s.view.set_folder(dir.join("project"), false, &ctx);
+        s.view.add_folder(&dir.join("library"), &ctx).unwrap();
+        s.view.set_tab_folders(vec![dir.join("tests")], &ctx);
+        s.view.set_folder(dir.join("tests"), true, &ctx);
+        s.view.set_active(dir.join("tests/run.sh"), &ctx);
+        s.view.outline_enabled = false;
+        h.run();
+        h
+    }
+
+    #[test]
+    fn several_folders_snapshots() {
+        let mut results = egui_kittest::SnapshotResults::new();
+        for (theme, width) in [("dark", 280.0), ("light", 280.0)] {
+            let mut h = three_folders(theme, width);
+            h.snapshot(format!("explorer_folders_{theme}"));
+            results.extend_harness(&mut h);
+        }
+        results.unwrap();
+    }
+
+    #[test]
+    fn a_click_on_a_title_closes_its_folder_and_its_menu_is_the_folders() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = three_folders("dark", 280.0);
+        let row_h = crate::side_bar::row_height(13.0);
+        // (Under the side bar's header; project's title, then src and its 4 files.)
+        let line = |i: f32| Pos2::new(60.0, row_h * (1.2 + i + 0.5));
+        click(&mut h, line(0.0));
+        let dir = h.state().dir.canonicalize().unwrap();
+        assert_eq!(h.state().view.closed_folders(), [dir.join("project")]);
+        // library, its folder and file, then tests.
+        for (at, shown, hidden, action) in [
+            (1.0, "Remove from Window", "Keep in Window", Action::RemoveFolder(dir.join("library"))),
+            (4.0, "Keep in Window", "Remove from Window", Action::AddFolder(dir.join("tests"))),
+        ] {
+            mouse(&mut h, line(at), egui::PointerButton::Secondary);
+            h.run();
+            assert!(h.query_by_label(hidden).is_none());
+            h.state_mut().actions.clear();
+            h.get_by_label(shown).click();
+            h.run();
+            assert_eq!(h.state().actions, [action]);
+        }
+        // The main one is neither's to take out.
+        mouse(&mut h, line(0.0), egui::PointerButton::Secondary);
+        h.run();
+        assert!(h.query_by_label("Remove from Window").is_none() && h.query_by_label("Keep in Window").is_none());
+        assert!(h.query_by_label("Add Folder to Window…").is_some());
+    }
+
     #[test]
     fn the_outline_folds_resizes_and_keeps_the_files_their_rows_like_the_graph() {
         let mut h = pane("dark", 280.0, 420.0, 30);
@@ -2204,7 +2776,7 @@ mod tests {
     fn the_menu_bookmarks_the_root_lists_bookmarks_and_drops_the_gone_ones() {
         let mut h = pane("dark", 400.0, 700.0, 2);
         h.run();
-        let root = h.state().view.root().unwrap().to_path_buf();
+        let root = h.state().view.main().unwrap().to_path_buf();
         let other = root.parent().unwrap().join("other");
         std::fs::create_dir_all(&other).unwrap();
         let gone = root.parent().unwrap().join("gone");
@@ -2249,7 +2821,7 @@ mod tests {
     fn a_folder_rows_menu_bookmarks_that_folder() {
         let mut h = pane("dark", 400.0, 420.0, 2);
         h.run();
-        let src = h.state().view.root().unwrap().join("src");
+        let src = h.state().view.main().unwrap().join("src");
         h.state_mut().view.bookmarks = Default::default();
         let row_h = crate::side_bar::row_height(13.0);
         // The first row under the title is the `src` folder.

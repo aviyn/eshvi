@@ -1044,8 +1044,16 @@ impl VimApp {
     /// Start a terminal: the login shell in the explorer's folder. Shown (beside the
     /// shown one with `as_split`), and focused.
     fn new_terminal(&mut self, ctx: &egui::Context, as_split: bool) -> Option<u64> {
-        let cwd = Some(self.start_folder());
-        let id = self.add_terminal(ctx, cwd, as_split, "".into())?;
+        self.new_terminal_in(ctx, self.start_folder(), as_split)
+    }
+
+    /// Start a terminal in `dir` (the explorer's "Open in Terminal").
+    pub(super) fn terminal_in(&mut self, ctx: &egui::Context, dir: PathBuf) {
+        self.new_terminal_in(ctx, dir, false);
+    }
+
+    fn new_terminal_in(&mut self, ctx: &egui::Context, dir: PathBuf, as_split: bool) -> Option<u64> {
+        let id = self.add_terminal(ctx, Some(dir), as_split, "".into())?;
         self.bottom.shown = true;
         self.bottom.view = View::Terminals;
         self.set_focus(Focus::Terminal(id));
@@ -1229,10 +1237,12 @@ impl VimApp {
     /// The file being edited and the root, for the file scope and the folders shown.
     fn sync_problem_context(&mut self) {
         let m = &mut self.bottom.problems;
-        let root = self.explorer.root().map(std::path::Path::to_path_buf);
-        if m.current != self.active_file || m.root != root {
+        let root = self.explorer.current().map(std::path::Path::to_path_buf);
+        let folders = self.explorer.folders();
+        if m.current != self.active_file || m.root != root || m.folders != folders {
             m.current = self.active_file.clone();
             m.root = root;
+            m.folders = folders;
             self.bottom.mark_dirty();
         }
     }

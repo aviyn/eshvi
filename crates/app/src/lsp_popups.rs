@@ -168,7 +168,8 @@ impl LspPopups {
             | GuiEvent::PumDoc { .. }
             | GuiEvent::Options { .. }
             | GuiEvent::Status(_)
-            | GuiEvent::Cwd(_)
+            | GuiEvent::Cwd { .. }
+            | GuiEvent::Folder { .. }
             | GuiEvent::Buffer { .. }
             | GuiEvent::Explorer(_)
             | GuiEvent::Git(_)

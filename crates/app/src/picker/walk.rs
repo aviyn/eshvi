@@ -1,7 +1,8 @@
 //! The picker's files: a walk of the working directory on a thread of its
 //! own (`ignore`: `.gitignore` and the like are respected, hidden files are
 //! skipped as `fd` does, symlinks are not followed), or `git ls-files`.
-//! Paths arrive in batches, relative to the folder, as the walk goes.
+//! Paths arrive in batches, relative to the folder, as the walk goes. With several folders,
+//! one after another: the first's are relative, the others' full paths.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub enum Found {
-    /// Paths relative to the folder, with "/" between the parts.
+    /// Paths relative to the first folder, with "/" between the parts, or in another, full.
     Files(Vec<String>),
     /// Nothing more is coming.
     Done,
@@ -62,17 +63,23 @@ impl Batches<'_> {
 }
 
 impl Walk {
-    /// The files under `cwd`.
-    pub fn files(cwd: PathBuf, wake: impl Fn() + Send + 'static) -> Self {
-        Self::start(wake, move |out, wake, cancel| walk(&cwd, out, wake, cancel))
+    /// The files under `folders`.
+    pub fn files(folders: Vec<PathBuf>, wake: impl Fn() + Send + 'static) -> Self {
+        Self::start(wake, move |out, wake, cancel| {
+            for i in 0..folders.len() {
+                walk(&folders, i, out, wake, cancel);
+            }
+        })
     }
 
-    /// The files git tracks under `cwd`; the walk instead when git has no
+    /// The files git tracks under `folders`; the walk instead where git has no
     /// answer (not a repository).
-    pub fn git(cwd: PathBuf, wake: impl Fn() + Send + 'static) -> Self {
+    pub fn git(folders: Vec<PathBuf>, wake: impl Fn() + Send + 'static) -> Self {
         Self::start(wake, move |out, wake, cancel| {
-            if !tracked(&cwd, out, wake, cancel) {
-                walk(&cwd, out, wake, cancel);
+            for i in 0..folders.len() {
+                if !tracked(&folders, i, out, wake, cancel) {
+                    walk(&folders, i, out, wake, cancel);
+                }
             }
         })
     }
@@ -113,9 +120,27 @@ pub fn builder(cwd: &Path) -> ignore::WalkBuilder {
     builder
 }
 
-fn walk(cwd: &Path, out: &Sender<Found>, wake: &dyn Fn(), cancel: &AtomicBool) {
+/// The walk of folder `i` of `folders`, without those of the others that are inside it: each
+/// has a walk of its own.
+pub fn builder_of(folders: &[PathBuf], i: usize) -> ignore::WalkBuilder {
+    let mut builder = builder(&folders[i]);
+    let inside: Vec<PathBuf> = folders.iter().filter(|f| **f != folders[i] && f.starts_with(&folders[i])).cloned().collect();
+    if !inside.is_empty() {
+        builder.filter_entry(move |e| !inside.iter().any(|f| f == e.path()));
+    }
+    builder
+}
+
+/// A file of folder `i` as it is handed on: relative in the first folder, else in full.
+fn handed_on(folder: &Path, i: usize, rel: &Path) -> String {
+    let path = if i == 0 { rel.to_path_buf() } else { folder.join(rel) };
+    path.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/")
+}
+
+fn walk(folders: &[PathBuf], i: usize, out: &Sender<Found>, wake: &dyn Fn(), cancel: &AtomicBool) {
+    let folder = &folders[i];
     let mut batches = Batches { out, wake, batch: Vec::new(), since: Instant::now() };
-    let walker = builder(cwd).sort_by_file_name(|a, b| a.cmp(b)).build();
+    let walker = builder_of(folders, i).sort_by_file_name(|a, b| a.cmp(b)).build();
     for entry in walker.flatten() {
         if cancel.load(Ordering::Relaxed) {
             return;
@@ -126,17 +151,18 @@ fn walk(cwd: &Path, out: &Sender<Found>, wake: &dyn Fn(), cancel: &AtomicBool) {
         if !file {
             continue;
         }
-        let Ok(rel) = entry.path().strip_prefix(cwd) else { continue };
-        if !batches.push(rel.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/")) {
+        let Ok(rel) = entry.path().strip_prefix(folder) else { continue };
+        if !batches.push(handed_on(folder, i, rel)) {
             return;
         }
     }
     batches.flush();
 }
 
-/// `git ls-files` in `cwd`: whether git answered.
-fn tracked(cwd: &Path, out: &Sender<Found>, wake: &dyn Fn(), cancel: &AtomicBool) -> bool {
-    let Ok(output) = std::process::Command::new("git").arg("ls-files").arg("-z").current_dir(cwd).output() else {
+/// `git ls-files` in folder `i` of `folders`: whether git answered.
+fn tracked(folders: &[PathBuf], i: usize, out: &Sender<Found>, wake: &dyn Fn(), cancel: &AtomicBool) -> bool {
+    let folder = &folders[i];
+    let Ok(output) = std::process::Command::new("git").arg("ls-files").arg("-z").current_dir(folder).output() else {
         return false;
     };
     if !output.status.success() {
@@ -149,7 +175,7 @@ fn tracked(cwd: &Path, out: &Sender<Found>, wake: &dyn Fn(), cancel: &AtomicBool
         }
         let path = String::from_utf8_lossy(path).into_owned();
         // (Tracked, but deleted from the folder: nothing to open.)
-        if cwd.join(&path).is_file() && !batches.push(path) {
+        if folder.join(&path).is_file() && !batches.push(handed_on(folder, i, Path::new(&path))) {
             return true;
         }
     }

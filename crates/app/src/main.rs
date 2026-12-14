@@ -17,6 +17,7 @@ mod explorer_view;
 mod file_clipboard;
 mod file_dialog;
 mod focus;
+mod folders;
 mod fonts;
 mod git;
 mod host;

@@ -41,7 +41,7 @@ fn found(grep: &Grep) -> (Vec<Hit>, bool) {
 }
 
 fn search(dir: &std::path::Path, query: &str, literal: bool) -> Vec<(String, usize)> {
-    let grep = Grep::start(Scope::Tree(dir.to_path_buf()), query, literal, || {}).expect("a query");
+    let grep = Grep::start(Scope::Tree(vec![dir.to_path_buf()]), query, literal, || {}).expect("a query");
     found(&grep).0.into_iter().map(|h| (h.path, h.lnum)).collect()
 }
 
@@ -58,7 +58,7 @@ fn a_query_is_a_regex_and_text_when_it_does_not_compile() {
     assert_eq!(hits("o.b", true), [("b.txt".to_string(), 1)]);
     assert_eq!(hits("o.b", false).len(), 3, "as a pattern the dot is any character");
     // Nothing to search for.
-    assert!(Grep::start(Scope::Tree(dir.clone()), "", false, || {}).is_none());
+    assert!(Grep::start(Scope::Tree(vec![dir.clone()]), "", false, || {}).is_none());
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -102,7 +102,7 @@ fn the_search_stops_at_ten_thousand_matches_and_does_not_read_on() {
     for i in 0..100 {
         std::fs::write(dir.join(format!("f{i:03}.txt")), &line).unwrap();
     }
-    let grep = Grep::start(Scope::Tree(dir.clone()), "needle", false, || {}).unwrap();
+    let grep = Grep::start(Scope::Tree(vec![dir.clone()]), "needle", false, || {}).unwrap();
     let (hits, capped) = found(&grep);
     assert_eq!(hits.len(), grep::MAX_MATCHES);
     assert!(capped);
@@ -121,7 +121,7 @@ fn a_dropped_search_really_stops() {
             std::fs::write(sub.join(format!("f{f:03}.txt")), "nothing here\n".repeat(50)).unwrap();
         }
     }
-    let grep = Grep::start(Scope::Tree(dir.clone()), "needle", false, || {}).unwrap();
+    let grep = Grep::start(Scope::Tree(vec![dir.clone()]), "needle", false, || {}).unwrap();
     let searched = grep.searched.clone();
     // Dropped at once: the files that are left are not read.
     drop(grep);
@@ -131,7 +131,7 @@ fn a_dropped_search_really_stops() {
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(searched.load(Ordering::Relaxed), then, "it carried on");
     // The same search, left alone, reads them all.
-    let grep = Grep::start(Scope::Tree(dir.clone()), "needle", false, || {}).unwrap();
+    let grep = Grep::start(Scope::Tree(vec![dir.clone()]), "needle", false, || {}).unwrap();
     let all = grep.searched.clone();
     let (hits, _) = found(&grep);
     assert!(hits.is_empty() && all.load(Ordering::Relaxed) == 3000, "{} files searched", all.load(Ordering::Relaxed));
@@ -153,7 +153,7 @@ fn a_search_by_extension_reads_only_those_files() {
             (".ignore", "skipped.sv\n"),
         ],
     );
-    let scope = Scope::Extensions { cwd: dir.clone(), extensions: vec!["sv".into(), "v".into()] };
+    let scope = Scope::Extensions { folders: vec![dir.clone()], extensions: vec!["sv".into(), "v".into()] };
     let (hits, _) = found(&Grep::start(scope, "needle", false, || {}).unwrap());
     let mut paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
     paths.sort();
@@ -180,7 +180,7 @@ fn a_search_of_listed_files_reads_only_those() {
 fn a_line_that_is_not_utf8_is_read_lossily() {
     let dir = temp("g-utf8");
     std::fs::write(dir.join("a.txt"), b"ok line\nbad \xff\xfe bytes needle\ntail\n").unwrap();
-    let (hits, _) = found(&Grep::start(Scope::Tree(dir.clone()), "needle", false, || {}).unwrap());
+    let (hits, _) = found(&Grep::start(Scope::Tree(vec![dir.clone()]), "needle", false, || {}).unwrap());
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].text, "bad \u{fffd}\u{fffd} bytes needle");
     let r = hits[0].ranges[0].clone();
@@ -833,7 +833,7 @@ fn a_big_tree_is_grepped_fast_enough_to_type_into() {
     eprintln!("{made} files of 60 lines");
     for query in ["helper", "item_7_3_", "zzz_nothing", "value = 59", "fn item_\\d+_9_99_0"] {
         let started = Instant::now();
-        let grep = Grep::start(Scope::Tree(dir.clone()), query, false, || {}).unwrap();
+        let grep = Grep::start(Scope::Tree(vec![dir.clone()]), query, false, || {}).unwrap();
         let (mut first, mut n) = (None, 0);
         loop {
             match grep.found.recv_timeout(Duration::from_secs(60)) {

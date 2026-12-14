@@ -5,8 +5,8 @@
 --                        has its own or there are other tab pages (they keep theirs),
 --                        else the global one
 --   'tab', path        : a new tab page whose `:tcd` is `path` (`Eshvi.tab_folder`)
---   'root', path       : the explorer's root (g:eshvi_root), where new
---                        panel terminals start
+--   'root', path, list : the current folder (g:eshvi_root), where the pickers work, and
+--                        the window's folders (g:eshvi_folders, { name, path, added } each)
 local op, a, b = ...
 -- Compare real paths with forward slashes: symlinks resolved (/var ->
 -- /private/var on macOS), and on Windows long names instead of 8.3 ones
@@ -20,7 +20,7 @@ local function real(p)
   local dir = vim.uv.fs_realpath(vim.fs.dirname(p))
   return vim.fs.normalize(dir and vim.fs.joinpath(dir, vim.fs.basename(p)) or p)
 end
-a, b = real(a), real(b)
+a, b = real(a), type(b) == 'string' and real(b) or b
 if op == 'cd' then
   if vim.fn.haslocaldir(-1, 0) == 1 or #vim.api.nvim_list_tabpages() > 1 then
     vim.fn.chdir(a, 'tabpage')
@@ -38,6 +38,7 @@ if op == 'tab' then
 end
 if op == 'root' then
   vim.g.eshvi_root = a
+  vim.g.eshvi_folders = b or {}
   return
 end
 local function under(p, root)

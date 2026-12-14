@@ -13,6 +13,11 @@ optional coding agent panel.
   config and plugins; LSP, tree-sitter and `:help` all work as they do in Neovim.
 - **Explorer**: icons, git status, nesting of related files, drag and drop, multi-select,
   file operations.
+- **Several folders in a window**: File › Add Folder to Window… (or `:EshviAddFolder`) gives
+  each its own section in the explorer. The file picker and grep cover them all, and Claude
+  Code is started with access to them (`--add-dir`). A tab in a folder of its own (`:tcd`,
+  Open Folder in New Tab) adds that folder for as long as the tab has it. Source Control
+  stays on one repository: the main folder's, or the current tab's.
 - **Source Control**: stage, commit, push and pull, branches, and a commit graph with
   diffs.
 - **Diff view**: several files in one scrolling view, unified or side by side, with

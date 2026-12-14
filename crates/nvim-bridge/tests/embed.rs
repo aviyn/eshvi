@@ -789,7 +789,7 @@ fn explorer_cwd_buffer_command_and_open_file() {
     // An explicit :cd is reported (autochdir-style window changes are not).
     bridge.send(UiCommand::Input(format!(":cd {}<CR>", dir.display())));
 
-    let cwd = wait_gui(&bridge, &mut ed, |g| matches!(g, GuiEvent::Cwd(c) if c.ends_with(&format!("eshvi-open-{}", std::process::id()))));
+    let cwd = wait_gui(&bridge, &mut ed, |g| matches!(g, GuiEvent::Cwd { dir: c, .. } if c.ends_with(&format!("eshvi-open-{}", std::process::id()))));
     assert!(cwd.is_some(), "no gui_cwd for the cd");
 
     // The current window is a special (nofile) buffer, like a file tree;
@@ -999,7 +999,7 @@ fn file_operations_keep_buffers_in_sync() {
 
     // Changing the root from the GUI changes Neovim's directory.
     bridge.send(UiCommand::Cd(dir.clone()));
-    assert!(wait_gui(&bridge, &mut ed, |g| matches!(g, GuiEvent::Cwd(c) if c.contains("eshvi-fileops"))).is_some());
+    assert!(wait_gui(&bridge, &mut ed, |g| matches!(g, GuiEvent::Cwd { dir: c, .. } if c.contains("eshvi-fileops"))).is_some());
     bridge.send(UiCommand::Command("qa!".into()));
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -9195,7 +9195,7 @@ fn a_named_session_holds_the_layout_the_previews_and_the_guis_part_and_not_the_p
     run("1wincmd w");
     run("1wincmd w");
     // The GUI's part, as it sends it.
-    let gui = GuiSession { visible: true, width: 300.0, view: "git".into(), expanded: vec![format!("{}/sub", dir.display())], panel: None, agent: None };
+    let gui = GuiSession { visible: true, width: 300.0, view: "git".into(), expanded: vec![format!("{}/sub", dir.display())], folders: vec!["/w/two".into()], closed: vec!["/w/two".into()], ..Default::default() };
     bridge.send(UiCommand::Lua { code: "return Eshvi.session.set_gui(...)".into(), args: vec![gui.to_value()] });
     pump_for(&bridge, &mut ed, Duration::from_millis(300), |_| false);
     let before = ask(&bridge, &mut ed, "shape()");
@@ -9780,6 +9780,8 @@ fn the_bottom_panel_goes_in_the_guis_session_part() {
         width: 280.0,
         view: "explorer".into(),
         expanded: vec![],
+        folders: vec![],
+        closed: vec![],
         panel: Some(PanelSession {
             shown: true,
             height: 222.0,
@@ -9942,6 +9944,8 @@ fn the_agent_panel_goes_in_the_guis_session_part() {
         width: 280.0,
         view: "explorer".into(),
         expanded: vec![],
+        folders: vec![],
+        closed: vec![],
         panel: None,
         agent: Some(AgentSession {
             shown: true,
@@ -10259,7 +10263,7 @@ fn cwds_for(bridge: &Bridge, ed: &mut Editor, ms: u64) -> Vec<String> {
         while let Some(ev) = bridge.try_recv() {
             match ev {
                 BridgeEvent::Redraw(batch) => batch.into_iter().for_each(|e| ed.apply(e)),
-                BridgeEvent::Gui(GuiEvent::Cwd(c)) => out.push(c),
+                BridgeEvent::Gui(GuiEvent::Cwd { dir, .. }) => out.push(dir),
                 _ => {}
             }
         }
@@ -10432,6 +10436,60 @@ fn open_folder_in_new_tab_makes_a_tab_page_with_that_directory() {
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(ask(&bridge, &mut ed, "#vim.api.nvim_list_tabpages()"), "3");
     cmd("qa!");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[test]
+fn the_windows_folders_reach_the_pickers_and_the_commands_ask_for_them() {
+    use nvim_bridge::gui::GuiEvent;
+    use nvim_bridge::WorkspaceFolder;
+    if !nvim_available() {
+        return;
+    }
+    let base = picker_dir("folders");
+    for d in ["g", "one", "two"] {
+        std::fs::create_dir_all(base.join(d)).unwrap();
+    }
+    let (bridge, mut ed) = picker_session(true, &["--cmd", &format!("cd {}", base.display())]);
+    for (file, text) in [("one/a.txt", "a"), ("two/b.txt", "b"), ("g/c.txt", "c")] {
+        std::fs::write(base.join(file), text).unwrap();
+    }
+    let cmd = |c: String| bridge.send(UiCommand::Command(c));
+    let folder = |name: &str, added| WorkspaceFolder { name: name.into(), path: base.join(name), added };
+    bridge.send(UiCommand::Workspace { root: base.join("one"), folders: vec![folder("one", false), folder("two", true)] });
+    wait_for(&bridge, &mut ed, "#(vim.g.eshvi_folders or {})", "2");
+    assert!(ask(&bridge, &mut ed, "vim.g.eshvi_root").ends_with("/one"));
+    let edits: Vec<String> = ["one/a.txt", "two/b.txt", "g/c.txt"].iter().map(|f| format!("edit {}", base.join(f).display())).collect();
+    cmd(edits.join(" | "));
+    wait_for(&bridge, &mut ed, "vim.fn.expand('%:t')", "c.txt");
+    let mut opened = |lua: &str| next_picker_after(&bridge, &mut ed, &format!("lua {lua}"));
+    // A file in another folder is named by it; one outside them all by its path.
+    let open = opened("Eshvi.picker.buffers()");
+    let mut rows: Vec<&str> = open.items.iter().map(|i| i.text.as_str()).collect();
+    rows.sort_by_key(|r| r.len());
+    assert_eq!(rows[..2], ["a.txt", "two/b.txt"]);
+    assert!(rows[2].ends_with("/g/c.txt"), "{rows:?}");
+    // The other folders go with the files and grep, but not with a folder asked for.
+    let two = [("two".to_owned(), base.join("two"))];
+    assert_eq!(opened("Eshvi.picker.files()").folders, two);
+    assert_eq!(opened("Eshvi.picker.smart()").folders, two);
+    assert_eq!(opened("Eshvi.picker.grep()").folders, two);
+    let asked = format!("{{ cwd = '{}' }}", base.join("g").display());
+    assert!(opened(&format!("Eshvi.picker.files({asked})")).folders.is_empty());
+    assert!(opened(&format!("Eshvi.picker.grep({asked})")).folders.is_empty());
+    // The commands: full paths, and only the added ones to remove.
+    let mut told = |c: &str| {
+        cmd(c.to_owned());
+        let Some(GuiEvent::Folder { op, path }) = wait_gui(&bridge, &mut ed, |g| matches!(g, GuiEvent::Folder { .. })) else { panic!("nothing from {c}") };
+        (op, path.trim_end_matches('/').to_owned())
+    };
+    let path = |d: &str| base.join(d).to_string_lossy().into_owned();
+    assert_eq!(told("EshviAddFolder two"), ("add".to_owned(), path("two")));
+    assert_eq!(told("EshviRemoveFolder two"), ("remove".to_owned(), path("two")));
+    assert_eq!(ask(&bridge, &mut ed, "table.concat(vim.fn.getcompletion('EshviRemoveFolder ', 'cmdline'), ',')"), path("two"));
+    cmd("EshviAddFolder".into());
+    assert!(wait_gui(&bridge, &mut ed, |g| matches!(g, GuiEvent::Action(a) if a == "add_folder")).is_some());
+    cmd("qa!".into());
     let _ = std::fs::remove_dir_all(base);
 }
 

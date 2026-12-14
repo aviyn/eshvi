@@ -186,6 +186,8 @@ impl Snippet {
 pub struct Items {
     pub rows: Vec<Row>,
     cwd: PathBuf,
+    /// The window's other folders by name, which their files are shown with.
+    folders: Vec<(String, PathBuf)>,
     seen: HashSet<String>,
 }
 
@@ -203,7 +205,7 @@ impl Items {
         from_nvim: Vec<nvim_bridge::gui::PickerItem>,
         keep: &dyn Fn(&nvim_bridge::gui::PickerItem) -> bool,
     ) -> Self {
-        let mut items = Self { rows: Vec::new(), cwd, seen: exclude.into_iter().collect() };
+        let mut items = Self { rows: Vec::new(), cwd, folders: Vec::new(), seen: exclude.into_iter().collect() };
         for (i, item) in from_nvim.into_iter().enumerate() {
             if !keep(&item) {
                 continue;
@@ -240,14 +242,22 @@ impl Items {
         items
     }
 
-    /// The walk's files (relative to the folder), except those already
-    /// there. Returns the rows added.
+    /// How a file is shown: relative to the folder, or after the name of another of the
+    /// window's folders, else in full.
+    fn shown(&self, path: &std::path::Path) -> String {
+        crate::folders::shown(path, &self.cwd, &self.folders).unwrap_or_else(|| path.to_string_lossy().into_owned())
+    }
+
+    /// The walk's files (relative to the folder, another folder's in full), except those
+    /// already there. Returns the rows added.
     pub fn add_walked(&mut self, files: Vec<String>) -> Range<usize> {
         let start = self.rows.len();
         for rel in files {
-            let path = self.cwd.join(&rel).to_string_lossy().into_owned();
+            let full = self.cwd.join(&rel);
+            let path = full.to_string_lossy().into_owned();
             if self.seen.insert(path.clone()) {
-                self.rows.push(Row { text: rel, path: Some(path), ..Default::default() });
+                let text = if rel.len() == path.len() { self.shown(&full) } else { rel };
+                self.rows.push(Row { text, path: Some(path), ..Default::default() });
             }
         }
         start..self.rows.len()
@@ -702,7 +712,8 @@ impl State {
         }
         l.waiting = false;
         // (The answer names a row by its place in this list, as Neovim keeps the latest.)
-        self.items = Items::new(self.items.cwd.clone(), None, items);
+        let folders = std::mem::take(&mut self.items.folders);
+        self.items = Items { folders, ..Items::new(self.items.cwd.clone(), None, items) };
         self.clear_rows_keep_items();
         true
     }
@@ -754,16 +765,19 @@ impl State {
         if self.grep.as_mut().is_some_and(|g| std::mem::take(&mut g.fresh)) {
             self.clear_rows();
         }
-        let cwd = self.items.cwd.clone();
+        let items = &self.items;
         let mut new: Vec<Row> = hits
             .into_iter()
-            .map(|h| Row {
-                path: Some(cwd.join(&h.path).to_string_lossy().into_owned()),
-                text: h.path,
-                lnum: Some(h.lnum),
-                col: Some(h.col),
-                grep: Some(Box::new(Snippet::new(h.text, h.ranges, h.line_ranges))),
-                ..Default::default()
+            .map(|h| {
+                let path = items.cwd.join(&h.path);
+                Row {
+                    text: items.shown(&path),
+                    path: Some(path.to_string_lossy().into_owned()),
+                    lnum: Some(h.lnum),
+                    col: Some(h.col),
+                    grep: Some(Box::new(Snippet::new(h.text, h.ranges, h.line_ranges))),
+                    ..Default::default()
+                }
             })
             .collect();
         new.sort_by(|a, b| (&a.text, a.lnum, a.col).cmp(&(&b.text, b.lnum, b.col)));
@@ -788,7 +802,7 @@ impl State {
         };
         let title = match (&row.grep, &row.path) {
             (Some(_), _) => row.text.clone(),
-            (None, Some(p)) => std::path::Path::new(p).strip_prefix(&self.items.cwd).map_or(p.clone(), |r| r.to_string_lossy().into_owned()),
+            (None, Some(p)) => self.items.shown(std::path::Path::new(p)),
             (None, None) => "[No Name]".to_owned(),
         };
         let ranges = row.grep.as_ref().map_or_else(|| row.marks.clone(), |g| g.line_ranges.clone());
@@ -1063,18 +1077,19 @@ impl PickerView {
             let ctx = ctx.clone();
             move || ctx.request_repaint()
         };
-        let items = Items::gated(cwd.clone(), open.exclude, open.items, keep);
+        let items = Items { folders: open.folders, ..Items::gated(cwd.clone(), open.exclude, open.items, keep) };
+        let folders: Vec<PathBuf> = std::iter::once(cwd.clone()).chain(items.folders.iter().map(|(_, f)| f.clone())).collect();
         let walk = match open.source.as_str() {
-            "files" | "smart" => Some(Walk::files(cwd.clone(), wake.clone())),
-            "git_files" => Some(Walk::git(cwd.clone(), wake.clone())),
+            "files" | "smart" => Some(Walk::files(folders.clone(), wake.clone())),
+            "git_files" => Some(Walk::git(folders.clone(), wake.clone())),
             _ => None,
         };
         let grepping = open.source == "grep";
         let worker = (!grepping && !open.live).then(|| RankWorker::new(wake));
         let scope = match (open.grep_files, open.extensions) {
             (Some(files), _) => grep::Scope::Files { cwd, files: files.into_iter().map(PathBuf::from).collect() },
-            (None, Some(extensions)) => grep::Scope::Extensions { cwd, extensions },
-            (None, None) => grep::Scope::Tree(cwd),
+            (None, Some(extensions)) => grep::Scope::Extensions { folders, extensions },
+            (None, None) => grep::Scope::Tree(folders),
         };
         let number_digits = items.rows.iter().filter_map(|r| r.lnum).max().map_or(0, |n| n.to_string().len());
         let state = State {

@@ -58,10 +58,10 @@ pub enum Msg {
 /// Where to search.
 #[derive(Clone, Debug)]
 pub enum Scope {
-    /// The files under the folder.
-    Tree(PathBuf),
-    /// The files under the folder with one of these extensions (`sv`, no dot).
-    Extensions { cwd: PathBuf, extensions: Vec<String> },
+    /// The files under these folders, shown relative to the first (in another: the full path).
+    Tree(Vec<PathBuf>),
+    /// The files under the folders with one of these extensions (`sv`, no dot).
+    Extensions { folders: Vec<PathBuf>, extensions: Vec<String> },
     /// These files only (the listed buffers'), shown relative to the folder.
     Files { cwd: PathBuf, files: Vec<PathBuf> },
 }
@@ -69,7 +69,8 @@ pub enum Scope {
 impl Scope {
     fn cwd(&self) -> &Path {
         match self {
-            Self::Tree(cwd) | Self::Extensions { cwd, .. } | Self::Files { cwd, .. } => cwd,
+            Self::Tree(folders) | Self::Extensions { folders, .. } => &folders[0],
+            Self::Files { cwd, .. } => cwd,
         }
     }
 }
@@ -338,8 +339,8 @@ impl Grep {
 
 fn run(scope: &Scope, shared: &Arc<Shared>) {
     match scope {
-        Scope::Tree(cwd) => walk(cwd, None, shared),
-        Scope::Extensions { cwd, extensions } => walk(cwd, Some(extensions), shared),
+        Scope::Tree(folders) => walk(folders, None, shared),
+        Scope::Extensions { folders, extensions } => walk(folders, Some(extensions), shared),
         Scope::Files { files, .. } => {
             let mut worker = Worker::new(shared.clone());
             for file in files {
@@ -352,27 +353,28 @@ fn run(scope: &Scope, shared: &Arc<Shared>) {
     }
 }
 
-/// Search the files under `cwd`, those with one of `extensions` if it is given.
-fn walk(cwd: &Path, extensions: Option<&[String]>, shared: &Arc<Shared>) {
+/// Search the files under `folders`, one after another, those with one of `extensions` if it is given.
+fn walk(folders: &[PathBuf], extensions: Option<&[String]>, shared: &Arc<Shared>) {
     let wanted = |path: &Path| {
         extensions.is_none_or(|list| path.extension().is_some_and(|e| list.iter().any(|x| e == x.as_str())))
     };
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 8);
-    let walker = super::walk::builder(cwd).threads(threads).build_parallel();
-    walker.run(|| {
-        let mut worker = Worker::new(shared.clone());
-        Box::new(move |entry| {
-            if worker.shared.stopped() {
-                return WalkState::Quit;
-            }
-            let Ok(entry) = entry else { return WalkState::Continue };
-            let file = entry.file_type().is_some_and(|k| k.is_file() || (k.is_symlink() && entry.path().is_file()));
-            if file && wanted(entry.path()) {
-                worker.file(entry.path());
-            }
-            WalkState::Continue
-        })
-    });
+    for i in 0..folders.len() {
+        super::walk::builder_of(folders, i).threads(threads).build_parallel().run(|| {
+            let mut worker = Worker::new(shared.clone());
+            Box::new(move |entry| {
+                if worker.shared.stopped() {
+                    return WalkState::Quit;
+                }
+                let Ok(entry) = entry else { return WalkState::Continue };
+                let file = entry.file_type().is_some_and(|k| k.is_file() || (k.is_symlink() && entry.path().is_file()));
+                if file && wanted(entry.path()) {
+                    worker.file(entry.path());
+                }
+                WalkState::Continue
+            })
+        });
+    }
 }
 
 /// Insert `incoming` (sorted) into `rows` (sorted), by path then line. Where

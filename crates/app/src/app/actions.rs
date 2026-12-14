@@ -109,10 +109,11 @@ impl VimApp {
         if self.dialog.is_some() {
             return;
         }
-        let root = self.explorer.root().map(std::path::Path::to_path_buf);
+        let root = self.explorer.current().map(std::path::Path::to_path_buf);
         let dir = match purpose {
             Purpose::OpenFolder | Purpose::TabFolder => root,
-            Purpose::NewWindow => root.and_then(|r| r.parent().map(std::path::Path::to_path_buf)),
+            // (The folders beside it.)
+            Purpose::AddFolder | Purpose::NewWindow => root.and_then(|r| r.parent().map(std::path::Path::to_path_buf)),
             Purpose::OpenFile | Purpose::SaveAs => {
                 self.active_file.as_ref().and_then(|f| f.parent().map(std::path::Path::to_path_buf)).or(root)
             }
@@ -130,6 +131,13 @@ impl VimApp {
             Purpose::OpenFile => self.bridge.send(UiCommand::OpenFile { path, split: false }),
             Purpose::OpenFolder => self.explorer_action(ctx, explorer_view::Action::SetRoot(path)),
             Purpose::TabFolder => self.bridge.send(UiCommand::TabFolder(path)),
+            Purpose::AddFolder => {
+                self.explorer_action(ctx, explorer_view::Action::AddFolder(path));
+                // (Chosen by hand: it is there to see.)
+                if self.explorer_enabled {
+                    (self.explorer.visible, self.side) = (true, SideView::Explorer);
+                }
+            }
             Purpose::SaveAs => {
                 self.bridge.send(UiCommand::Lua { code: "return Eshvi.save_as(...)".into(), args: vec![RpcValue::from(path.to_string_lossy().as_ref())] });
             }
@@ -156,13 +164,19 @@ impl VimApp {
             }
             Action::FocusEditor => self.set_focus(Focus::Editor),
             Action::SetRoot(path) => {
-                self.explorer.set_root(path.clone(), ctx);
+                // (The tab's or the window's, as `Cd` decides: `file_ops.lua`.)
+                let own = self.explorer.tab_has_folder() || self.editor.tabs.len() > 1;
+                self.explorer.set_folder(path.clone(), own, ctx);
                 self.bridge.send(UiCommand::Cd(path));
             }
             Action::PickRoot => self.ask_path(ctx, Purpose::OpenFolder),
             // (The explorer follows the new tab's directory when Neovim reports it.)
             Action::OpenInNewTab(path) => self.bridge.send(UiCommand::TabFolder(path)),
             Action::PickTabRoot => self.ask_path(ctx, Purpose::TabFolder),
+            Action::PickAddFolder => self.ask_path(ctx, Purpose::AddFolder),
+            Action::AddFolder(path) => self.change_folder(ctx, "add", path),
+            Action::RemoveFolder(path) => self.change_folder(ctx, "remove", path),
+            Action::Terminal(dir) => self.terminal_in(ctx, dir),
             Action::Renamed { from, to } => self.bridge.send(UiCommand::Renamed { from, to }),
             Action::Deleted(path) => self.bridge.send(UiCommand::Deleted(path)),
             Action::CopyText(text) => ctx.copy_text(text),
@@ -179,6 +193,23 @@ impl VimApp {
                 self.explorer.outline_follow = on;
                 self.send_outline_config();
             }
+        }
+    }
+
+    /// Add a folder to the window or take one out (`:EshviAddFolder`, the explorer's menus).
+    pub(super) fn change_folder(&mut self, ctx: &egui::Context, op: &str, path: std::path::PathBuf) {
+        let done = match op {
+            _ if !self.explorer_enabled => Err("the explorer is off ([explorer] enabled)".to_owned()),
+            // (No folder to add it to: it is the one.)
+            "add" if self.explorer.main().is_none() && path.is_dir() => {
+                self.explorer_action(ctx, explorer_view::Action::SetRoot(path));
+                Ok(())
+            }
+            "add" => self.explorer.add_folder(&path, ctx),
+            _ => self.explorer.remove_folder(&path, ctx),
+        };
+        if let Err(e) = done {
+            self.editor.push_message("emsg", &e);
         }
     }
 
@@ -402,6 +433,7 @@ impl VimApp {
             "open_file" => self.ask_path(ctx, Purpose::OpenFile),
             "open_folder" => self.ask_path(ctx, Purpose::OpenFolder),
             "open_folder_tab" => self.ask_path(ctx, Purpose::TabFolder),
+            "add_folder" => self.ask_path(ctx, Purpose::AddFolder),
             "new_window" => self.ask_path(ctx, Purpose::NewWindow),
             "save_as" => self.ask_path(ctx, Purpose::SaveAs),
             "close_window" => self.request_quit(ctx, false),

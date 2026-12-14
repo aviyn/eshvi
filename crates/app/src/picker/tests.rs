@@ -257,7 +257,7 @@ fn the_walk_skips_ignored_and_hidden_files_and_does_not_follow_links() {
         std::os::unix::fs::symlink(dir.join("top.txt"), dir.join("link.txt")).unwrap();
         std::os::unix::fs::symlink(dir.join("visible"), dir.join("linkdir")).unwrap();
     }
-    let walk = Walk::files(dir.clone(), || {});
+    let walk = Walk::files(vec![dir.clone()], || {});
     let files = collect(&walk);
     #[cfg(unix)]
     assert_eq!(files, ["link.txt", "top.txt", "visible/b.txt"], "a link to a file is a file; a link to a folder is not entered");
@@ -276,12 +276,12 @@ fn git_files_are_the_tracked_ones_and_outside_a_repository_the_walk() {
     // (Not a repository: everything the walk finds.)
     std::fs::write(dir.join("tracked.txt"), "x").unwrap();
     std::fs::write(dir.join("untracked.txt"), "x").unwrap();
-    assert_eq!(collect(&Walk::git(dir.clone(), || {})), ["tracked.txt", "untracked.txt"]);
+    assert_eq!(collect(&Walk::git(vec![dir.clone()], || {})), ["tracked.txt", "untracked.txt"]);
     if git(&dir, &["init", "-q"]) && git(&dir, &["add", "tracked.txt"]) {
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("sub/deep.txt"), "x").unwrap();
         assert!(git(&dir, &["add", "sub/deep.txt"]));
-        assert_eq!(collect(&Walk::git(dir.clone(), || {})), ["sub/deep.txt", "tracked.txt"]);
+        assert_eq!(collect(&Walk::git(vec![dir.clone()], || {})), ["sub/deep.txt", "tracked.txt"]);
     }
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -289,7 +289,7 @@ fn git_files_are_the_tracked_ones_and_outside_a_repository_the_walk() {
 #[test]
 fn a_dropped_walk_stops() {
     let dir = temp("drop");
-    let walk = Walk::files(dir.clone(), || {});
+    let walk = Walk::files(vec![dir.clone()], || {});
     let flag = walk.cancel_flag();
     assert!(!flag.load(std::sync::atomic::Ordering::Relaxed));
     // Dropping the Walk is what the picker's closing does.
@@ -688,6 +688,46 @@ fn a_walk_fills_the_list_as_files_arrive() {
 }
 
 #[test]
+fn the_windows_other_folders_are_walked_too_and_named() {
+    let dir = temp("folders");
+    for name in ["one/a.rs", "one/sub/b.rs", "two/c.rs", "two/inner/d.rs", "other/e.rs"] {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "needle").unwrap();
+    }
+    let named = |n: &str, p: &str| (n.to_owned(), dir.join(p));
+    let open = |source: &str| PickerOpen {
+        id: 1,
+        source: source.into(),
+        cwd: dir.join("one").to_string_lossy().into_owned(),
+        // (One of them in another: its files once, with its own name.)
+        folders: vec![named("two", "two"), named("inner", "two/inner")],
+        files: source != "grep",
+        query: if source == "grep" { "needle".into() } else { String::new() },
+        ..Default::default()
+    };
+    let mut h = harness("dark", 800.0, 500.0, open("files"));
+    settle(&mut h);
+    assert_eq!(h.state().view.listed(), ["a.rs", "sub/b.rs", "two/c.rs", "inner/d.rs"]);
+    // By its folder's name, and opened where it is.
+    type_text(&mut h, "two/c");
+    press(&mut h, Modifiers::NONE, Key::Enter);
+    let path = dir.join("two/c.rs").to_string_lossy().into_owned();
+    assert_eq!(
+        accepted(&mut h),
+        [Action::Accept { id: 1, chosen: vec![PickerChoice { path: Some(path), ..Default::default() }], how: "edit" }]
+    );
+    let mut h = harness("dark", 800.0, 500.0, open("grep"));
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while h.state().view.listed().len() < 4 && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        h.run();
+    }
+    assert_eq!(h.state().view.listed(), ["a.rs", "inner/d.rs", "sub/b.rs", "two/c.rs"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn only_input_is_kept_from_neovim() {
     let key = Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
     for ev in [key, Event::Text("a".into()), Event::Paste("a".into()), Event::Copy, Event::PointerMoved(Pos2::ZERO)] {
@@ -804,7 +844,7 @@ fn a_big_tree_walks_and_ranks_fast_enough_to_type_into() {
         }
     }
     let started = Instant::now();
-    let walk = Walk::files(dir.clone(), || {});
+    let walk = Walk::files(vec![dir.clone()], || {});
     let mut first = None;
     let mut files = Vec::new();
     loop {

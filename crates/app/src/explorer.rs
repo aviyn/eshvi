@@ -136,6 +136,7 @@ fn find_mut<'a>(entries: &'a mut [Entry], path: &Path) -> Option<&'a mut Entry> 
     None
 }
 
+#[cfg(test)]
 fn find<'a>(entries: &'a [Entry], path: &Path) -> Option<&'a Entry> {
     for e in entries {
         if e.path == path {
@@ -248,11 +249,7 @@ impl Tree {
         }
     }
 
-    pub fn toggle(&mut self, path: &Path) {
-        let expanded = self.is_expanded(path);
-        self.set_expanded(path, !expanded);
-    }
-
+    #[cfg(test)]
     pub fn is_expanded(&self, path: &Path) -> bool {
         find(&self.entries, path).is_some_and(|e| e.is_dir && e.expanded)
     }
@@ -580,7 +577,7 @@ mod tests {
         assert!(n.contains(&"  new.rs".to_string()) && n.contains(&"c.rs".to_string()), "{n:?}");
         assert!(n.contains(&"    deep.rs".to_string()), "expansion kept: {n:?}");
 
-        t.toggle(&root.join("src"));
+        t.set_expanded(&root.join("src"), false);
         assert!(!names(&t).contains(&"  main.rs".to_string()));
         assert!(t.loaded_dirs().contains(&root.join("src/nested")));
         std::fs::remove_dir_all(root).unwrap();

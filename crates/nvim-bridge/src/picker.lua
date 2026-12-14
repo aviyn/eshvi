@@ -3,7 +3,7 @@
 -- knows (buffers, recent files, the items of a `vim.ui.select`) and does what
 -- is accepted.
 --
---   Eshvi.picker.files({ cwd, title })   project files (the GUI walks the folder)
+--   Eshvi.picker.files({ cwd, title })   project files (the GUI walks the window's folders, or `cwd` alone)
 --   Eshvi.picker.git_files()             tracked files (`git ls-files`, in the GUI)
 --   Eshvi.picker.smart()                 buffers, recent files, then project files
 --   Eshvi.picker.buffers()
@@ -62,6 +62,18 @@ local function project()
   return (type(root) == 'string' and root ~= '') and root or vim.fn.getcwd()
 end
 
+-- The window's folders beside `cwd` (the explorer's sections), `{ name, path }` each: the files
+-- and grep of a picker that has no folder of its own go over them too.
+local function others(cwd)
+  local out = {}
+  for _, f in ipairs(vim.g.eshvi_folders or {}) do
+    if real(f.path) ~= real(cwd) then
+      table.insert(out, f)
+    end
+  end
+  return out
+end
+
 local function enabled()
   if vim.g.eshvi_native_picker == false then
     vim.notify('The native picker is off (vim.g.eshvi_native_picker = false)', vim.log.levels.WARN)
@@ -71,7 +83,8 @@ local function enabled()
 end
 
 -- A path as the picker shows it: relative to `cwd` when under it (comparing
--- real paths: `/var` is `/private/var`), else with `~`. And the path to open:
+-- real paths: `/var` is `/private/var`), after its folder's name in another of the
+-- window's folders ("two/src/a.lua"), else with `~`. And the path to open:
 -- under `cwd` as `cwd` spells it, so the GUI's walk of the folder finds the
 -- same one.
 local function describe(path, cwd)
@@ -81,12 +94,31 @@ local function describe(path, cwd)
     local rel = r:sub(#base + 1)
     return rel, (cwd:gsub('/+$', '')) .. '/' .. rel
   end
-  return vim.fn.fnamemodify(r, ':~'), r
+  -- (One folder inside another: the nearest.)
+  local text, nearest = nil, 0
+  for _, f in ipairs(others(cwd)) do
+    base = (real(f.path):gsub('/+$', '')) .. '/'
+    if #base > nearest and r:sub(1, #base) == base then
+      text, nearest = f.name .. '/' .. r:sub(#base + 1), #base
+    end
+  end
+  return text or vim.fn.fnamemodify(r, ':~'), r
 end
 
-local function under(path, cwd)
-  local base = (real(cwd):gsub('/+$', '')) .. '/'
-  return real(path):sub(1, #base) == base
+-- Whether `path` is in `cwd` or another of the window's folders.
+local function in_window(path, cwd)
+  local dirs = { cwd }
+  for _, f in ipairs(others(cwd)) do
+    table.insert(dirs, f.path)
+  end
+  local r = real(path)
+  for _, dir in ipairs(dirs) do
+    local base = (real(dir):gsub('/+$', '')) .. '/'
+    if r:sub(1, #base) == base then
+      return true
+    end
+  end
+  return false
 end
 
 -- Tell a callback what was chosen, once. Errors in it are the user's.
@@ -214,6 +246,7 @@ local function open(spec)
     title = spec.title,
     source = spec.source,
     cwd = spec.cwd,
+    folders = not spec.only_cwd and others(spec.cwd) or nil,
     files = spec.files,
     multi = spec.multi,
     items = spec.items,
@@ -283,7 +316,7 @@ local function recent_items(cwd, project_only, skip)
       return
     end
     seen[path] = true
-    if skip[path] or (project_only and not under(path, cwd)) or vim.fn.filereadable(path) ~= 1 then
+    if skip[path] or (project_only and not in_window(path, cwd)) or vim.fn.filereadable(path) ~= 1 then
       return
     end
     local text, full = describe(path, cwd)
@@ -327,6 +360,7 @@ function P.files(opts)
     title = opts.title or 'Find files',
     source = 'files',
     cwd = opts.cwd or project(),
+    only_cwd = opts.cwd ~= nil,
     files = true,
     multi = true,
     items = {},
@@ -433,6 +467,7 @@ function P.grep(opts)
     title = opts.title or 'Grep',
     source = 'grep',
     cwd = opts.cwd or project(),
+    only_cwd = opts.cwd ~= nil,
     files = false,
     multi = true,
     items = {},

@@ -391,17 +391,18 @@ local function report_cwd()
     return
   end
   local cwd = vim.fn.getcwd(-1, 0)
-  if vim.fn.haslocaldir(-1, 0) ~= 1 then
+  local own = vim.fn.haslocaldir(-1, 0) == 1
+  if not own then
     workspace = cwd
   end
-  vim.rpcnotify(chan, 'gui_cwd', { cwd = cwd })
+  vim.rpcnotify(chan, 'gui_cwd', { cwd = cwd, own = own })
 end
 -- Another tab page became current: its directory. Under 'autochdir' the global one
 -- follows the windows, so a tab without a `:tcd` shows the workspace last reported.
 local function report_tab_cwd()
   if vim.o.autochdir and vim.fn.haslocaldir(-1, 0) ~= 1 then
     if workspace then
-      vim.rpcnotify(chan, 'gui_cwd', { cwd = workspace })
+      vim.rpcnotify(chan, 'gui_cwd', { cwd = workspace, own = false })
     end
     return
   end
@@ -444,6 +445,34 @@ end, {
   nargs = '?',
   complete = 'dir',
   desc = 'eshvi: a new tab page in a folder',
+})
+-- :EshviAddFolder [path]: one more folder in this window (a section of the explorer, its files
+-- in the pickers and grep); without one, ask for it. :EshviRemoveFolder {path} takes it out.
+vim.api.nvim_create_user_command('EshviAddFolder', function(o)
+  if o.args == '' then
+    vim.rpcnotify(chan, 'gui_action', 'add_folder')
+    return
+  end
+  vim.rpcnotify(chan, 'gui_folder', { op = 'add', path = vim.fn.fnamemodify(vim.fs.normalize(o.args), ':p') })
+end, {
+  nargs = '?',
+  complete = 'dir',
+  desc = 'eshvi: add a folder to the window',
+})
+vim.api.nvim_create_user_command('EshviRemoveFolder', function(o)
+  vim.rpcnotify(chan, 'gui_folder', { op = 'remove', path = vim.fn.fnamemodify(vim.fs.normalize(o.args), ':p') })
+end, {
+  nargs = 1,
+  complete = function(lead)
+    local out = {}
+    for _, f in ipairs(vim.g.eshvi_folders or {}) do
+      if f.added and vim.startswith(f.path, lead) then
+        table.insert(out, f.path)
+      end
+    end
+    return out
+  end,
+  desc = 'eshvi: take an added folder out of the window',
 })
 vim.api.nvim_create_user_command('EshviExplorer', function(o)
   vim.rpcnotify(chan, 'gui_explorer', { action = o.args ~= '' and o.args or 'toggle' })
@@ -788,7 +817,7 @@ function Eshvi.tab_folder(path)
     return false, 'Not a folder: ' .. path
   end
   vim.cmd({ cmd = 'tabnew' })
-  local ok, err = pcall(vim.cmd, { cmd = 'tcd', args = { path }, magic = { file = false, bar = false } })
+  local ok, err = pcall(vim.cmd, { cmd = 'tcd', args = { path }, magic = { file = false, bar = false }, mods = { silent = true } })
   if not ok then
     pcall(vim.cmd, { cmd = 'tabclose', bang = true })
     return false, (tostring(err):gsub('^Vim%(%w+%):', ''))
