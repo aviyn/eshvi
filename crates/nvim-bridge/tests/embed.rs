@@ -4383,6 +4383,10 @@ fn a_shortcut_the_user_mapped_is_not_the_palettes() {
     wait_for(&bridge, &mut ed, "vim.fn.maparg('<D-s>', 'n') ~= ''", "true");
     let open = next_picker_after(&bridge, &mut ed, "lua Eshvi.picker.palette()");
     assert_eq!(open.items.iter().find(|i| i.text == "File: Save").unwrap().hint, "", "the menu bar doesn't show it either");
+    // Our own mapping of ⌘C to nothing isn't the user's: Copy keeps its shortcut.
+    assert_eq!(ask(&bridge, &mut ed, "vim.fn.maparg('<D-c>', 'n', false, true).desc"), "eshvi: nothing to copy");
+    assert_eq!(open.items.iter().find(|i| i.text == "Edit: Copy").unwrap().hint, "⌘C");
+    assert_eq!(open.items.iter().find(|i| i.text == "Edit: Cut").unwrap().hint, "⌘X");
     bridge.send(UiCommand::Command("qa!".into()));
     let _ = std::fs::remove_dir_all(dir);
 }

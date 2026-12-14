@@ -581,11 +581,13 @@ local function keys_of(shortcut)
 end
 
 -- A shortcut the user mapped in Neovim (a global Normal mode mapping)
--- goes to Neovim: the menu item loses it.
+-- goes to Neovim: the menu item loses it. (Not ⌘C and ⌘X for being mapped to nothing by
+-- setup.lua's `quiet_cmd_keys`: without them in the menu, the open and save dialogs, which
+-- have them only from there, couldn't copy.)
 local function user_mapped(shortcut)
   local keys = shortcut ~= '' and keys_of(shortcut)
   local map = keys and vim.fn.maparg(keys, 'n', false, true)
-  return map and next(map) ~= nil and map.buffer == 0
+  return map and next(map) ~= nil and map.buffer == 0 and map.desc ~= 'eshvi: nothing to copy'
 end
 
 -- The items of Eshvi's own menus, for the command palette: { top, name, key,

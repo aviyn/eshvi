@@ -221,12 +221,21 @@ impl VimApp {
             match command {
                 MenuCommand::Quit => self.request_quit(ctx, true),
                 MenuCommand::Settings => self.open_settings(),
+                // Edit › Copy etc. with an open or save dialog up: its field gets them.
+                MenuCommand::Neovim { action: Some(action), .. } if self.dialog.is_some() && crate::menu::is_text_edit(&action) => {
+                    crate::file_dialog::edit(&action);
+                }
                 // Edit › Copy etc. while a GUI text field (the explorer's
                 // name field, the picker's) has the keyboard: the field gets
                 // them, as the keys would without the menu.
                 MenuCommand::Neovim { action: Some(action), .. }
                     if crate::menu::is_text_edit(&action)
-                        && (self.side_wants_keyboard(ctx) || self.picker.is_open() || self.term_debug_focused() || self.terminal_focused()) =>
+                        && (self.side_wants_keyboard(ctx)
+                            || self.picker.is_open()
+                            || self.term_debug_focused()
+                            || self.terminal_focused()
+                            // (The explorer's files, the diff view's text; not a selection Neovim still has.)
+                            || (matches!(action.as_str(), "copy" | "cut") && self.focus != Focus::Editor)) =>
                 {
                     let key = |key, shift| Event::Key {
                         key,
@@ -306,8 +315,9 @@ impl VimApp {
     pub(super) fn menu_item_state<'a>(&'a self, ctx: &egui::Context) -> impl Fn(&str) -> Option<crate::menu::ItemState> + 'a {
         use crate::menu::ItemState;
         let dialog = crate::messages::MessageView::dialog_open(&self.editor);
-        // A selection to copy: Visual or Select mode, or a GUI text field.
+        // A selection to copy: Visual or Select mode, or a GUI text field (or one of a dialog's).
         let selection = self.editor.mode.starts_with("visual")
+            || self.dialog.is_some()
             || self.side_wants_keyboard(ctx)
             || self.picker.is_open()
             || self.term_debug_has_selection()

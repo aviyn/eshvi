@@ -61,6 +61,37 @@ impl FileDialog {
     }
 }
 
+/// Do an Edit menu's `action` in the dialog that is open, in the field that has the keyboard.
+/// The menu's items are Eshvi's own, and macOS sends only its standard ones there by itself.
+#[cfg(target_os = "macos")]
+pub fn edit(action: &str) {
+    use objc2::{msg_send, runtime::AnyObject};
+    let Some(selector) = selector(action) else { return };
+    let Some(mtm) = objc2::MainThreadMarker::new() else { return };
+    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    let nobody: *const AnyObject = std::ptr::null();
+    // SAFETY: the standard editing actions, sent as a menu item without a target sends them: to
+    // the first in the key window that has them, if any. They take the sender, which may be nil.
+    let _: bool = unsafe { msg_send![&app, sendAction: selector, to: nobody, from: nobody] };
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn edit(_action: &str) {}
+
+#[cfg(target_os = "macos")]
+fn selector(action: &str) -> Option<objc2::runtime::Sel> {
+    use objc2::sel;
+    Some(match action {
+        "undo" => sel!(undo:),
+        "redo" => sel!(redo:),
+        "cut" => sel!(cut:),
+        "copy" => sel!(copy:),
+        "paste" => sel!(paste:),
+        "select_all" => sel!(selectAll:),
+        _ => return None,
+    })
+}
+
 fn wait(dialog: impl Future<Output = Option<rfd::FileHandle>> + Send + 'static, tx: mpsc::Sender<Option<PathBuf>>, ctx: &egui::Context) {
     let ctx = ctx.clone();
     std::thread::spawn(move || {
@@ -91,6 +122,16 @@ fn block_on<T>(future: impl Future<Output = T>) -> T {
 
 #[cfg(test)]
 mod tests {
+    /// Whatever the menu takes for editing text has its action in a dialog.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn every_edit_item_has_its_action_in_a_dialog() {
+        for action in ["undo", "redo", "cut", "copy", "paste", "select_all"] {
+            assert!(crate::menu::is_text_edit(action) && super::selector(action).is_some(), "{action}");
+        }
+        assert!(super::selector("find").is_none());
+    }
+
     #[test]
     fn a_future_woken_from_another_thread_ends() {
         let state = std::sync::Arc::new(std::sync::Mutex::new((false, None::<std::task::Waker>)));
