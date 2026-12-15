@@ -4,6 +4,7 @@
 --   'cd', path         : change the working directory: the tab page's (`:tcd`) if it
 --                        has its own or there are other tab pages (they keep theirs),
 --                        else the global one
+--   'main', path       : change the global one only (`Eshvi.main_folder`)
 --   'tab', path        : a new tab page whose `:tcd` is `path` (`Eshvi.tab_folder`)
 --   'root', path, list : the current folder (g:eshvi_root), where the pickers work, and
 --                        the window's folders (g:eshvi_folders, { name, path, added } each)
@@ -29,8 +30,8 @@ if op == 'cd' then
   end
   return
 end
-if op == 'tab' then
-  local ok, err = Eshvi.tab_folder(a)
+if op == 'tab' or op == 'main' then
+  local ok, err = Eshvi[op == 'tab' and 'tab_folder' or 'main_folder'](a)
   if not ok then
     vim.notify(tostring(err), vim.log.levels.ERROR)
   end

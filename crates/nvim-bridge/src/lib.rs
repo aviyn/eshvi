@@ -51,6 +51,9 @@ pub enum UiCommand {
     /// Change the working directory (explorer root changed in the GUI): the current tab
     /// page's when it has its own or there are others, else the global one.
     Cd(std::path::PathBuf),
+    /// Change the window's folder, the global working directory: tab pages and windows with
+    /// one of their own keep it.
+    MainFolder(std::path::PathBuf),
     /// A new tab page in this folder (its own `:tcd`).
     TabFolder(std::path::PathBuf),
     /// The current folder (the explorer's), where the pickers work, and all the window's.
@@ -1031,6 +1034,7 @@ async fn handle_command(nvim: &Nvim, lane: &UnboundedSender<LaneCall>, cmd: UiCo
             Ok(())
         }
         UiCommand::Cd(path) => file_op(nvim, "cd", &[&path]),
+        UiCommand::MainFolder(path) => file_op(nvim, "main", &[&path]),
         UiCommand::TabFolder(path) => file_op(nvim, "tab", &[&path]),
         UiCommand::Workspace { root, folders } => {
             let folder = |f: &WorkspaceFolder| {

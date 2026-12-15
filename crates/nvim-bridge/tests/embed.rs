@@ -10448,6 +10448,41 @@ fn open_folder_changes_the_current_tab_only_with_tabs_or_a_tab_directory() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// The window's folder taken out, Neovim goes to the next: the tab pages' and windows' own
+/// directories stay.
+#[test]
+fn the_main_folder_changes_under_the_tabs_and_windows_with_their_own() {
+    if !nvim_available() {
+        return;
+    }
+    let (bridge, mut ed, base) = tcd_nvim();
+    let cmd = |c: String| bridge.send(UiCommand::Command(c));
+    let dir = |d: &str| base.join(d).display().to_string();
+    let dirs = "table.concat(vim.tbl_map(function(d) return d:match('[^/]+$') end, { vim.fn.getcwd(-1, -1), vim.fn.getcwd(-1, 0), vim.fn.getcwd(0), Eshvi.workspace() }), ' ')";
+    // Two tab pages, the current one without a directory of its own: the global one still.
+    cmd("tabnew".into());
+    wait_for(&bridge, &mut ed, "#vim.api.nvim_list_tabpages()", "2");
+    cwds_for(&bridge, &mut ed, 300);
+    bridge.send(UiCommand::MainFolder(base.join("a b%c#d")));
+    assert_eq!(last_cwd(&bridge, &mut ed, 400).as_deref(), Some("a b%c#d"));
+    assert_eq!(ask(&bridge, &mut ed, "vim.fn.haslocaldir(-1, 0)"), "0");
+    // A tab page and a window with their own keep them, and the tab's is what is reported.
+    cmd(format!("tcd {} | lcd {}", dir("one"), dir("two")));
+    wait_for(&bridge, &mut ed, dirs, "a b%c#d one two a b%c#d");
+    cwds_for(&bridge, &mut ed, 300);
+    bridge.send(UiCommand::MainFolder(base.join("g")));
+    wait_for(&bridge, &mut ed, dirs, "g one two g");
+    assert!(cwds_for(&bridge, &mut ed, 300).iter().all(|d| d.ends_with("one")));
+    // To where the tab page is, with 'autochdir' too.
+    cmd("set autochdir".into());
+    bridge.send(UiCommand::MainFolder(base.join("one")));
+    wait_for(&bridge, &mut ed, "Eshvi.workspace():match('[^/]+$')", "one");
+    cmd("tabfirst".into());
+    assert_eq!(last_cwd(&bridge, &mut ed, 400).as_deref(), Some("one"));
+    cmd("qa!".into());
+    let _ = std::fs::remove_dir_all(base);
+}
+
 #[test]
 fn open_folder_in_new_tab_makes_a_tab_page_with_that_directory() {
     if !nvim_available() {
@@ -10514,7 +10549,7 @@ fn the_windows_folders_reach_the_pickers_and_the_commands_ask_for_them() {
     let asked = format!("{{ cwd = '{}' }}", base.join("g").display());
     assert!(opened(&format!("Eshvi.picker.files({asked})")).folders.is_empty());
     assert!(opened(&format!("Eshvi.picker.grep({asked})")).folders.is_empty());
-    // The commands: full paths, and only the added ones to remove.
+    // The commands: full paths, and the main one and the added ones to remove.
     let mut told = |c: &str| {
         cmd(c.to_owned());
         let Some(GuiEvent::Folder { op, path }) = wait_gui(&bridge, &mut ed, |g| matches!(g, GuiEvent::Folder { .. })) else { panic!("nothing from {c}") };
@@ -10523,7 +10558,12 @@ fn the_windows_folders_reach_the_pickers_and_the_commands_ask_for_them() {
     let path = |d: &str| base.join(d).to_string_lossy().into_owned();
     assert_eq!(told("EshviAddFolder two"), ("add".to_owned(), path("two")));
     assert_eq!(told("EshviRemoveFolder two"), ("remove".to_owned(), path("two")));
-    assert_eq!(ask(&bridge, &mut ed, "table.concat(vim.fn.getcompletion('EshviRemoveFolder ', 'cmdline'), ',')"), path("two"));
+    assert_eq!(ask(&bridge, &mut ed, "table.concat(vim.fn.getcompletion('EshviRemoveFolder ', 'cmdline'), ',')"), format!("{},{}", path("one"), path("two")));
+    // (A tab's goes with the tab; the only one stays.)
+    bridge.send(UiCommand::Workspace { root: base.join("one"), folders: vec![folder("one", false), folder("g", false)] });
+    wait_for(&bridge, &mut ed, "table.concat(vim.fn.getcompletion('EshviRemoveFolder ', 'cmdline'), ',')", &path("one"));
+    bridge.send(UiCommand::Workspace { root: base.join("one"), folders: vec![folder("one", false)] });
+    wait_for(&bridge, &mut ed, "table.concat(vim.fn.getcompletion('EshviRemoveFolder ', 'cmdline'), ',')", "");
     cmd("EshviAddFolder".into());
     assert!(wait_gui(&bridge, &mut ed, |g| matches!(g, GuiEvent::Action(a) if a == "add_folder")).is_some());
     cmd("qa!".into());

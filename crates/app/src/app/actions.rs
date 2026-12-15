@@ -206,7 +206,12 @@ impl VimApp {
                 Ok(())
             }
             "add" => self.explorer.add_folder(&path, ctx),
-            _ => self.explorer.remove_folder(&path, ctx),
+            // (The main one: Neovim goes to the one that takes its place.)
+            _ => self.explorer.remove_folder(&path, ctx).map(|next| {
+                if let Some(main) = next {
+                    self.bridge.send(UiCommand::MainFolder(main));
+                }
+            }),
         };
         if let Err(e) = done {
             self.editor.push_message("emsg", &e);

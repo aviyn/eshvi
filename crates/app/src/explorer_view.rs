@@ -71,7 +71,7 @@ pub enum Action {
     AddFolder(PathBuf),
     /// Ask for a folder to add to the window (native dialog).
     PickAddFolder,
-    /// Take a folder added to the window out of it.
+    /// Take a folder out of the window.
     RemoveFolder(PathBuf),
     /// Start a terminal in a folder.
     Terminal(PathBuf),
@@ -481,19 +481,25 @@ impl ExplorerView {
         Ok(())
     }
 
-    /// Take an added folder out of the window. (While a tab page has it, it stays as that tab's.)
-    pub fn remove_folder(&mut self, dir: &Path, ctx: &egui::Context) -> Result<(), String> {
+    /// Take a folder out of the window. (While a tab page has it, it stays as that tab's.)
+    /// The next one takes the main folder's place, and is returned: Neovim is to go there.
+    pub fn remove_folder(&mut self, dir: &Path, ctx: &egui::Context) -> Result<Option<PathBuf>, String> {
         let dir = dir.canonicalize().unwrap_or(dir.to_path_buf());
-        let Some(i) = self.added.iter().position(|a| *a == dir) else {
-            return Err(if self.main.as_ref() == Some(&dir) {
-                format!("{} is the window's main folder", dir.display())
-            } else {
-                format!("{} was not added to the window", dir.display())
-            });
-        };
-        self.added.remove(i);
+        let main = self.main.as_ref() == Some(&dir);
+        if !main && !self.added.contains(&dir) {
+            return Err(format!("{} was not added to the window", dir.display()));
+        }
+        let mut next = None;
+        if main {
+            next = self.wanted().into_iter().find(|d| *d != dir && d.is_dir());
+            if next.is_none() {
+                return Err(format!("{} is the window's only folder", dir.display()));
+            }
+            self.main = next.clone();
+        }
+        self.added.retain(|a| *a != dir && Some(a) != next.as_ref());
         self.sync_sections(ctx);
-        Ok(())
+        Ok(next)
     }
 
     /// Open folder `dir` and scroll to it, or to the current file when that is in it.
@@ -1048,8 +1054,8 @@ impl ExplorerView {
         if ui.button("Add Folder to Window…").clicked() {
             actions.push(Action::PickAddFolder);
         }
-        if let Some(dir) = folder.clone().filter(|d| self.main.as_ref() != Some(d)) {
-            if self.added.contains(&dir) {
+        if let Some(dir) = folder.clone().filter(|_| self.several()) {
+            if self.main.as_ref() == Some(&dir) || self.added.contains(&dir) {
                 if ui.button("Remove from Window").clicked() {
                     actions.push(Action::RemoveFolder(dir));
                 }
@@ -2046,14 +2052,52 @@ mod tests {
         assert_eq!(drawn(&v), ["[one]", "src", "[two]", "lib", "[four]"]);
         v.set_tab_folders(vec![], &ctx);
         assert_eq!(drawn(&v), ["[one]", "src", "[two]", "lib"]);
-        assert!(v.remove_folder(&dir("one"), &ctx).unwrap_err().contains("main folder"));
         assert!(v.remove_folder(&dir("four"), &ctx).is_err());
         // Removed while a tab has it: it stays for the tab.
         v.set_tab_folders(vec![dir("two")], &ctx);
-        v.remove_folder(&dir("two"), &ctx).unwrap();
+        assert_eq!(v.remove_folder(&dir("two"), &ctx), Ok(None));
         assert_eq!(drawn(&v), ["[one]", "src", "[two]", "lib"]);
         v.set_tab_folders(vec![], &ctx);
         assert_eq!(drawn(&v), ["src"]);
+        let _ = std::fs::remove_dir_all(w);
+    }
+
+    #[test]
+    fn the_main_folder_removed_the_next_one_takes_its_place() {
+        let ctx = egui::Context::default();
+        let w = folder("main-removed", &["one/src", "two/lib", "three/doc"]);
+        let dir = |d: &str| w.join(d);
+        let mut v = ExplorerView::new(true, true, 13.0);
+        v.set_folder(dir("one"), false, &ctx);
+        // The only one stays.
+        assert!(v.remove_folder(&dir("one"), &ctx).unwrap_err().contains("only folder"));
+        v.add_folder(&dir("two"), &ctx).unwrap();
+        v.add_folder(&dir("three"), &ctx).unwrap();
+        assert_eq!(v.remove_folder(&dir("one"), &ctx), Ok(Some(dir("two"))));
+        assert_eq!(drawn(&v), ["[two]", "lib", "[three]", "doc"]);
+        assert_eq!((v.main(), v.current()), (Some(dir("two").as_path()), Some(dir("two").as_path())));
+        assert_eq!(v.added(), [dir("three")]);
+        // A tab in a folder of its own stays there; one that has the removed folder keeps it.
+        v.set_tab_folders(vec![dir("two")], &ctx);
+        v.set_folder(dir("two"), true, &ctx);
+        assert_eq!(v.remove_folder(&dir("two"), &ctx), Ok(Some(dir("three"))));
+        assert_eq!(drawn(&v), ["[three]", "doc", "[two]", "lib"]);
+        assert_eq!((v.main(), v.current()), (Some(dir("three").as_path()), Some(dir("two").as_path())));
+        // With only a tab's folder left beside it, that one is next.
+        assert_eq!(v.remove_folder(&dir("three"), &ctx), Ok(Some(dir("two"))));
+        assert_eq!((drawn(&v), v.main()), (vec!["lib".to_owned()], Some(dir("two").as_path())));
+        // Added first and gone to since: out altogether. A folder no longer on disk isn't next.
+        v.set_tab_folders(vec![], &ctx);
+        v.set_folder(dir("one"), false, &ctx);
+        for d in ["two", "three"] {
+            v.add_folder(&dir(d), &ctx).unwrap();
+        }
+        v.set_folder(dir("three"), false, &ctx);
+        std::fs::remove_dir_all(dir("two")).unwrap();
+        assert!(v.remove_folder(&dir("three"), &ctx).is_err());
+        v.add_folder(&dir("one"), &ctx).unwrap();
+        assert_eq!(v.remove_folder(&dir("three"), &ctx), Ok(Some(dir("one"))));
+        assert!(!v.added().contains(&dir("three")));
         let _ = std::fs::remove_dir_all(w);
     }
 
@@ -2617,8 +2661,9 @@ mod tests {
         click(&mut h, line(0.0));
         let dir = h.state().dir.canonicalize().unwrap();
         assert_eq!(h.state().view.closed_folders(), [dir.join("project")]);
-        // library, its folder and file, then tests.
+        // (The main one can go too: there are others.) library, its folder and file, then tests.
         for (at, shown, hidden, action) in [
+            (0.0, "Remove from Window", "Keep in Window", Action::RemoveFolder(dir.join("project"))),
             (1.0, "Remove from Window", "Keep in Window", Action::RemoveFolder(dir.join("library"))),
             (4.0, "Keep in Window", "Remove from Window", Action::AddFolder(dir.join("tests"))),
         ] {
@@ -2630,7 +2675,13 @@ mod tests {
             h.run();
             assert_eq!(h.state().actions, [action]);
         }
-        // The main one is neither's to take out.
+        // The only folder is not to take out.
+        let ctx = h.ctx.clone();
+        let view = &mut h.state_mut().view;
+        view.set_folder(dir.join("project"), false, &ctx);
+        view.set_tab_folders(vec![], &ctx);
+        view.remove_folder(&dir.join("library"), &ctx).unwrap();
+        h.run();
         mouse(&mut h, line(0.0), egui::PointerButton::Secondary);
         h.run();
         assert!(h.query_by_label("Remove from Window").is_none() && h.query_by_label("Keep in Window").is_none());
