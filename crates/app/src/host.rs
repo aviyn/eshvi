@@ -110,14 +110,7 @@ pub fn run(first: Request, door: Door, last: Option<LastWindows>, again: bool) -
 
 fn spare(event_loop: &EventLoop<UserEvent>, shared: &Shared, repaints: &Repaints) -> Spare {
     let (slot, born) = (Slot::default(), Born::default());
-    let looks = slot.clone();
-    let options = eframe::NativeOptions {
-        window_builder: Some(Box::new(move |viewport| match &*looks.borrow() {
-            Some(what) => dress(viewport, what),
-            None => viewport,
-        })),
-        ..Default::default()
-    };
+    let options = options(slot.clone());
     let creator = {
         let (slot, born, shared, repaints) = (slot.clone(), born.clone(), shared.clone(), repaints.clone());
         let proxy = Mutex::new(event_loop.create_proxy());
@@ -158,13 +151,32 @@ fn spare(event_loop: &EventLoop<UserEvent>, shared: &Shared, repaints: &Repaints
     Spare { app: eframe::create_native("Eshvi", options, Box::new(creator), event_loop), slot, born }
 }
 
+/// A spare's, whose window will look as what is in `slot` by then says.
+fn options(slot: Slot) -> eframe::NativeOptions {
+    eframe::NativeOptions {
+        window_builder: Some(Box::new(move |viewport| match &*slot.borrow() {
+            Some(what) => dress(viewport, what),
+            None => viewport,
+        })),
+        // (The Dock's icon: eframe takes it from here, not from the window as built above, and
+        // puts egui's own there without one.)
+        viewport: with_icon(egui::ViewportBuilder::default()),
+        ..Default::default()
+    }
+}
+
+/// With Eshvi's icon (read once: there are many spares).
+fn with_icon(viewport: egui::ViewportBuilder) -> egui::ViewportBuilder {
+    thread_local!(static ICON: Option<Arc<egui::IconData>> = crate::icon().map(Arc::new));
+    match ICON.with(Clone::clone) {
+        Some(icon) => viewport.with_icon(icon),
+        None => viewport,
+    }
+}
+
 /// The OS window's looks.
 fn dress(viewport: egui::ViewportBuilder, what: &What) -> egui::ViewportBuilder {
-    thread_local!(static ICON: Option<Arc<egui::IconData>> = crate::icon().map(Arc::new));
-    let mut viewport = viewport.with_title("Eshvi");
-    if let Some(icon) = ICON.with(Clone::clone) {
-        viewport = viewport.with_icon(icon);
-    }
+    let mut viewport = with_icon(viewport).with_title("Eshvi");
     let request = match what {
         What::Vim { request, config, .. } => {
             viewport = viewport.with_inner_size(request.size);
@@ -622,6 +634,13 @@ mod delegate {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// eframe puts this one in the Dock, and egui's logo if there is none.
+    #[test]
+    fn the_dock_gets_eshvis_icon() {
+        let icon = options(Slot::default()).viewport.icon.expect("an icon");
+        assert_eq!(*icon, crate::icon().unwrap());
+    }
 
     #[test]
     fn the_loop_wakes_for_the_first_window_that_wants_it() {
