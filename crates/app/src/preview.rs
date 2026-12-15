@@ -17,6 +17,8 @@ use nvim_bridge::gui::PreviewWin;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag};
 use syntect::highlighting::Theme;
 
+use egui::text_selection::LabelSelectionState;
+
 use crate::fonts::GridFonts;
 use crate::html::{self, Align};
 use crate::icons::IconTextures;
@@ -888,6 +890,8 @@ pub struct Previews {
     code_key: (f32, Color32, usize),
     /// The shapes each window's blocks were last drawn as (in its layer).
     drawn: HashMap<i64, Vec<Range<usize>>>,
+    /// The window the mouse was pressed in, while it is down.
+    pressed_in: Option<i64>,
 }
 
 impl Previews {
@@ -986,6 +990,23 @@ impl Previews {
             area = area.vertical_scroll_offset(top);
             by_user = true;
         }
+        // Text selected by dragging off the top or bottom: the page scrolls along.
+        let selected = ui.ctx().with_plugin::<LabelSelectionState, _>(|s| s.has_selection()).unwrap_or(false);
+        let (pressed, down, pos, origin) =
+            ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.interact_pos(), i.pointer.press_origin()));
+        if pressed && scrolls && origin.is_some_and(|at| ui.clip_rect().contains(at)) {
+            self.pressed_in = Some(win);
+        } else if (pressed || !down) && self.pressed_in == Some(win) {
+            self.pressed_in = None;
+        }
+        let drag = match pos {
+            Some(pos) if selected && self.pressed_in == Some(win) => crate::scrollbar::drag_scroll(pos, ui.clip_rect(), ui.text_style_height(&egui::TextStyle::Body)),
+            _ => 0.0,
+        };
+        // (No further than the page goes: it would spring back.)
+        let (top, bottom, height) = self.views.get(&win).copied().unwrap_or_default();
+        let drag = drag.clamp(-top as f32, (height - bottom).max(0) as f32);
+        by_user |= drag != 0.0;
         // Dark by the page's own background (the window's, which `extreme_bg_color` is).
         let bg = ui.visuals().extreme_bg_color;
         let dark = (0.299 * f32::from(bg.r()) + 0.587 * f32::from(bg.g()) + 0.114 * f32::from(bg.b())) < 128.0;
@@ -1003,7 +1024,18 @@ impl Previews {
                 _ => crate::mermaid::Poll::Pending,
             })
             .collect();
+        let (from, mut view) = ((next_shape(ui), widgets(ui)), ui.clip_rect());
         let shown = area.show(ui, |ui| {
+            // egui skips the text out of view, and drops a selection with an end in it: with one,
+            // all is drawn, and cut to the view after (`cut_to`).
+            view = ui.clip_rect();
+            if selected {
+                ui.set_clip_rect(Rect::from_x_y_ranges(view.x_range(), view.min.y - UNSEEN..=view.max.y + UNSEEN));
+            }
+            if drag != 0.0 {
+                ui.scroll_with_delta_animation(Vec2::new(0.0, -drag), egui::style::ScrollAnimation::none());
+                ui.ctx().request_repaint();
+            }
             // Code blocks keep their fill; inline code is only the monospace font, on the
             // page's own background.
             let code_fill = ui.visuals().code_bg_color;
@@ -1147,6 +1179,9 @@ impl Previews {
                 ui.add_space(24.0);
             });
         });
+        if selected {
+            cut_to(ui, view, from);
+        }
         let top = shown.state.clamped_offset().y;
         // The first block in view, for the Outline to follow: the first that doesn't
         // end above the view's top.
@@ -1157,6 +1192,38 @@ impl Previews {
         self.views.insert(win, (top as i64, (top + shown.inner_rect.height()) as i64, shown.content_size.y as i64));
         self.drawn.insert(win, drawn);
     }
+}
+
+/// How far past the view a page with a selection is drawn: all of it.
+const UNSEEN: f32 = 1e7;
+
+/// How many widgets `ui`'s layer has so far.
+fn widgets(ui: &Ui) -> usize {
+    ui.ctx().viewport(|v| v.this_pass.widgets.get_layer(ui.layer_id()).count())
+}
+
+/// Cut what was drawn in `ui`'s layer since (the shape, the widget) `from` to `view`, and where
+/// it takes the mouse: out of view it would be in the way of what is really there.
+fn cut_to(ui: &mut Ui, view: Rect, from: (usize, usize)) {
+    let layer = ui.layer_id();
+    let end = next_shape(ui);
+    ui.ctx().graphics_mut(|g| {
+        let list = g.entry(layer);
+        for i in from.0..end {
+            list.mutate_shape(egui::layers::ShapeIdx(i), |s| s.clip_rect = s.clip_rect.intersect(view));
+        }
+    });
+    let out: Vec<_> = ui.ctx().viewport(|v| {
+        let drawn = v.this_pass.widgets.get_layer(layer).skip(from.1);
+        drawn.filter(|w| !w.interact_rect.is_negative() && !view.contains_rect(w.interact_rect)).map(|w| (w.id, w.rect)).collect()
+    });
+    let clip = ui.clip_rect();
+    ui.set_clip_rect(view);
+    for (id, rect) in out {
+        // (Known already: this only moves where it is.)
+        ui.interact(rect, id, egui::Sense::hover());
+    }
+    ui.set_clip_rect(clip);
 }
 
 /// How long a code block's copy button shows its check after a click.
@@ -1467,6 +1534,126 @@ mod tests {
             }
         }
         assert_eq!(text.as_deref(), Some("fn main() {}\nlet x = 1;"), "no button where the block's top right is");
+    }
+
+    /// Dragging a selection off the bottom (or the top) scrolls the page, and the selection
+    /// keeps its start, out of view by then: it is copied whole.
+    #[test]
+    fn a_selection_dragged_past_the_edge_scrolls_the_page_and_stays() {
+        let code: String = (0..40).map(|i| format!("code {i}\n")).collect();
+        let list: String = (0..40).map(|i| format!("- item {i} [link](https://example.com/{i})\n")).collect();
+        let md = format!("First words\n\n{list}\n```\n{code}```\n\n| a | b |\n|---|---|\n| cell | [l](https://example.com) |\n\nLast words\n");
+        let mut previews = Previews::default();
+        previews.set_wins(vec![PreviewWin { win: 1, buf: 7, line: 1, side: false, path: "/x/n.md".into(), search: None }]);
+        previews.set_text(7, &md);
+        let chrome = Chrome::new(Color32::from_rgb(0x28, 0x2c, 0x34), Color32::from_rgb(0xab, 0xb2, 0xbf), Color32::from_rgb(0x4f, 0xa6, 0xed));
+        let mut icons = IconTextures::default();
+        let mut fonts: Option<GridFonts> = None;
+        // The page in the middle, a button above it and one under it, in the same layer.
+        let view = Rect::from_min_max(Pos2::new(0.0, 100.0), Pos2::new(400.0, 300.0));
+        let mut h = egui_kittest::Harness::builder().with_size(Vec2::new(400.0, 400.0)).with_accessibility_check(false).build_ui_state(
+            move |ui, (p, clicks): &mut (Previews, usize)| {
+                let f = fonts.get_or_insert_with(|| crate::fonts::install(ui.ctx(), &crate::fonts::FontSpec::default_with_size(13.0), None, None, None, None));
+                if !f.is_live(ui.ctx()) {
+                    return;
+                }
+                for (id, y) in [("above", 0.0), ("under", 300.0)] {
+                    let rect = Rect::from_min_size(Pos2::new(0.0, y), Vec2::new(400.0, 100.0));
+                    *clicks += usize::from(ui.interact(rect, egui::Id::unique(id), egui::Sense::click()).clicked());
+                }
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view));
+                child.set_clip_rect(view);
+                p.show(&mut child, 1, None, f, Color32::WHITE, true, &chrome, &mut icons);
+            },
+            (previews, 0),
+        );
+        h.run();
+        type H = egui_kittest::Harness<'static, (Previews, usize)>;
+        let button = |h: &mut H, pos, pressed| {
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            h.step();
+        };
+        let to = |h: &mut H, pos| {
+            h.hover_at(pos);
+            h.step();
+        };
+        let top = |h: &H| h.state().0.viewport(1).unwrap().0;
+        let copied = |h: &mut H| {
+            h.event(egui::Event::Copy);
+            h.step();
+            h.output().platform_output.commands.iter().find_map(|c| if let egui::OutputCommand::CopyText(t) = c { Some(t.clone()) } else { None })
+        };
+        // All that was drawn and takes the mouse is in the page's place.
+        let inside = |h: &H| {
+            let texts = h.output().shapes.iter().filter(|s| matches!(s.shape, egui::Shape::Text(_)));
+            assert!(texts.clone().count() > 0);
+            assert!(texts.into_iter().all(|s| s.clip_rect.is_negative() || view.contains_rect(s.clip_rect)));
+            h.ctx.viewport(|v| {
+                let links = v.prev_pass.widgets.layers().flat_map(|(_, w)| w).filter(|w| w.sense.senses_click() && w.rect.width() < 300.0);
+                assert!(links.into_iter().all(|w| w.interact_rect.is_negative() || view.contains_rect(w.interact_rect)));
+            });
+        };
+        let start = Pos2::new(f32::from(MARGIN) + 2.0, 120.0);
+        to(&mut h, start);
+        button(&mut h, start, true);
+        to(&mut h, Pos2::new(200.0, 200.0));
+        assert_eq!(top(&h), 0, "in the page: no scrolling");
+        to(&mut h, Pos2::new(200.0, 350.0));
+        for _ in 0..20 {
+            h.step();
+        }
+        let part = top(&h);
+        assert!(part > 50, "{part}");
+        inside(&h);
+        for _ in 0..400 {
+            h.step();
+        }
+        let (_, bottom, height) = h.state().0.viewport(1).unwrap();
+        assert!((bottom - height).abs() <= 1, "at the end: {bottom} of {height}");
+        // It stays there, at rest.
+        h.run();
+        button(&mut h, Pos2::new(200.0, 350.0), false);
+        inside(&h);
+        let text = copied(&mut h).expect("a selection");
+        assert!(text.contains("irst words") && text.contains("item 20") && text.contains("code 39") && text.ends_with("Last words"), "{text}");
+        assert_eq!(h.state().1, 0);
+        // Let go, it scrolls no more; the wheel moves the page, not the selection.
+        to(&mut h, Pos2::new(200.0, 50.0));
+        h.run();
+        assert_eq!(top(&h), bottom - 200);
+        to(&mut h, Pos2::new(200.0, 200.0));
+        h.event(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.0, 300.0), modifiers: egui::Modifiers::NONE, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel });
+        h.run_steps(40);
+        assert!(top(&h) < bottom - 300);
+        assert_eq!(copied(&mut h).as_deref(), Some(text.as_str()));
+        // A click beside the page is what is there's, not a link's out of view.
+        for y in [50.0, 350.0] {
+            for x in (20..390).step_by(40) {
+                let at = Pos2::new(x as f32, y);
+                to(&mut h, at);
+                inside(&h);
+                let before = h.state().1;
+                button(&mut h, at, true);
+                button(&mut h, at, false);
+                assert_eq!(h.state().1, before + 1);
+                assert!(!h.output().platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::OpenUrl(_))));
+            }
+        }
+        // Up, from the end.
+        let (_, _, height) = h.state().0.viewport(1).unwrap();
+        h.state_mut().0.scroll_to(1, height - 200);
+        h.run_steps(3);
+        let end = Pos2::new(f32::from(MARGIN) + 60.0, 300.0 - 24.0 - 12.0 - 4.0);
+        to(&mut h, end);
+        button(&mut h, end, true);
+        to(&mut h, Pos2::new(40.0, 50.0));
+        for _ in 0..500 {
+            h.step();
+        }
+        assert_eq!(top(&h), 0);
+        button(&mut h, Pos2::new(40.0, 50.0), false);
+        let text = copied(&mut h).expect("a selection");
+        assert!(text.starts_with("First words") && text.contains("code 39") && text.contains("cell"), "{text}");
     }
 
     #[test]

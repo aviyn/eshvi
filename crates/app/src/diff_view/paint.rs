@@ -427,9 +427,9 @@ impl DiffView {
             }
         } else if self.dragging && down {
             // Dragging up or down off the rows scrolls them.
-            let past = if pos.y < body.min.y { pos.y - body.min.y } else if pos.y > body.max.y { pos.y - body.max.y } else { 0.0 };
-            if past != 0.0 {
-                self.scroll_by(past.signum() * self.geom.row_h * 0.5);
+            let by = crate::scrollbar::drag_scroll(pos, body, self.geom.row_h);
+            if by != 0.0 {
+                self.scroll_by(by);
                 ui.ctx().request_repaint();
             }
             let y = pos.y.clamp(body.min.y, body.max.y - 1.0) - body.min.y + self.scroll;

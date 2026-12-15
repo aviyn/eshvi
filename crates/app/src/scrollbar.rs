@@ -190,6 +190,18 @@ fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     crate::popup::mix(a, b, t)
 }
 
+/// How far a view scrolls this frame while a selection is dragged to `pos`, off the top or
+/// the bottom of `area`: half a row, for as long as the pointer is there.
+pub fn drag_scroll(pos: Pos2, area: Rect, row_h: f32) -> f32 {
+    if pos.y < area.min.y {
+        -row_h * 0.5
+    } else if pos.y > area.max.y {
+        row_h * 0.5
+    } else {
+        0.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
