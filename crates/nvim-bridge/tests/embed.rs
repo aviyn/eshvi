@@ -9467,6 +9467,63 @@ fn the_folders_session_is_saved_as_things_change_by_one_neovim() {
     let _ = std::fs::remove_dir_all(sessions);
 }
 
+/// A window that goes to another folder (`:cd`, Open Folder, its main folder taken out) takes its
+/// session along: the one it kept under the folder before goes, or a window opened there later
+/// would be a copy of this one. One it never kept stays.
+#[test]
+fn a_session_moves_with_its_window_to_another_folder() {
+    if !nvim_available() || cfg!(windows) {
+        return;
+    }
+    let (dir, sessions) = session_dir("moves");
+    let (other, _) = session_dir("moves-other");
+    let (third, _) = session_dir("moves-third");
+    let real = |p: &std::path::Path| p.canonicalize().unwrap().to_string_lossy().into_owned();
+    // The folders that have a session, by the `cwd` in each.
+    let kept = || -> Vec<String> {
+        let files: Vec<std::path::PathBuf> = std::fs::read_dir(sessions.join("auto")).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+        let json = files.iter().filter(|p| p.extension().is_some_and(|x| x == "json"));
+        let mut out: Vec<String> = json.map(|p| json_file(p)["cwd"].as_str().unwrap_or_default().to_owned()).collect();
+        out.sort();
+        out
+    };
+    let until = |bridge: &Bridge, ed: &mut Editor, want: Vec<String>| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while kept() != want {
+            assert!(Instant::now() < deadline, "{:?}, not {want:?}", kept());
+            bridge.send(UiCommand::Lua { code: "Eshvi.session.touch()".into(), args: vec![] });
+            pump_for(bridge, ed, Duration::from_millis(100), |_| false);
+        }
+    };
+    let start = |at: &std::path::Path| session_nvim(&sessions, at, &[], true);
+    let (bridge, mut ed) = start(&dir);
+    bridge.send(UiCommand::Command("let g:eshvi_session_every = 50 | edit a.md".into()));
+    until(&bridge, &mut ed, vec![real(&dir)]);
+    // Elsewhere: the session is there, and only there.
+    bridge.send(UiCommand::Command(format!("cd {}", other.display())));
+    until(&bridge, &mut ed, vec![real(&other)]);
+    quit(&bridge);
+    // One that was restored goes along too, without a save there first.
+    let (bridge, mut ed) = start(&other);
+    wait_for(&bridge, &mut ed, "vim.fn.expand('%:p')", &real(&dir.join("a.md")));
+    bridge.send(UiCommand::Command(format!("let g:eshvi_session_every = 50 | cd {}", third.display())));
+    until(&bridge, &mut ed, vec![real(&third)]);
+    quit(&bridge);
+    // Another Neovim's stays: this one never kept it.
+    let (keeper, mut ed2) = start(&third);
+    wait_for(&keeper, &mut ed2, "vim.fn.expand('%:p')", &real(&dir.join("a.md")));
+    let (bridge, mut ed) = start(&dir);
+    bridge.send(UiCommand::Command(format!("let g:eshvi_session_every = 50 | edit b.txt | cd {}", third.display())));
+    pump_for(&bridge, &mut ed, Duration::from_millis(600), |_| false);
+    bridge.send(UiCommand::Command(format!("cd {}", other.display())));
+    until(&bridge, &mut ed, vec![real(&other), real(&third)]);
+    quit(&bridge);
+    quit(&keeper);
+    for d in [dir, other, third, sessions] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
 /// With no file open, the terminals and agents still make a session worth keeping; nothing at
 /// all doesn't.
 #[test]

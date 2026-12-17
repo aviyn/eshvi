@@ -633,11 +633,20 @@ local function own(base)
       return false
     end
   end
+  -- Another folder's: this window goes there with all it has. What it kept under the one before
+  -- goes, or a window opened there later would be a copy of this one.
+  local before = held and held:sub(1, -#'.lock' - 1)
   release()
   if not write_atomic(file, tostring(vim.fn.getpid())) then
     return false
   end
   held = file
+  if before then
+    os.remove(before .. '.vim')
+    os.remove(before .. '.json')
+    os.remove(text_file(before))
+    had_texts[before] = nil
+  end
   return true
 end
 
@@ -746,6 +755,10 @@ local function restore_auto()
   end
   if base and vim.fn.filereadable(base .. '.vim') == 1 then
     load(base, true, 'automatic')
+    -- (Its keeper from now on, if no other Neovim is: it goes along if this window moves.)
+    if base == auto_base(cwd()) then
+      own(base)
+    end
   end
 end
 
