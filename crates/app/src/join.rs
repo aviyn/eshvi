@@ -133,9 +133,19 @@ mod unix {
             self.0.as_mut().is_some_and(|s| s.write_all(word.as_bytes()).is_ok())
         }
 
+        /// Whether the caller has ended the talk: it says nothing after its message. (macOS lets
+        /// one go on writing to it.)
+        fn gave_up(&self) -> bool {
+            let Some(mut s) = self.0.as_ref() else { return true };
+            let _ = s.set_nonblocking(true);
+            let ended = matches!(s.read(&mut [0]), Ok(0));
+            let _ = s.set_nonblocking(false);
+            ended
+        }
+
         /// Whether the caller still wants its window. From here on it waits.
         pub fn opening(&mut self) -> bool {
-            let there = self.say("opening\n");
+            let there = !self.gave_up() && self.say("opening\n");
             if !there {
                 self.0 = None;
             }
@@ -322,7 +332,17 @@ mod unix {
 
     /// Give `message` to the Eshvi at the other end. `Ok`: it took it, and this is the status to exit
     /// with; `Err`: it didn't, and won't.
-    pub(super) fn hand_over(mut stream: UnixStream, message: &Message, wait: bool, patience: Duration) -> std::io::Result<i32> {
+    pub(super) fn hand_over(stream: UnixStream, message: &Message, wait: bool, patience: Duration) -> std::io::Result<i32> {
+        let done = talk(&stream, message, wait, patience);
+        if done.is_err() {
+            // (Closing it is not enough: a program started at this moment may have a copy of it, and
+            // the other end would take this one for still there.)
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        done
+    }
+
+    fn talk(mut stream: &UnixStream, message: &Message, wait: bool, patience: Duration) -> std::io::Result<i32> {
         use std::io::{Error, ErrorKind};
         let mut line = serde_json::to_string(message)?;
         line.push('\n');
@@ -452,6 +472,12 @@ mod unix {
             assert!(hand_over(connect(&dir.join("me.sock"), CONNECT).unwrap(), &message("/b"), true, Duration::from_millis(200)).is_err());
             // Its event loop comes back, and finds the request: too late.
             assert!(!first(&door).1.opening());
+            // Also when a program started at that moment still has a copy of the caller's socket.
+            let stream = connect(&dir.join("me.sock"), CONNECT).unwrap();
+            let copy = stream.try_clone().unwrap();
+            assert!(hand_over(stream, &message("/b"), true, Duration::from_millis(200)).is_err());
+            assert!(!first(&door).1.opening());
+            drop(copy);
             let _ = std::fs::remove_dir_all(dir);
         }
 
