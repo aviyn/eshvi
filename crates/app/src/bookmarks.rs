@@ -115,15 +115,19 @@ impl Bookmarks {
 /// The longest a folder is shown beside its name (a menu stays narrow).
 const SHOWN: usize = 32;
 
-/// The folder as shown beside its name: `~` for the home folder, a long path
-/// cut at its front.
-pub fn display(folder: &Path) -> String {
+/// The folder's whole path, with `~` for the home folder.
+pub fn full(folder: &Path) -> String {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
-    let full = match home.as_deref().and_then(|h| folder.strip_prefix(h).ok()) {
+    match home.as_deref().and_then(|h| folder.strip_prefix(h).ok()) {
         Some(rest) if rest.as_os_str().is_empty() => "~".into(),
         Some(rest) => format!("~/{}", rest.display()),
         None => folder.display().to_string(),
-    };
+    }
+}
+
+/// The folder as shown beside its name: a long path cut at its front.
+pub fn display(folder: &Path) -> String {
+    let full = full(folder);
     let chars: Vec<char> = full.chars().collect();
     if chars.len() <= SHOWN {
         return full;

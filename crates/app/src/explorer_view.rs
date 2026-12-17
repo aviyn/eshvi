@@ -1311,6 +1311,10 @@ impl ExplorerView {
             ui.painter().text(Pos2::new(title.min.x + 10.0, title.center().y), Align2::LEFT_CENTER, name, bold.clone(), colors.fg);
             let of = if self.sections.is_empty() { Of::Window } else { Of::Folder(0) };
             title_resp.context_menu(|ui| self.menu(ui, of, &mut actions));
+            // (Where it is, as on each of several folders' titles.)
+            if let Some(s) = self.sections.first() {
+                title_resp.on_hover_text(crate::bookmarks::full(&s.tree.root));
+            }
         }
         let Some(first) = self.sections.first().map(|s| s.tree.root.clone()) else { return actions };
         // Where an inline "new entry" row goes: right after its folder.
@@ -1379,6 +1383,7 @@ impl ExplorerView {
                 if !ui.is_rect_visible(rect) {
                     continue;
                 }
+                let resp = if line.title { resp.on_hover_text(crate::bookmarks::full(&row.path)) } else { resp };
                 #[cfg(test)]
                 if selected {
                     self.selected_row = rect;
@@ -2649,6 +2654,32 @@ mod tests {
             results.extend_harness(&mut h);
         }
         results.unwrap();
+    }
+
+    #[test]
+    fn a_folders_title_says_where_it_is_under_the_pointer() {
+        let mut h = three_folders("dark", 280.0);
+        let dir = h.state().dir.canonicalize().unwrap();
+        let project = crate::bookmarks::full(&dir.join("project"));
+        let row_h = crate::side_bar::row_height(13.0);
+        // Whether a path is shown with the pointer on a line (as in the next test).
+        let shown = |h: &mut Harness<'static, Pane>, line: f32| -> Vec<String> {
+            h.hover_at(Pos2::new(60.0, row_h * (1.2 + line + 0.5)));
+            h.run_steps(60);
+            let texts = h.output().shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_owned()) } else { None });
+            texts.filter(|t| t.contains('/')).collect()
+        };
+        assert_eq!(shown(&mut h, 0.0), std::slice::from_ref(&project));
+        // Not on a row.
+        assert!(shown(&mut h, 1.0).is_empty());
+        // The only folder's title too.
+        let ctx = h.ctx.clone();
+        let view = &mut h.state_mut().view;
+        view.set_folder(dir.join("project"), false, &ctx);
+        view.set_tab_folders(vec![], &ctx);
+        view.remove_folder(&dir.join("library"), &ctx).unwrap();
+        h.run();
+        assert_eq!(shown(&mut h, 0.0), [project]);
     }
 
     #[test]
