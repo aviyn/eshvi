@@ -202,6 +202,10 @@ pub struct ExplorerView {
     /// The folder of the section `selected` was chosen in: one folder can be inside another,
     /// and its files in both.
     selected_in: Option<PathBuf>,
+    /// The folder last chosen in: a row of its selected, by hand or as the current file. When
+    /// the current folder changes (another tab page's), the current file's. Source Control
+    /// goes by it.
+    chosen: Option<PathBuf>,
     /// The file shown in Neovim's current window.
     active: Option<PathBuf>,
     scroll_to_selected: bool,
@@ -286,6 +290,7 @@ impl ExplorerView {
             focused: false,
             selected: None,
             selected_in: None,
+            chosen: None,
             active: None,
             scroll_to_selected: false,
             scroll_to_folder: None,
@@ -324,6 +329,13 @@ impl ExplorerView {
     /// Control, new agents and terminals go by it.
     pub fn current(&self) -> Option<&Path> {
         self.tab.as_deref().or(self.main())
+    }
+
+    /// The folder of what was chosen last in the explorer (see `chosen`), else the current one:
+    /// the one Source Control shows.
+    pub fn chosen(&self) -> Option<&Path> {
+        let shown = |c: &&PathBuf| self.several() && self.sections.iter().any(|s| s.tree.root == **c);
+        self.chosen.as_ref().filter(shown).map(PathBuf::as_path).or(self.current())
     }
 
     /// The current tab page has a folder of its own.
@@ -457,6 +469,9 @@ impl ExplorerView {
         }
         self.sync_sections(ctx);
         if before.as_ref() != Some(&dir) {
+            // Another tab page's: back to the folder of the file shown, if one is.
+            let file = self.active.as_ref().and_then(|a| self.section_for(a));
+            self.chosen = file.map(|i| self.sections[i].tree.root.clone());
             self.show_folder(&dir);
         }
     }
@@ -565,6 +580,7 @@ impl ExplorerView {
     fn select_line(&mut self, line: &Line) {
         self.selected = Some(line.row.path.clone());
         self.selected_in = Some(self.sections[line.section].tree.root.clone());
+        self.chosen = self.selected_in.clone();
     }
 
     /// Neovim switched to another file: reveal and select it. Without a
@@ -592,6 +608,7 @@ impl ExplorerView {
                 s.open = true;
                 self.selected = Some(path.to_path_buf());
                 self.selected_in = Some(s.tree.root.clone());
+                self.chosen = self.selected_in.clone();
                 self.scroll_to_selected = true;
                 self.scroll_to_folder = None;
             }
@@ -2654,6 +2671,53 @@ mod tests {
             results.extend_harness(&mut h);
         }
         results.unwrap();
+    }
+
+    #[test]
+    fn source_control_goes_by_the_folder_chosen_last() {
+        let ctx = egui::Context::default();
+        let w = folder("chosen", &["one/src", "two/lib", "three"]);
+        let dir = |d: &str| w.join(d).canonicalize().unwrap();
+        for f in ["one/a.rs", "two/b.rs", "three/c.rs"] {
+            std::fs::write(w.join(f), "").unwrap();
+        }
+        let mut v = ExplorerView::new(true, true, 13.0);
+        v.set_folder(dir("one"), false, &ctx);
+        assert_eq!(v.chosen(), Some(dir("one").as_path()));
+        v.add_folder(&dir("two"), &ctx).unwrap();
+        // A file of another folder becomes the current one.
+        v.set_active(dir("two").join("b.rs"), &ctx);
+        assert_eq!(v.chosen(), Some(dir("two").as_path()));
+        // A row chosen by hand (here, the title of the first).
+        let title = v.lines().into_iter().find(|l| l.title && l.row.path == dir("one")).unwrap();
+        v.select_line(&title);
+        assert_eq!(v.chosen(), Some(dir("one").as_path()));
+        let lib = v.lines().into_iter().find(|l| l.row.path == dir("two").join("lib")).unwrap();
+        v.select_line(&lib);
+        assert_eq!(v.chosen(), Some(dir("two").as_path()));
+        // Another tab page in a folder of its own, its file there.
+        v.set_tab_folders(vec![dir("three")], &ctx);
+        v.set_folder(dir("three"), true, &ctx);
+        v.set_active(dir("three").join("c.rs"), &ctx);
+        assert_eq!(v.chosen(), Some(dir("three").as_path()));
+        v.select_line(&lib);
+        assert_eq!(v.chosen(), Some(dir("two").as_path()));
+        // Back in the first tab page, showing a file of the first folder.
+        v.set_active(dir("one").join("a.rs"), &ctx);
+        v.set_folder(dir("one"), false, &ctx);
+        assert_eq!(v.chosen(), Some(dir("one").as_path()));
+        // A file not in any folder: the current one.
+        v.set_active(PathBuf::from("/nowhere/x.rs"), &ctx);
+        v.set_folder(dir("three"), true, &ctx);
+        assert_eq!(v.chosen(), Some(dir("three").as_path()));
+        // A chosen folder taken out: the current one.
+        v.set_folder(dir("one"), false, &ctx);
+        v.set_tab_folders(vec![], &ctx);
+        v.set_active(dir("two").join("b.rs"), &ctx);
+        assert_eq!(v.chosen(), Some(dir("two").as_path()));
+        v.remove_folder(&dir("two"), &ctx).unwrap();
+        assert_eq!(v.chosen(), Some(dir("one").as_path()));
+        let _ = std::fs::remove_dir_all(w);
     }
 
     #[test]

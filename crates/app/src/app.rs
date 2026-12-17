@@ -973,12 +973,12 @@ impl VimApp {
         self.explorer.current().unwrap_or(&self.request.folder).to_path_buf()
     }
 
-    /// The folder git status is read in: the explorer's current one, or the tab page's
-    /// directory when the explorer is off.
+    /// The folder git status is read in: the one chosen in the explorer (the current one's,
+    /// unless a row of another was), or the tab page's directory when the explorer is off.
     pub(super) fn git_dir(&self) -> Option<std::path::PathBuf> {
         git_folder(
             self.explorer_enabled,
-            self.explorer.current(),
+            self.explorer.chosen(),
             self.tab_dir.as_deref(),
         )
     }
