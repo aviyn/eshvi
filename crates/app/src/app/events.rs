@@ -528,6 +528,12 @@ impl VimApp {
                 // The native status bar's branch shows Source Control.
                 (Route::BranchPress, _) => {
                     flush_keys(&mut keys, &self.bridge);
+                    // A file of another window folder: its folder's repository.
+                    let file = std::path::Path::new(&self.status.path);
+                    let holder = self.explorer.folders().into_iter().map(|(_, p)| p).filter(|p| file.starts_with(p)).max_by_key(|p| p.components().count());
+                    if let Some(folder) = holder {
+                        self.explorer.choose(&folder);
+                    }
                     self.git_command("show");
                 }
                 (Route::BranchRelease, _) => {}

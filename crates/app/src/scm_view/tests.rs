@@ -3,6 +3,7 @@ use crate::git::{graph, Branch};
 use crate::popup::PopupTheme;
 use crate::side_bar::{self, SideView};
 use crate::style::tests::themes;
+use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
 
 fn entry(path: &str, status: GitStatus) -> Entry {
@@ -959,6 +960,62 @@ fn click(h: &mut Harness<'static, State>, pos: Pos2) {
         h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
     }
     h.run();
+}
+
+fn two_folders(view: &mut ScmView) {
+    view.set_folders(
+        vec![("eshvi".into(), PathBuf::from("/work/eshvi")), ("notes".into(), PathBuf::from("/work/notes"))],
+        Some(PathBuf::from("/work/eshvi/src")),
+    );
+}
+
+/// With several folders the repository row's menu starts with them, the one
+/// holding the active folder marked; choosing another says so.
+#[test]
+fn with_several_folders_the_menu_chooses_one() {
+    let mut view = view_with(Some(fixture()));
+    two_folders(&mut view);
+    assert_eq!(view.active_folder().map(|(n, _)| n.as_str()), Some("eshvi"));
+    let mut h = harness("dark", 320.0, 600.0, view, SideView::Git);
+    h.run();
+    click(&mut h, Pos2::new(120.0, 40.0));
+    h.run();
+    assert!(h.query_by_label_contains("notes").is_some() && h.query_by_label("Create Branch…").is_some());
+    h.get_by_label_contains("notes").click();
+    h.run();
+    let acts = std::mem::take(&mut h.state_mut().actions);
+    assert!(acts.contains(&Action::ChooseFolder(PathBuf::from("/work/notes"))), "{acts:?}");
+}
+
+/// One folder: no folder items in the menu.
+#[test]
+fn with_one_folder_the_menu_has_no_folders() {
+    let mut view = view_with(Some(fixture()));
+    view.set_folders(vec![("eshvi".into(), PathBuf::from("/work/eshvi"))], Some(PathBuf::from("/work/eshvi")));
+    let mut h = harness("dark", 320.0, 600.0, view, SideView::Git);
+    h.run();
+    click(&mut h, Pos2::new(120.0, 40.0));
+    h.run();
+    assert!(h.query_by_label("Create Branch…").is_some() && h.query_by_label_contains("eshvi").is_none());
+}
+
+/// No repository in the active folder: the same folder menu on a row of its own.
+#[test]
+fn without_a_repository_the_folder_row_has_the_menu() {
+    let mut view = view_with(None);
+    view.set_root(Some(Path::new("/work/notes")));
+    view.set_folders(
+        vec![("eshvi".into(), PathBuf::from("/work/eshvi")), ("notes".into(), PathBuf::from("/work/notes"))],
+        Some(PathBuf::from("/work/notes")),
+    );
+    let mut h = harness("dark", 320.0, 600.0, view, SideView::Git);
+    h.run();
+    click(&mut h, Pos2::new(120.0, 40.0));
+    h.run();
+    h.get_by_label_contains("eshvi").click();
+    h.run();
+    let acts = std::mem::take(&mut h.state_mut().actions);
+    assert!(acts.contains(&Action::ChooseFolder(PathBuf::from("/work/eshvi"))), "{acts:?}");
 }
 
 #[test]

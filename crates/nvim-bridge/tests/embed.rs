@@ -9709,6 +9709,91 @@ fn a_window_with_no_folder_takes_the_first_it_is_given_for_good() {
     }
 }
 
+/// An automatic session's files are named for the folder; older ones (the hash alone) are
+/// renamed, the terminals' lines too.
+#[test]
+fn an_automatic_sessions_files_have_the_folders_name_and_older_ones_are_renamed() {
+    if !nvim_available() || cfg!(windows) {
+        return;
+    }
+    let (dir, sessions) = session_dir("my dir & more");
+    let (bridge, mut ed) = session_nvim(&sessions, &dir, &[], true);
+    bridge.send(UiCommand::Command("edit a.md".into()));
+    wait_for(&bridge, &mut ed, "vim.fn.expand('%:t')", "a.md");
+    quit(&bridge);
+    let stem = files_in(&sessions, "auto").iter().find_map(|f| f.strip_suffix(".vim").map(str::to_owned)).unwrap();
+    // The folder's name, with what a file name shouldn't have as `_`, then the 16 hex digits.
+    let (name, hash) = stem.split_at(stem.len() - 17);
+    assert_eq!(name, format!("eshvi-session-my_dir___more-{}", std::process::id()), "{stem}");
+    assert!(hash.starts_with('-') && hash[1..].chars().all(|c| c.is_ascii_hexdigit()), "{stem}");
+    assert_eq!(files_in(&sessions, "auto"), vec![format!("{stem}.json"), format!("{stem}.vim")]);
+    // As an older version kept it: under the hash alone, with lines of the terminals.
+    let old = &hash[1..];
+    let auto = sessions.join("auto");
+    std::fs::rename(auto.join(format!("{stem}.vim")), auto.join(format!("{old}.vim"))).unwrap();
+    std::fs::rename(auto.join(format!("{stem}.json")), auto.join(format!("{old}.json"))).unwrap();
+    std::fs::write(auto.join(format!("{old}.lock")), "1").unwrap();
+    std::fs::create_dir_all(sessions.join("terminals")).unwrap();
+    std::fs::write(sessions.join(format!("terminals/auto-{old}.json")), "[]").unwrap();
+    let (bridge, mut ed) = session_nvim(&sessions, &dir, &[], true);
+    wait_for(&bridge, &mut ed, "vim.fn.expand('%:t')", "a.md");
+    assert_eq!(files_in(&sessions, "auto").iter().filter(|f| !f.ends_with(".lock")).cloned().collect::<Vec<_>>(), vec![format!("{stem}.json"), format!("{stem}.vim")]);
+    assert_eq!(files_in(&sessions, "terminals"), vec![format!("auto-{stem}.json")]);
+    quit(&bridge);
+    // (The old lock went, not copied: the new one is its own, and gone with the quit.)
+    assert_eq!(files_in(&sessions, "auto"), vec![format!("{stem}.json"), format!("{stem}.vim")]);
+    for d in [dir, sessions] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// At start the sessions of folders that are gone and untouched for 30 days are deleted; one
+/// of a folder whose parent is gone too (a volume not mounted) or a young one is not.
+#[test]
+fn sessions_of_folders_long_gone_are_cleaned_up_at_start() {
+    if !nvim_available() || cfg!(windows) {
+        return;
+    }
+    let (dir, sessions) = session_dir("cleanup");
+    let parent = std::env::temp_dir().join(format!("eshvi-cleanup-parent-{}", std::process::id()));
+    std::fs::create_dir_all(&parent).unwrap();
+    let auto = sessions.join("auto");
+    std::fs::create_dir_all(&auto).unwrap();
+    std::fs::create_dir_all(sessions.join("terminals")).unwrap();
+    let day = Duration::from_secs(24 * 3600);
+    let make = |stem: &str, cwd: &std::path::Path, age_days: u64| {
+        for ext in ["vim", "json", "lock"] {
+            let text = if ext == "json" { format!("{{\"cwd\":{:?},\"saved\":1}}", cwd.to_string_lossy()) } else { "1".into() };
+            std::fs::write(auto.join(format!("{stem}.{ext}")), text).unwrap();
+        }
+        std::fs::write(sessions.join(format!("terminals/auto-{stem}.json")), "[]").unwrap();
+        let old = std::time::SystemTime::now() - day * age_days as u32;
+        for ext in ["vim", "json", "lock"] {
+            std::fs::File::options().write(true).open(auto.join(format!("{stem}.{ext}"))).unwrap().set_modified(old).unwrap();
+        }
+    };
+    make("gone-0000000000000001", &parent.join("gone"), 40);
+    make("young-0000000000000002", &parent.join("young"), 3);
+    make("volume-0000000000000003", std::path::Path::new("/Volumes/eshvi-not-mounted/x"), 40);
+    let (bridge, mut ed) = session_nvim(&sessions, &dir, &[], true);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while auto.join("gone-0000000000000001.json").exists() {
+        assert!(Instant::now() < deadline, "not cleaned up: {:?}", files_in(&sessions, "auto"));
+        pump_for(&bridge, &mut ed, Duration::from_millis(100), |_| false);
+    }
+    let left = files_in(&sessions, "auto");
+    assert!(!left.iter().any(|f| f.starts_with("gone-")), "{left:?}");
+    for stem in ["young-0000000000000002", "volume-0000000000000003"] {
+        assert!(["vim", "json", "lock"].iter().all(|e| auto.join(format!("{stem}.{e}")).exists()), "{stem} was deleted: {left:?}");
+        assert!(sessions.join(format!("terminals/auto-{stem}.json")).exists());
+    }
+    assert!(!sessions.join("terminals/auto-gone-0000000000000001.json").exists());
+    quit(&bridge);
+    for d in [dir, parent, sessions] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
 /// A named session of another folder is not loaded here: the window is told to open it in the
 /// folder's window. A window with no folder yet loads it, and takes its folder.
 #[test]
@@ -9781,6 +9866,63 @@ fn a_window_opened_for_a_named_session_restores_it_instead_of_the_automatic_one(
     let text = std::fs::read_to_string(sessions.join(format!("auto/{stem}.vim"))).unwrap();
     assert!(text.contains("a.md"), "{text}");
     for d in [dir, sessions] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// File › Open Recent lists folders first (the newest automatic sessions', not the window's
+/// own), then files; choosing one asks the GUI to open it; Clear Recently Opened hides the
+/// folders saved before it.
+#[test]
+fn open_recent_lists_the_folders_of_recent_sessions_first() {
+    use nvim_bridge::gui::{GuiEvent, MenuNode};
+    if !nvim_available() || cfg!(windows) {
+        return;
+    }
+    let (one, sessions) = session_dir("recent-one");
+    let (two, _) = session_dir("recent-two");
+    let (here, _) = session_dir("recent-here");
+    for (dir, file) in [(&one, "a.md"), (&two, "b.txt"), (&here, "c.txt")] {
+        let (bridge, mut ed) = session_nvim(&sessions, dir, &[], true);
+        bridge.send(UiCommand::Command(format!("edit {file}")));
+        wait_for(&bridge, &mut ed, "vim.fn.expand('%:t')", file);
+        quit(&bridge);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (bridge, mut ed) = session_nvim(&sessions, &here, &[], true);
+    let recent = |bridge: &Bridge, ed: &mut Editor| -> Vec<String> {
+        bridge.send(UiCommand::Command("EshviMenu".into()));
+        let Some(GuiEvent::Menu(m)) = wait_gui(bridge, ed, |g| matches!(g, GuiEvent::Menu(_))) else { panic!("no gui_menu") };
+        let file = m.iter().find(|n| n.name == "File").unwrap().children.as_ref().unwrap();
+        let recent = file.iter().find(|n| n.name == "Open Recent").unwrap().children.as_ref().unwrap();
+        recent.iter().map(|n: &MenuNode| if n.is_separator() { "-".to_owned() } else { n.name.clone() }).collect()
+    };
+    // The window's own folder is not there; the newest first; then a separator, then Clear.
+    let (one_path, two_path) = (real_path(&one), real_path(&two));
+    let all = recent(&bridge, &mut ed);
+    let home = std::env::var("HOME").unwrap_or_default();
+    let tilde = |p: &str| if !home.is_empty() && p.starts_with(&home) { p.replacen(&home, "~", 1) } else { p.to_owned() };
+    // (Files opened in this window come after the folders: the Clear item is last.)
+    assert_eq!(all[..3], [tilde(&two_path), tilde(&one_path), "-".to_owned()], "{all:?}");
+    assert_eq!(all.last().unwrap(), "Clear Recently Opened");
+    // Choosing a folder: the GUI is asked to open it.
+    bridge.send(UiCommand::Lua { code: "Eshvi.menu_recent(1)".into(), args: vec![] });
+    assert_eq!(wait_gui(&bridge, &mut ed, |g| matches!(g, GuiEvent::OpenFolder { .. })), Some(GuiEvent::OpenFolder { path: two_path.clone() }));
+    // Clear: no folder until a session is saved after it.
+    bridge.send(UiCommand::Lua { code: format!("Eshvi.menu_recent({})", all.len()), args: vec![] });
+    pump_for(&bridge, &mut ed, Duration::from_millis(300), |_| false);
+    assert!(sessions.join("recent-cleared").exists());
+    let after = recent(&bridge, &mut ed);
+    assert!(!after.contains(&tilde(&one_path)) && !after.contains(&tilde(&two_path)), "{after:?}");
+    assert_eq!(after.last().unwrap(), "Clear Recently Opened");
+    // Nothing is deleted.
+    assert_eq!(files_in(&sessions, "auto").iter().filter(|f| f.ends_with(".json")).count(), 3);
+    let json = std::fs::read_dir(sessions.join("auto")).unwrap().map(|e| e.unwrap().path()).find(|p| p.extension().is_some_and(|x| x == "json") && json_file(p)["cwd"] == one_path.as_str()).unwrap();
+    std::fs::File::options().write(true).open(&json).unwrap().set_modified(std::time::SystemTime::now() + Duration::from_secs(30)).unwrap();
+    let later = recent(&bridge, &mut ed);
+    assert_eq!(later[0], tilde(&one_path), "{later:?}");
+    quit(&bridge);
+    for d in [one, two, here, sessions] {
         let _ = std::fs::remove_dir_all(d);
     }
 }

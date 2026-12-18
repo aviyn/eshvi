@@ -88,6 +88,8 @@ pub enum GuiEvent {
     /// A named session of another folder was asked for: that folder's window (or a new one)
     /// loads it.
     OpenSession { folder: String, name: String },
+    /// A folder chosen in File › Open Recent.
+    OpenFolder { path: String },
     /// `:EshviAddFolder` and `:EshviRemoveFolder`: "add" or "remove" folder `path`.
     Folder { op: String, path: String },
     /// The current file buffer: full path ("" if unnamed) and filetype.
@@ -995,6 +997,7 @@ pub fn parse(name: &str, args: &[Value]) -> Option<GuiEvent> {
             main: get(p, "main").and_then(Value::as_str).map(str::to_owned),
         },
         "gui_open_session" => GuiEvent::OpenSession { folder: string(p, "folder"), name: string(p, "name") },
+        "gui_open_folder" => GuiEvent::OpenFolder { path: string(p, "path") },
         "gui_folder" => GuiEvent::Folder { op: string(p, "op"), path: string(p, "path") },
         "gui_buffer" => GuiEvent::Buffer { path: string(p, "path"), filetype: string(p, "filetype") },
         "gui_explorer" => GuiEvent::Explorer(string(p, "action")),
@@ -1358,6 +1361,7 @@ mod tests {
         assert_eq!(parse("gui_cwd", &[sent]), Some(GuiEvent::Cwd { dir: "/".into(), own: false, main: None }));
         let sent = map(vec![("folder", "/a".into()), ("name", "mine".into())]);
         assert_eq!(parse("gui_open_session", &[sent]), Some(GuiEvent::OpenSession { folder: "/a".into(), name: "mine".into() }));
+        assert_eq!(parse("gui_open_folder", &[map(vec![("path", "/a".into())])]), Some(GuiEvent::OpenFolder { path: "/a".into() }));
     }
 
     #[test]

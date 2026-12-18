@@ -20,7 +20,7 @@ optional coding agent panel.
   Claude Code is started with access to them (`--add-dir`). Right-click an added folder's
   title to take it out again. The folder you last clicked in, or whose file you opened, is
   the active one, marked beside its title: Source Control, the title, new terminals and the
-  pickers go by it.
+  pickers go by it, and Source Control's branch menu lists the folders to switch.
 - **Source Control**: stage, commit, push and pull, branches, and a commit graph with
   diffs.
 - **Diff view**: several files in one scrolling view, unified or side by side, with
@@ -42,8 +42,8 @@ optional coding agent panel.
 - **Sessions**: a window's tabs, folders and panels come back when you open its folder again, with
   its terminals in the folders they were in, under their last 200 lines, and Claude Code
   in the same conversations. Opened from the Dock, Eshvi brings back all the windows you
-  quit with, where they were. Saved as you work, so a crash loses little. You can save named
-  sessions too. The terminals' lines are in a file only you can read, left out of Time
+  quit with, where they were. Saved as you work, so a crash loses little. File › Open
+  Recent lists the folders you worked in last. You can save named sessions too. The terminals' lines are in a file only you can read, left out of Time
   Machine and deleted when the terminal is closed; `restore_scrollback = 0` under
   `[terminal]` keeps none.
 - **Agent panel** (off unless you turn it on) for Claude Code or another coding agent.

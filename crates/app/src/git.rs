@@ -886,9 +886,93 @@ impl GitOpsWorker {
     }
 }
 
+/// The top of the repository a file or folder is in: the first folder up
+/// from it with a `.git` (a folder, or a file in a worktree or submodule).
+pub fn repo_top_of(path: &Path) -> Option<PathBuf> {
+    path.ancestors().skip(1).find(|d| d.join(".git").exists()).map(Path::to_path_buf)
+}
+
+/// What HEAD is at `top`, read from disk (no git): the branch, else the
+/// first 7 of the hash.
+pub fn head_label(top: &Path) -> Option<String> {
+    let dot = top.join(".git");
+    let dir = if dot.is_file() {
+        // A worktree's or submodule's: `gitdir: <path>`, maybe relative.
+        let line = std::fs::read_to_string(&dot).ok()?;
+        top.join(line.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim())
+    } else {
+        dot
+    };
+    let head = std::fs::read_to_string(dir.join("HEAD")).ok()?;
+    let head = head.trim();
+    match head.strip_prefix("ref:") {
+        Some(r) => {
+            let r = r.trim();
+            Some(r.strip_prefix("refs/heads/").unwrap_or(r).to_owned())
+        }
+        None if head.is_empty() => None,
+        None => Some(head.chars().take(7).collect()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder with the given files, removed when dropped.
+    struct Temp(PathBuf);
+    impl Temp {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("eshvi-head-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Temp(dir)
+        }
+        fn write(&self, rel: &str, text: &str) {
+            let p = self.0.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_files_repository_is_found_upward_and_its_head_read_from_disk() {
+        let t = Temp::new("dir");
+        t.write("repo/.git/HEAD", "ref: refs/heads/feature/x\n");
+        t.write("repo/src/a.rs", "");
+        let top = t.0.join("repo");
+        assert_eq!(repo_top_of(&top.join("src/a.rs")), Some(top.clone()));
+        assert_eq!(head_label(&top).as_deref(), Some("feature/x"));
+        // A detached HEAD is the hash, cut.
+        t.write("repo/.git/HEAD", "0123456789abcdef0123456789abcdef01234567\n");
+        assert_eq!(head_label(&top).as_deref(), Some("0123456"));
+    }
+
+    #[test]
+    fn a_git_file_points_to_the_folder_with_the_head() {
+        let t = Temp::new("file");
+        t.write("main/.git/worktrees/w/HEAD", "ref: refs/heads/wt\n");
+        t.write("w/.git", "gitdir: ../main/.git/worktrees/w\n");
+        t.write("abs/.git", &format!("gitdir: {}\n", t.0.join("main/.git/worktrees/w").display()));
+        t.write("w/sub/f.txt", "");
+        assert_eq!(repo_top_of(&t.0.join("w/sub/f.txt")), Some(t.0.join("w")));
+        assert_eq!(head_label(&t.0.join("w")).as_deref(), Some("wt"));
+        assert_eq!(head_label(&t.0.join("abs")).as_deref(), Some("wt"));
+    }
+
+    #[test]
+    fn no_repository_has_no_top_and_no_head() {
+        let t = Temp::new("none");
+        t.write("plain/f.txt", "");
+        // (The temp folder may itself be inside a repository, but not this one's own.)
+        assert_eq!(head_label(&t.0.join("plain")), None);
+        assert_eq!(repo_top_of(Path::new("/")), None);
+    }
 
     #[test]
     fn an_operation_records_its_git_commands_with_their_output() {

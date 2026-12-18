@@ -448,6 +448,17 @@ local function nameable(name)
   return not name:find('[&|\t\n]') and not name:find('<Tab>', 1, true)
 end
 
+-- The window's folders (its own first, then the added ones): not offered as recent folders.
+local function window_folders()
+  local out = { Eshvi.workspace() }
+  for _, f in ipairs(vim.g.eshvi_folders or {}) do
+    table.insert(out, f.path)
+  end
+  return out
+end
+
+-- Folders first (the newest automatic sessions'), then files: each item of the menu, by
+-- index, as { path, folder }; a separator and "Clear Recently Opened" have none.
 local function update_recent()
   local cur = vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(editor_win() or 0))
   local files, seen = {}, { [cur] = true }
@@ -462,16 +473,25 @@ local function update_recent()
       end
     end
   end
-  shown_recent = files
-  local items = {}
-  for _, f in ipairs(files) do
-    table.insert(items, { vim.fn.fnamemodify(f, ':~') })
+  local folders = {}
+  for _, f in ipairs(Eshvi.session and Eshvi.session.recent_folders(8, window_folders()) or {}) do
+    if nameable(vim.fn.fnamemodify(f, ':~')) then
+      table.insert(folders, f)
+    end
   end
-  if #items > 0 then
-    table.insert(items, '-')
+  shown_recent = {}
+  local items = {}
+  for _, section in ipairs({ { folders, true }, { files, false } }) do
+    for _, f in ipairs(section[1]) do
+      table.insert(items, { vim.fn.fnamemodify(f, ':~') })
+      shown_recent[#items] = { path = f, folder = section[2] }
+    end
+    if #section[1] > 0 then
+      table.insert(items, '-')
+    end
   end
   table.insert(items, { 'Clear Recently Opened' })
-  return set_items('File.Open\\ Recent', '10.45', items, 'menu_recent', { [#items] = #files == 0 })
+  return set_items('File.Open\\ Recent', '10.45', items, 'menu_recent', { [#items] = #files == 0 and #folders == 0 })
 end
 
 -- File › Open Session and Delete Session: the named sessions, newest first.
@@ -515,12 +535,17 @@ local function update_buffers()
 end
 
 function Eshvi.menu_recent(i)
-  local f = shown_recent[i]
-  if f then
-    in_editor(open_in_editor(f, 'drop'))
+  local item = shown_recent[i]
+  if item and item.folder then
+    vim.rpcnotify(chan, 'gui_open_folder', { path = item.path })
+  elseif item then
+    in_editor(open_in_editor(item.path, 'drop'))
   else
     recent = {}
     vim.v.oldfiles = {}
+    if Eshvi.session then
+      Eshvi.session.clear_recent_folders()
+    end
     Eshvi.menu_update()
   end
 end
@@ -669,7 +694,8 @@ end
 
 local group = vim.api.nvim_create_augroup('eshvi_menu', { clear = true })
 local pending = false
-vim.api.nvim_create_autocmd({ 'BufEnter', 'BufAdd', 'BufDelete', 'BufWipeout', 'BufFilePost' }, {
+-- (FocusGained: another window may have saved a session of its folder.)
+vim.api.nvim_create_autocmd({ 'BufEnter', 'BufAdd', 'BufDelete', 'BufWipeout', 'BufFilePost', 'FocusGained' }, {
   group = group,
   callback = function(a)
     if a.event == 'BufEnter' and vim.bo[a.buf].buftype == '' and a.file ~= '' then

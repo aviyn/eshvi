@@ -190,6 +190,7 @@ impl VimApp {
                     self.git_ops.stats(&top, commit);
                 }
             }
+            Action::ChooseFolder(path) => self.explorer.choose(&path),
             Action::CopyText(text) => ctx.copy_text(text),
             Action::Reveal(path) => actions::reveal_in_file_manager(&path),
             Action::SendToAgent(path) => {

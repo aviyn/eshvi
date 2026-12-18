@@ -170,6 +170,7 @@ impl LspPopups {
             | GuiEvent::Status(_)
             | GuiEvent::Cwd { .. }
             | GuiEvent::OpenSession { .. }
+            | GuiEvent::OpenFolder { .. }
             | GuiEvent::Folder { .. }
             | GuiEvent::Buffer { .. }
             | GuiEvent::Explorer(_)

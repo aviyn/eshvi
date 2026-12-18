@@ -8,7 +8,7 @@
 --   :EshviSession save [name] | load {name} | delete {name}   (`!`: no questions)
 --   Eshvi.session.set_gui(state)   the GUI's part, pushed whenever it changes
 --   gui_session { gui }            sent after a load, for the GUI to apply
--- Files: `<state>/eshvi/sessions/auto/<hash of the folder>.{vim,json}` (the window's
+-- Files: `<state>/eshvi/sessions/auto/<folder's name>-<hash of the folder>.{vim,json}` (the window's
 -- own folder; saved as things change and on quit, restored at start; `.lock` names the Neovim that
 -- saves it) and `.../named/<name>.{vim,json}`; what the terminals printed is apart, in
 -- `.../terminals/` (`text_file`).
@@ -89,10 +89,30 @@ local function read_json(path)
   return ok and type(data) == 'table' and data or nil
 end
 
--- Where a session's two files are: `base` .. '.vim' and '.json'.
+local function exists(path)
+  return vim.uv.fs_stat(path) ~= nil
+end
+
+-- Where a session's two files are: `base` .. '.vim' and '.json'. The name is the folder's, to
+-- tell the files apart by eye. Files kept under the hash alone (older ones) are renamed
+-- when first asked for.
 local function auto_base(dir)
   local r = root()
-  return r and (r .. '/auto/' .. vim.fn.sha256(dir):sub(1, 16))
+  if not r then
+    return nil
+  end
+  local hash = vim.fn.sha256(dir):sub(1, 16)
+  local name = vim.fs.basename(dir):gsub('[^%w._-]', '_'):sub(1, 40)
+  local base = r .. '/auto/' .. (name ~= '' and name or 'folder') .. '-' .. hash
+  local old = r .. '/auto/' .. hash
+  if not exists(base .. '.vim') and exists(old .. '.vim') then
+    -- (The lock is dropped: the Neovim that held it, if any, is an older one.)
+    os.remove(old .. '.lock')
+    os.rename(old .. '.vim', base .. '.vim')
+    os.rename(old .. '.json', base .. '.json')
+    os.rename(r .. '/terminals/auto-' .. hash .. '.json', r .. '/terminals/auto-' .. vim.fs.basename(base) .. '.json')
+  end
+  return base
 end
 
 local function named_base(name)
@@ -725,7 +745,7 @@ end
 local function latest_auto()
   local r = root()
   local dir = r and vim.uv.fs_scandir(r .. '/auto')
-  local best, best_time
+  local best, best_time, best_cwd
   while dir do
     local name = vim.uv.fs_scandir_next(dir)
     if not name then
@@ -736,11 +756,13 @@ local function latest_auto()
     if data and type(data.cwd) == 'string' and vim.fn.isdirectory(data.cwd) == 1 then
       local time = tonumber(data.saved) or 0
       if not best_time or time > best_time then
-        best, best_time = r .. '/auto/' .. base, time
+        best, best_time, best_cwd = r .. '/auto/' .. base, time, data.cwd
       end
     end
   end
-  return best
+  -- (Under the new name, an older file renamed.)
+  local named = best and auto_base(real(best_cwd))
+  return named and exists(named .. '.vim') and named or best
 end
 
 -- A window opened on a folder with nothing open (`Eshvi.window_folder`) gets the folder's
@@ -788,6 +810,84 @@ local function restore_auto()
   end
 end
 
+-- Automatic sessions of folders that are gone go, once at start: the folder is gone and its
+-- parent is not (an unmounted volume's are kept), nothing was saved in 30 days, and no
+-- Neovim holds it.
+local function clean_up()
+  local r = root()
+  local dir = r and vim.uv.fs_scandir(r .. '/auto')
+  local limit = os.time() - 30 * 24 * 3600
+  while dir do
+    local name = vim.uv.fs_scandir_next(dir)
+    if not name then
+      break
+    end
+    local stem = name:match('^(.+)%.json$')
+    local file = r .. '/auto/' .. name
+    local st = stem and vim.uv.fs_stat(file)
+    local data = st and st.mtime.sec < limit and read_json(file)
+    local gone = data and type(data.cwd) == 'string' and data.cwd ~= '' and vim.fn.isdirectory(data.cwd) == 0
+    local base = r .. '/auto/' .. (stem or '')
+    if gone and vim.fn.isdirectory(vim.fs.dirname(data.cwd)) == 1 and held ~= base .. '.lock' and not held_by_other(base .. '.lock') then
+      for _, ext in ipairs({ '.vim', '.json', '.lock' }) do
+        os.remove(base .. ext)
+      end
+      os.remove(text_file(base))
+    end
+  end
+end
+
+-- Where the Open Recent folders start from (File › Open Recent › Clear Recently Opened).
+local function cleared_file()
+  return root() .. '/recent-cleared'
+end
+
+-- The folders File › Open Recent lists: those of the newest automatic sessions that are still
+-- there, up to `limit`, not `exclude` (a list of paths), and saved after the list was cleared.
+function S.recent_folders(limit, exclude)
+  local r = root()
+  local dir = r and vim.uv.fs_scandir(r .. '/auto')
+  local cleared = tonumber(read_file(cleared_file()) or '') or 0
+  local found = {}
+  while dir do
+    local name = vim.uv.fs_scandir_next(dir)
+    if not name then
+      break
+    end
+    local st = name:match('%.json$') and vim.uv.fs_stat(r .. '/auto/' .. name)
+    local time = st and (st.mtime.sec + st.mtime.nsec / 1e9)
+    if time and time > cleared then
+      table.insert(found, { file = r .. '/auto/' .. name, time = time })
+    end
+  end
+  table.sort(found, function(a, b)
+    return a.time > b.time
+  end)
+  local skip, out = {}, {}
+  for _, p in ipairs(exclude or {}) do
+    skip[real(p)] = true
+  end
+  for _, f in ipairs(found) do
+    if #out >= limit then
+      break
+    end
+    local data = read_json(f.file)
+    local folder = data and type(data.cwd) == 'string' and data.cwd
+    if folder and vim.fn.isdirectory(folder) == 1 and not skip[real(folder)] then
+      skip[real(folder)] = true
+      table.insert(out, folder)
+    end
+  end
+  return out
+end
+
+-- Only sessions saved from now on are listed as recent folders. (Nothing is deleted.)
+function S.clear_recent_folders()
+  if root() then
+    write_atomic(cleared_file(), string.format('%.6f', now()))
+  end
+end
+
 -- Saved on quit, for the working folder.
 local function save_on_quit()
   if auto_target() then
@@ -802,6 +902,7 @@ end
 -- The start: the restore, then saving as things change.
 local function begin()
   restore_auto()
+  pcall(clean_up)
   ready = true
   vim.api.nvim_create_autocmd({
     'BufWinEnter', 'BufDelete', 'BufWritePost', 'WinNew', 'WinClosed', 'WinResized', 'TabNew', 'TabClosed', 'DirChanged',

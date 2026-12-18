@@ -25,6 +25,7 @@ impl VimApp {
         self.scm.font_size = self.explorer.font_size;
         self.scm.agent = self.explorer.agent;
         self.scm.set_root(self.git_dir().as_deref());
+        self.scm.set_folders(self.explorer.folders(), self.explorer.active().map(std::path::Path::to_path_buf));
         if !(visible && self.side == SideView::Git) {
             self.scm.close_dialogs();
         }

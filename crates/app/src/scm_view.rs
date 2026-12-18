@@ -61,6 +61,8 @@ pub enum Action {
     /// Show in Finder (or the platform's file manager).
     Reveal(PathBuf),
     SendToAgent(PathBuf),
+    /// Make one of the window's folders the active one.
+    ChooseFolder(PathBuf),
 }
 
 /// A file's diff as `Eshvi.changes_diff` takes it.
@@ -545,6 +547,10 @@ pub struct ScmView {
     textures: IconTextures,
     /// The explorer's folder, if one is open.
     folder: Option<PathBuf>,
+    /// The window's folders with their names, and the active folder (it may be
+    /// one of their subfolders): the first menu section when there are several.
+    folders: Vec<(String, PathBuf)>,
+    active: Option<PathBuf>,
     /// The first status has arrived (`repo` is `None` for no repository).
     loaded: bool,
     repo: Option<Arc<Repo>>,
@@ -721,6 +727,8 @@ impl ScmView {
             agent,
             textures: IconTextures::default(),
             folder: None,
+            folders: Vec::new(),
+            active: None,
             loaded: false,
             repo: None,
             details: Arc::default(),
@@ -754,6 +762,22 @@ impl ScmView {
         if self.folder.as_deref() != folder {
             self.folder = folder.map(Path::to_path_buf);
         }
+    }
+
+    /// The window's folders and the active one, for the folder menu.
+    pub fn set_folders(&mut self, folders: Vec<(String, PathBuf)>, active: Option<PathBuf>) {
+        if self.folders != folders {
+            self.folders = folders;
+        }
+        if self.active != active {
+            self.active = active;
+        }
+    }
+
+    /// The folder holding the active one (the innermost, if they nest).
+    fn active_folder(&self) -> Option<&(String, PathBuf)> {
+        let active = self.active.as_deref()?;
+        self.folders.iter().filter(|(_, p)| active.starts_with(p)).max_by_key(|(_, p)| p.components().count())
     }
 
     /// The repository as `git status` just saw it (`None`: not one).
@@ -1148,6 +1172,7 @@ impl ScmView {
             (Some(_), false, _) => {}
             (Some(_), true, None) => {
                 self.message_focus = false;
+                self.folder_row(ui, look, &mut actions);
                 self.note(ui, look, "The folder currently open doesn't have a git repository.");
                 let rect = ui.allocate_exact_size(Vec2::new(ui.available_width(), look.row_h + 4.0), Sense::hover()).0;
                 let button = rect.shrink2(Vec2::new(MARGIN, 0.0));
@@ -1391,8 +1416,40 @@ impl ScmView {
         }
     }
 
+    /// With several folders and no repository in the active one: its name, and
+    /// the same folder menu as the repository row's.
+    fn folder_row(&mut self, ui: &mut egui::Ui, look: &Look, actions: &mut Vec<Action>) {
+        if self.folders.len() < 2 {
+            return;
+        }
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), look.row_h), Sense::CLICK);
+        if resp.hovered() || egui::Popup::menu(&resp).is_open() {
+            ui.painter().rect_filled(rect, 0.0, look.colors.hover);
+        }
+        let name = self.active_folder().map(|(n, _)| n.to_uppercase()).unwrap_or_default();
+        let name = look.fit(ui, &name, &look.bold, look.colors.fg, rect.width() - 2.0 * MARGIN, false);
+        ui.painter().galley(Pos2::new(rect.min.x + MARGIN, rect.center().y - name.size().y / 2.0), name, look.colors.fg);
+        egui::Popup::menu(&resp).show(|ui| self.folder_items(ui, actions));
+    }
+
+    /// The window's folders, the active one marked.
+    fn folder_items(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let active = self.active_folder().map(|(_, p)| p.clone());
+        for (name, path) in &self.folders {
+            let current = active.as_ref() == Some(path);
+            let button = egui::Button::new(name).shortcut_text(if current { "✓" } else { "" });
+            if ui.add(button).on_hover_text(crate::bookmarks::full(path)).clicked() && !current {
+                actions.push(Action::ChooseFolder(path.clone()));
+            }
+        }
+    }
+
     /// Create a branch, switch to one, or start tracking a remote one.
     fn branch_menu(&mut self, ui: &mut egui::Ui, repo: &Repo, actions: &mut Vec<Action>) {
+        if self.folders.len() > 1 {
+            self.folder_items(ui, actions);
+            ui.separator();
+        }
         if ui.button("Create Branch…").clicked() {
             self.ask_branch();
         }

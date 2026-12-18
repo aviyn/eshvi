@@ -61,6 +61,14 @@ pub struct Options {
     pub config_error: Option<String>,
 }
 
+/// The repository a file is in, as read from disk.
+struct FileHead {
+    file: std::path::PathBuf,
+    top: Option<std::path::PathBuf>,
+    label: Option<String>,
+    read: Instant,
+}
+
 pub struct VimApp {
     editor: Editor,
     bridge: Bridge,
@@ -228,6 +236,9 @@ pub struct VimApp {
     saved: bool,
     /// Root whose git status was last requested.
     git_root: Option<std::path::PathBuf>,
+    /// The repository the shown file is in, and its HEAD read from disk, with
+    /// the file and the time it was read for (`status_branch`).
+    file_head: Option<FileHead>,
     /// The current tab page's directory, as Neovim last reported it (the explorer
     /// follows it; Source Control uses it when there is no explorer).
     tab_dir: Option<std::path::PathBuf>,
@@ -625,6 +636,7 @@ impl VimApp {
             tab_dirs: HashMap::new(),
             saved: false,
             git_root: None,
+            file_head: None,
             tab_dir: None,
             problems_rect: None,
             tty: Default::default(),
@@ -987,6 +999,19 @@ impl VimApp {
 
     /// Keep git status current: right away when files change on disk or the
     /// root changes, otherwise every few seconds while the window has focus.
+    /// Read the shown file's repository and its HEAD again when the file
+    /// changed or a git period has passed (it is two small file reads).
+    fn read_file_head(&mut self) {
+        let path = std::path::Path::new(&self.status.path);
+        let fresh = self.file_head.as_ref().is_some_and(|h| h.file == path && h.read.elapsed() < scm::GIT_PERIOD);
+        if fresh {
+            return;
+        }
+        let top = path.is_absolute().then(|| crate::git::repo_top_of(path)).flatten();
+        let label = top.as_deref().and_then(crate::git::head_label);
+        self.file_head = Some(FileHead { file: path.to_path_buf(), top, label, read: Instant::now() });
+    }
+
     fn refresh_git(&mut self, ctx: &egui::Context, disk_changed: bool) {
         for result in self.git.results.try_iter().collect::<Vec<_>>() {
             let crate::git::StatusResult::Status(repo, details) = result;
@@ -1000,6 +1025,7 @@ impl VimApp {
                 self.scm.set_details(details);
             }
         }
+        self.read_file_head();
         // The Changes count (and popup) follows the disk.
         for done in self.changes.poll() {
             match done {
@@ -1142,6 +1168,7 @@ impl eframe::App for VimApp {
                     self.tab_dir = Some(cwd);
                 }
                 BridgeEvent::Gui(GuiEvent::OpenSession { folder, name }) => self.open_folder(ctx, folder.into(), Some(name)),
+                BridgeEvent::Gui(GuiEvent::OpenFolder { path }) => self.open_folder(ctx, path.into(), None),
                 BridgeEvent::Gui(GuiEvent::Buffer { path, filetype }) => {
                     self.active_filetype = filetype;
                     let path = (!path.is_empty()).then(|| std::path::PathBuf::from(path));

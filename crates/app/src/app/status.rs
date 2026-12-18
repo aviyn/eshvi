@@ -84,6 +84,16 @@ pub(super) fn progress_text(line: i64, total: i64) -> String {
     }
 }
 
+/// The branch for a file whose repository is at `top` with HEAD `label` on
+/// disk: Source Control's own reading if it is that repository.
+pub(super) fn branch_of(scm: Option<&Repo>, top: Option<&std::path::Path>, label: Option<&str>) -> Option<String> {
+    match (scm, top) {
+        (Some(repo), Some(top)) if repo.top == top => branch_label(repo),
+        (_, Some(_)) => label.map(str::to_owned),
+        _ => None,
+    }
+}
+
 /// What the bar calls a repository's HEAD: the branch, else the short hash
 /// when detached; `None` with neither.
 pub(super) fn branch_label(repo: &Repo) -> Option<String> {
@@ -408,11 +418,13 @@ impl VimApp {
         file_label(&name, s.modified, s.readonly)
     }
 
-    /// The branch, when the file is in the repository (or has no file).
+    /// The branch of the shown file's own repository (Source Control's, when
+    /// that is the one; with no file, Source Control's).
     fn status_branch(&self) -> Option<String> {
-        let repo = self.scm.repo()?;
-        let inside = self.status.path.is_empty() || std::path::Path::new(&self.status.path).starts_with(&repo.top);
-        inside.then(|| branch_label(repo)).flatten()
+        let scm = self.scm.repo();
+        let head = self.file_head.as_ref().filter(|h| h.file == std::path::Path::new(&self.status.path));
+        let Some(head) = head.filter(|h| h.file.is_absolute()) else { return scm.and_then(branch_label) };
+        branch_of(scm, head.top.as_deref(), head.label.as_deref())
     }
 
     pub(super) fn paint_native_bar(&mut self, painter: &Painter, bar_rect: Rect) {
@@ -468,6 +480,19 @@ impl VimApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_branch_is_the_files_own_repositorys() {
+        let repo = Repo { top: "/work/a".into(), branch: Some("main".into()), ..Default::default() };
+        let top = std::path::Path::new("/work/b");
+        // Another repository than Source Control's: read from disk.
+        assert_eq!(branch_of(Some(&repo), Some(top), Some("dev")).as_deref(), Some("dev"));
+        assert_eq!(branch_of(None, Some(top), Some("dev")).as_deref(), Some("dev"));
+        // Source Control's own: its status.
+        assert_eq!(branch_of(Some(&repo), Some(std::path::Path::new("/work/a")), Some("stale")).as_deref(), Some("main"));
+        // No repository for the file: no branch.
+        assert_eq!(branch_of(Some(&repo), None, None), None);
+    }
 
     #[test]
     fn every_mode_has_its_name() {
