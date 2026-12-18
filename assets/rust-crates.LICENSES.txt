@@ -1,4 +1,4 @@
-Made from Cargo.lock 512ef5a5035d2fe2 by scripts/rust-notices.sh.
+Made from Cargo.lock f235580d795560b9 by scripts/rust-notices.sh.
 
 The Rust crates built into Eshvi (eshvi and svtrace), grouped by the license
 Eshvi uses them under, with the text of each license. Each crate's source is
