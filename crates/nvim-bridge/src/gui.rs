@@ -82,8 +82,12 @@ pub enum GuiEvent {
     Status(Status),
     /// Editor options the GUI cares about.
     Options { laststatus: i64 },
-    /// The current tab page's folder: its `own` (`:tcd`), else the window's.
-    Cwd { dir: String, own: bool },
+    /// The current tab page's folder: its `own` (`:tcd`), else the global one. `main` is the
+    /// window's folder (fixed once set; none for a window not yet on a folder).
+    Cwd { dir: String, own: bool, main: Option<String> },
+    /// A named session of another folder was asked for: that folder's window (or a new one)
+    /// loads it.
+    OpenSession { folder: String, name: String },
     /// `:EshviAddFolder` and `:EshviRemoveFolder`: "add" or "remove" folder `path`.
     Folder { op: String, path: String },
     /// The current file buffer: full path ("" if unnamed) and filetype.
@@ -985,7 +989,12 @@ pub fn parse(name: &str, args: &[Value]) -> Option<GuiEvent> {
         },
         "gui_tree_unregister" => GuiEvent::TreeUnregister(string(p, "view")),
         "gui_outline" => GuiEvent::Outline(string(p, "action")),
-        "gui_cwd" => GuiEvent::Cwd { dir: string(p, "cwd"), own: get(p, "own").and_then(Value::as_bool).unwrap_or(false) },
+        "gui_cwd" => GuiEvent::Cwd {
+            dir: string(p, "cwd"),
+            own: get(p, "own").and_then(Value::as_bool).unwrap_or(false),
+            main: get(p, "main").and_then(Value::as_str).map(str::to_owned),
+        },
+        "gui_open_session" => GuiEvent::OpenSession { folder: string(p, "folder"), name: string(p, "name") },
         "gui_folder" => GuiEvent::Folder { op: string(p, "op"), path: string(p, "path") },
         "gui_buffer" => GuiEvent::Buffer { path: string(p, "path"), filetype: string(p, "filetype") },
         "gui_explorer" => GuiEvent::Explorer(string(p, "action")),
@@ -1338,6 +1347,17 @@ mod tests {
     fn parses_the_modified_tab_pages() {
         let ev = parse("gui_tabs_modified", &[map(vec![("tabs", Value::Array(vec![Value::from(1), Value::from(3)]))])]);
         assert_eq!(ev, Some(GuiEvent::TabsModified(vec![1, 3])));
+    }
+
+    #[test]
+    fn parses_the_folder_reports() {
+        let sent = map(vec![("cwd", "/a".into()), ("own", true.into()), ("main", "/m".into())]);
+        assert_eq!(parse("gui_cwd", &[sent]), Some(GuiEvent::Cwd { dir: "/a".into(), own: true, main: Some("/m".into()) }));
+        // (No window folder yet: none.)
+        let sent = map(vec![("cwd", "/".into()), ("own", false.into())]);
+        assert_eq!(parse("gui_cwd", &[sent]), Some(GuiEvent::Cwd { dir: "/".into(), own: false, main: None }));
+        let sent = map(vec![("folder", "/a".into()), ("name", "mine".into())]);
+        assert_eq!(parse("gui_open_session", &[sent]), Some(GuiEvent::OpenSession { folder: "/a".into(), name: "mine".into() }));
     }
 
     #[test]

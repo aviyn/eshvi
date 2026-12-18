@@ -1056,7 +1056,14 @@ fn menus_are_reported_and_run_in_the_current_mode() {
     std::fs::write(&file, "old\n").unwrap();
     let bridge = Bridge::spawn(
         SpawnOptions {
-            args: plain_shell(vec!["--clean".into(), "-n".into(), file.to_string_lossy().into()]),
+            args: plain_shell(vec![
+                "--clean".into(),
+                "-n".into(),
+                // (Not the user's own recent folders.)
+                "--cmd".into(),
+                format!("let g:eshvi_session_dir = '{}'", dir.join("sessions").display()),
+                file.to_string_lossy().into(),
+            ]),
             width: 80,
             height: 24,
             terminal_enabled: true,
@@ -9112,8 +9119,6 @@ fn session_nvim_text(sessions: &std::path::Path, start: &std::path::Path, files:
         "-n".to_string(),
         "--cmd".to_string(),
         format!("let g:eshvi_session_dir = '{}'", sessions.display()),
-        "-c".to_string(),
-        format!("cd {}", start.display()),
     ];
     args.extend(files.iter().map(|f| f.to_string()));
     let bridge = Bridge::spawn(
@@ -9125,6 +9130,8 @@ fn session_nvim_text(sessions: &std::path::Path, start: &std::path::Path, files:
             menu: true,
             session_auto: auto,
             session_text: text,
+            // (Started in it, as the GUI does: the window's folder.)
+            cwd: Some(start.to_path_buf()),
             agent: Some(AgentOptions {
                 command: vec!["sh".into(), "-c".into(), "echo agent ready; read x; exit 0".into()],
                 ide_dir: Some(test_ide_dir(&format!("session-{}", sessions.file_name().unwrap().to_string_lossy()))),
@@ -9467,63 +9474,6 @@ fn the_folders_session_is_saved_as_things_change_by_one_neovim() {
     let _ = std::fs::remove_dir_all(sessions);
 }
 
-/// A window that goes to another folder (`:cd`, Open Folder, its main folder taken out) takes its
-/// session along: the one it kept under the folder before goes, or a window opened there later
-/// would be a copy of this one. One it never kept stays.
-#[test]
-fn a_session_moves_with_its_window_to_another_folder() {
-    if !nvim_available() || cfg!(windows) {
-        return;
-    }
-    let (dir, sessions) = session_dir("moves");
-    let (other, _) = session_dir("moves-other");
-    let (third, _) = session_dir("moves-third");
-    let real = |p: &std::path::Path| p.canonicalize().unwrap().to_string_lossy().into_owned();
-    // The folders that have a session, by the `cwd` in each.
-    let kept = || -> Vec<String> {
-        let files: Vec<std::path::PathBuf> = std::fs::read_dir(sessions.join("auto")).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
-        let json = files.iter().filter(|p| p.extension().is_some_and(|x| x == "json"));
-        let mut out: Vec<String> = json.map(|p| json_file(p)["cwd"].as_str().unwrap_or_default().to_owned()).collect();
-        out.sort();
-        out
-    };
-    let until = |bridge: &Bridge, ed: &mut Editor, want: Vec<String>| {
-        let deadline = Instant::now() + Duration::from_secs(8);
-        while kept() != want {
-            assert!(Instant::now() < deadline, "{:?}, not {want:?}", kept());
-            bridge.send(UiCommand::Lua { code: "Eshvi.session.touch()".into(), args: vec![] });
-            pump_for(bridge, ed, Duration::from_millis(100), |_| false);
-        }
-    };
-    let start = |at: &std::path::Path| session_nvim(&sessions, at, &[], true);
-    let (bridge, mut ed) = start(&dir);
-    bridge.send(UiCommand::Command("let g:eshvi_session_every = 50 | edit a.md".into()));
-    until(&bridge, &mut ed, vec![real(&dir)]);
-    // Elsewhere: the session is there, and only there.
-    bridge.send(UiCommand::Command(format!("cd {}", other.display())));
-    until(&bridge, &mut ed, vec![real(&other)]);
-    quit(&bridge);
-    // One that was restored goes along too, without a save there first.
-    let (bridge, mut ed) = start(&other);
-    wait_for(&bridge, &mut ed, "vim.fn.expand('%:p')", &real(&dir.join("a.md")));
-    bridge.send(UiCommand::Command(format!("let g:eshvi_session_every = 50 | cd {}", third.display())));
-    until(&bridge, &mut ed, vec![real(&third)]);
-    quit(&bridge);
-    // Another Neovim's stays: this one never kept it.
-    let (keeper, mut ed2) = start(&third);
-    wait_for(&keeper, &mut ed2, "vim.fn.expand('%:p')", &real(&dir.join("a.md")));
-    let (bridge, mut ed) = start(&dir);
-    bridge.send(UiCommand::Command(format!("let g:eshvi_session_every = 50 | edit b.txt | cd {}", third.display())));
-    pump_for(&bridge, &mut ed, Duration::from_millis(600), |_| false);
-    bridge.send(UiCommand::Command(format!("cd {}", other.display())));
-    until(&bridge, &mut ed, vec![real(&other), real(&third)]);
-    quit(&bridge);
-    quit(&keeper);
-    for d in [dir, other, third, sessions] {
-        let _ = std::fs::remove_dir_all(d);
-    }
-}
-
 /// With no file open, the terminals and agents still make a session worth keeping; nothing at
 /// all doesn't.
 #[test]
@@ -9655,6 +9605,184 @@ fn started_from_the_dock_the_latest_session_comes_back() {
     let _ = std::fs::remove_dir_all(one);
     let _ = std::fs::remove_dir_all(two);
     let _ = std::fs::remove_dir_all(sessions);
+}
+
+// The window's folder (W): the one it was opened on, fixed for its life (the folder model).
+
+fn real_path(p: &std::path::Path) -> String {
+    p.canonicalize().unwrap().to_string_lossy().into_owned()
+}
+
+/// The names of the files in `<sessions>/<sub>`, sorted.
+fn files_in(sessions: &std::path::Path, sub: &str) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(sessions.join(sub)).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+    out.sort();
+    out
+}
+
+/// A `:cd` doesn't move the window: its session stays under the folder it was opened on, and
+/// a start there brings it back (and Neovim's own directory with it).
+#[test]
+fn a_session_stays_with_its_windows_folder() {
+    use nvim_bridge::gui::GuiEvent;
+    if !nvim_available() || cfg!(windows) {
+        return;
+    }
+    let (dir, sessions) = session_dir("stays");
+    let (other, _) = session_dir("stays-other");
+    let jsons = || -> Vec<String> {
+        let mut out: Vec<String> = files_in(&sessions, "auto").iter().filter(|f| f.ends_with(".json")).map(|f| json_file(&sessions.join("auto").join(f))["cwd"].as_str().unwrap().to_owned()).collect();
+        out.sort();
+        out
+    };
+    let (bridge, mut ed) = session_nvim(&sessions, &dir, &[], true);
+    bridge.send(UiCommand::Command("let g:eshvi_session_every = 50 | edit a.md".into()));
+    bridge.send(UiCommand::Command(format!("cd {}", other.display())));
+    // The window's folder is still the first one, as the GUI is told.
+    let Some(GuiEvent::Cwd { dir: now, own, main }) = wait_gui(&bridge, &mut ed, |g| matches!(g, GuiEvent::Cwd { dir: c, .. } if c.ends_with(&format!("{}", other.file_name().unwrap().to_string_lossy())))) else {
+        panic!("no gui_cwd for the new directory")
+    };
+    assert_eq!((real_path(std::path::Path::new(&now)), own, main), (real_path(&other), false, Some(real_path(&dir))));
+    assert_eq!(real_path(std::path::Path::new(&ask(&bridge, &mut ed, "Eshvi.workspace()"))), real_path(&dir));
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while jsons() != vec![real_path(&dir)] {
+        assert!(Instant::now() < deadline, "{:?}", jsons());
+        bridge.send(UiCommand::Lua { code: "Eshvi.session.touch()".into(), args: vec![] });
+        pump_for(&bridge, &mut ed, Duration::from_millis(100), |_| false);
+    }
+    pump_for(&bridge, &mut ed, Duration::from_millis(500), |_| false);
+    assert_eq!(jsons(), vec![real_path(&dir)]);
+    quit(&bridge);
+    assert_eq!(jsons(), vec![real_path(&dir)]);
+    // Back in it: the file comes back, in the directory the window had gone to.
+    let (bridge, mut ed) = session_nvim(&sessions, &dir, &[], true);
+    wait_for(&bridge, &mut ed, "vim.fn.expand('%:t')", "a.md");
+    assert_eq!(real_path(std::path::Path::new(&ask(&bridge, &mut ed, "vim.fn.getcwd()"))), real_path(&other));
+    assert_eq!(real_path(std::path::Path::new(&ask(&bridge, &mut ed, "Eshvi.workspace()"))), real_path(&dir));
+    quit(&bridge);
+    for d in [dir, other, sessions] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// A window on `/` has no folder yet: the first one it is given is its own, and its session
+/// comes back if nothing is open. After that, another is refused.
+#[test]
+fn a_window_with_no_folder_takes_the_first_it_is_given_for_good() {
+    use nvim_bridge::gui::GuiEvent;
+    if !nvim_available() || cfg!(windows) {
+        return;
+    }
+    let (dir, sessions) = session_dir("window-folder");
+    let (other, _) = session_dir("window-folder-other");
+    let (bridge, mut ed) = session_nvim(&sessions, &dir, &[], true);
+    bridge.send(UiCommand::Command("edit b.txt".into()));
+    wait_for(&bridge, &mut ed, "vim.fn.expand('%:t')", "b.txt");
+    quit(&bridge);
+    let (bridge, mut ed) = session_nvim(&sessions, std::path::Path::new("/"), &["--cmd", "let g:eshvi_folder_given = 1"], true);
+    pump_for(&bridge, &mut ed, Duration::from_millis(300), |_| false);
+    assert_eq!(ask(&bridge, &mut ed, "vim.fn.expand('%:t') .. vim.fn.getcwd()"), "/");
+    bridge.send(UiCommand::WindowFolder(dir.clone()));
+    let Some(GuiEvent::Cwd { main, .. }) = wait_gui(&bridge, &mut ed, |g| matches!(g, GuiEvent::Cwd { main: Some(_), .. })) else { panic!("no folder reported") };
+    assert_eq!(main, Some(real_path(&dir)));
+    wait_for(&bridge, &mut ed, "vim.fn.expand('%:t')", "b.txt");
+    assert_eq!(real_path(std::path::Path::new(&ask(&bridge, &mut ed, "Eshvi.workspace()"))), real_path(&dir));
+    // Fixed now: another folder is refused, with a message, and nothing moves.
+    bridge.send(UiCommand::WindowFolder(other.clone()));
+    pump_for(&bridge, &mut ed, Duration::from_millis(500), |ed| ed.messages.iter().any(|m| m.text().contains("already on")));
+    assert!(ed.messages.iter().any(|m| m.text().contains("already on")), "{:?}", ed.messages.iter().map(|m| m.text()).collect::<Vec<_>>());
+    assert_eq!(real_path(std::path::Path::new(&ask(&bridge, &mut ed, "Eshvi.workspace()"))), real_path(&dir));
+    assert_eq!(ask(&bridge, &mut ed, "vim.uv.fs_realpath(vim.fn.getcwd())"), real_path(&dir));
+    quit(&bridge);
+    // With something open, a folder is taken but no session replaces what is there.
+    let (bridge, mut ed) = session_nvim(&sessions, std::path::Path::new("/"), &["--cmd", "let g:eshvi_folder_given = 1"], true);
+    bridge.send(UiCommand::Command(format!("edit {}", other.join("c.txt").display())));
+    wait_for(&bridge, &mut ed, "vim.fn.expand('%:t')", "c.txt");
+    bridge.send(UiCommand::WindowFolder(dir.clone()));
+    wait_for(&bridge, &mut ed, "vim.uv.fs_realpath(vim.fn.getcwd())", &real_path(&dir));
+    pump_for(&bridge, &mut ed, Duration::from_millis(400), |_| false);
+    assert_eq!(ask(&bridge, &mut ed, "vim.fn.expand('%:t')"), "c.txt");
+    assert_eq!(ask(&bridge, &mut ed, "vim.fn.bufexists('b.txt')"), "0");
+    bridge.send(UiCommand::Command("qa!".into()));
+    for d in [dir, other, sessions] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// A named session of another folder is not loaded here: the window is told to open it in the
+/// folder's window. A window with no folder yet loads it, and takes its folder.
+#[test]
+fn a_named_session_of_another_folder_is_opened_in_its_own_window() {
+    use nvim_bridge::gui::GuiEvent;
+    if !nvim_available() || cfg!(windows) {
+        return;
+    }
+    let (dir, sessions) = session_dir("named-other");
+    let (other, _) = session_dir("named-other-two");
+    let (bridge, mut ed) = session_nvim(&sessions, &dir, &[], false);
+    bridge.send(UiCommand::Command("edit a.md".into()));
+    wait_for(&bridge, &mut ed, "vim.fn.expand('%:t')", "a.md");
+    bridge.send(UiCommand::Command("EshviSession save work".into()));
+    wait_for(&bridge, &mut ed, "vim.fn.filereadable(vim.g.eshvi_session_dir .. '/named/work.json')", "1");
+    // Here: in place, as before.
+    bridge.send(UiCommand::Command("enew | EshviSession load work".into()));
+    wait_for(&bridge, &mut ed, "vim.fn.expand('%:t')", "a.md");
+    quit(&bridge);
+    let (bridge, mut ed) = session_nvim(&sessions, &other, &[], false);
+    bridge.send(UiCommand::Command("EshviSession load work".into()));
+    let Some(GuiEvent::OpenSession { folder, name }) = wait_gui(&bridge, &mut ed, |g| matches!(g, GuiEvent::OpenSession { .. })) else { panic!("no gui_open_session") };
+    assert_eq!((folder, name), (real_path(&dir), "work".to_owned()));
+    pump_for(&bridge, &mut ed, Duration::from_millis(300), |_| false);
+    assert_eq!(ask(&bridge, &mut ed, "vim.fn.bufexists('a.md')"), "0");
+    quit(&bridge);
+    // No folder yet: loaded here, and its folder is the window's.
+    let (bridge, mut ed) = session_nvim(&sessions, std::path::Path::new("/"), &["--cmd", "let g:eshvi_folder_given = 1"], false);
+    bridge.send(UiCommand::Command("EshviSession load work".into()));
+    wait_for(&bridge, &mut ed, "vim.fn.expand('%:t')", "a.md");
+    assert_eq!(real_path(std::path::Path::new(&ask(&bridge, &mut ed, "Eshvi.workspace()"))), real_path(&dir));
+    quit(&bridge);
+    for d in [dir, other, sessions] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// `g:eshvi_session_name` (a window opened for a named session): that session comes back at
+/// start, not the folder's automatic one, which this window keeps from then on.
+#[test]
+fn a_window_opened_for_a_named_session_restores_it_instead_of_the_automatic_one() {
+    if !nvim_available() || cfg!(windows) {
+        return;
+    }
+    let (dir, sessions) = session_dir("named-start");
+    let (bridge, mut ed) = session_nvim(&sessions, &dir, &[], true);
+    bridge.send(UiCommand::Command("edit a.md".into()));
+    wait_for(&bridge, &mut ed, "vim.fn.expand('%:t')", "a.md");
+    bridge.send(UiCommand::Command("EshviSession save work".into()));
+    wait_for(&bridge, &mut ed, "vim.fn.filereadable(vim.g.eshvi_session_dir .. '/named/work.json')", "1");
+    bridge.send(UiCommand::Command("bwipeout! a.md | edit c.txt".into()));
+    wait_for(&bridge, &mut ed, "vim.fn.bufexists('a.md')", "0");
+    quit(&bridge);
+    // The automatic session has c.txt only.
+    let stem = files_in(&sessions, "auto").iter().find_map(|f| f.strip_suffix(".vim").map(str::to_owned)).unwrap();
+    let text = std::fs::read_to_string(sessions.join(format!("auto/{stem}.vim"))).unwrap();
+    assert!(text.contains("c.txt") && !text.contains("a.md"), "{text}");
+    let (bridge, mut ed) = session_nvim(&sessions, &dir, &["--cmd", "let g:eshvi_session_name = \"work\""], true);
+    wait_for(&bridge, &mut ed, "vim.fn.expand('%:t')", "a.md");
+    assert_eq!(ask(&bridge, &mut ed, "vim.fn.bufexists('c.txt')"), "0");
+    // It keeps the folder's automatic session from now on.
+    let lock = sessions.join(format!("auto/{stem}.lock"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !lock.exists() {
+        assert!(Instant::now() < deadline, "no lock");
+        pump_for(&bridge, &mut ed, Duration::from_millis(50), |_| false);
+    }
+    quit(&bridge);
+    assert!(!lock.exists());
+    let text = std::fs::read_to_string(sessions.join(format!("auto/{stem}.vim"))).unwrap();
+    assert!(text.contains("a.md"), "{text}");
+    for d in [dir, sessions] {
+        let _ = std::fs::remove_dir_all(d);
+    }
 }
 
 // The bottom panel's Neovim side (`panel.lua`): the commands tell the GUI, the diagnostics go to it.
@@ -10481,62 +10609,20 @@ fn open_folder_changes_the_current_tab_only_with_tabs_or_a_tab_directory() {
     }
     let (bridge, mut ed, base) = tcd_nvim();
     let cmd = |c: &str| bridge.send(UiCommand::Command(c.into()));
-    // One tab page without a directory of its own: the global one (a tab opened after starts
-    // in the folder).
+    // Always the current tab's own (`:tcd`), also alone: the global one stays where it was.
     bridge.send(UiCommand::Cd(base.join("one")));
-    wait_for(&bridge, &mut ed, "vim.fn.getcwd(-1, -1):match('[^/]+$')", "one");
-    assert_eq!(ask(&bridge, &mut ed, "vim.fn.haslocaldir(-1, 0)"), "0");
+    wait_for(&bridge, &mut ed, "vim.fn.getcwd(-1, 0):match('[^/]+$')", "one");
+    assert_eq!(ask(&bridge, &mut ed, "vim.fn.haslocaldir(-1, 0)"), "1");
+    assert!(ask(&bridge, &mut ed, "vim.fn.getcwd(-1, -1)").ends_with("/g"));
     // Two tab pages: only the current one.
     cmd("tabnew");
     wait_for(&bridge, &mut ed, "#vim.api.nvim_list_tabpages()", "2");
     bridge.send(UiCommand::Cd(base.join("two")));
     wait_for(&bridge, &mut ed, "vim.fn.getcwd(-1, 0):match('[^/]+$')", "two");
     assert_eq!(ask(&bridge, &mut ed, "vim.fn.haslocaldir(-1, 0)"), "1");
-    assert!(ask(&bridge, &mut ed, "vim.fn.getcwd(-1, -1)").ends_with("/one"));
+    assert!(ask(&bridge, &mut ed, "vim.fn.getcwd(-1, -1)").ends_with("/g"));
     assert!(ask(&bridge, &mut ed, "vim.fn.getcwd(-1, 1)").ends_with("/one"));
-    // A tab with a directory of its own, even alone.
-    cmd("tabonly");
-    cmd(&format!("tcd {}", base.join("g").display()));
-    wait_for(&bridge, &mut ed, "vim.fn.getcwd(-1, 0):match('[^/]+$')", "g");
-    bridge.send(UiCommand::Cd(base.join("two")));
-    wait_for(&bridge, &mut ed, "vim.fn.getcwd(-1, 0):match('[^/]+$')", "two");
-    assert!(ask(&bridge, &mut ed, "vim.fn.getcwd(-1, -1)").ends_with("/one"));
     cmd("qa!");
-    let _ = std::fs::remove_dir_all(base);
-}
-
-/// The window's folder taken out, Neovim goes to the next: the tab pages' and windows' own
-/// directories stay.
-#[test]
-fn the_main_folder_changes_under_the_tabs_and_windows_with_their_own() {
-    if !nvim_available() {
-        return;
-    }
-    let (bridge, mut ed, base) = tcd_nvim();
-    let cmd = |c: String| bridge.send(UiCommand::Command(c));
-    let dir = |d: &str| base.join(d).display().to_string();
-    let dirs = "table.concat(vim.tbl_map(function(d) return d:match('[^/]+$') end, { vim.fn.getcwd(-1, -1), vim.fn.getcwd(-1, 0), vim.fn.getcwd(0), Eshvi.workspace() }), ' ')";
-    // Two tab pages, the current one without a directory of its own: the global one still.
-    cmd("tabnew".into());
-    wait_for(&bridge, &mut ed, "#vim.api.nvim_list_tabpages()", "2");
-    cwds_for(&bridge, &mut ed, 300);
-    bridge.send(UiCommand::MainFolder(base.join("a b%c#d")));
-    assert_eq!(last_cwd(&bridge, &mut ed, 400).as_deref(), Some("a b%c#d"));
-    assert_eq!(ask(&bridge, &mut ed, "vim.fn.haslocaldir(-1, 0)"), "0");
-    // A tab page and a window with their own keep them, and the tab's is what is reported.
-    cmd(format!("tcd {} | lcd {}", dir("one"), dir("two")));
-    wait_for(&bridge, &mut ed, dirs, "a b%c#d one two a b%c#d");
-    cwds_for(&bridge, &mut ed, 300);
-    bridge.send(UiCommand::MainFolder(base.join("g")));
-    wait_for(&bridge, &mut ed, dirs, "g one two g");
-    assert!(cwds_for(&bridge, &mut ed, 300).iter().all(|d| d.ends_with("one")));
-    // To where the tab page is, with 'autochdir' too.
-    cmd("set autochdir".into());
-    bridge.send(UiCommand::MainFolder(base.join("one")));
-    wait_for(&bridge, &mut ed, "Eshvi.workspace():match('[^/]+$')", "one");
-    cmd("tabfirst".into());
-    assert_eq!(last_cwd(&bridge, &mut ed, 400).as_deref(), Some("one"));
-    cmd("qa!".into());
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -10606,7 +10692,7 @@ fn the_windows_folders_reach_the_pickers_and_the_commands_ask_for_them() {
     let asked = format!("{{ cwd = '{}' }}", base.join("g").display());
     assert!(opened(&format!("Eshvi.picker.files({asked})")).folders.is_empty());
     assert!(opened(&format!("Eshvi.picker.grep({asked})")).folders.is_empty());
-    // The commands: full paths, and the main one and the added ones to remove.
+    // The commands: full paths, and the added ones to remove.
     let mut told = |c: &str| {
         cmd(c.to_owned());
         let Some(GuiEvent::Folder { op, path }) = wait_gui(&bridge, &mut ed, |g| matches!(g, GuiEvent::Folder { .. })) else { panic!("nothing from {c}") };
@@ -10615,10 +10701,10 @@ fn the_windows_folders_reach_the_pickers_and_the_commands_ask_for_them() {
     let path = |d: &str| base.join(d).to_string_lossy().into_owned();
     assert_eq!(told("EshviAddFolder two"), ("add".to_owned(), path("two")));
     assert_eq!(told("EshviRemoveFolder two"), ("remove".to_owned(), path("two")));
-    assert_eq!(ask(&bridge, &mut ed, "table.concat(vim.fn.getcompletion('EshviRemoveFolder ', 'cmdline'), ',')"), format!("{},{}", path("one"), path("two")));
-    // (A tab's goes with the tab; the only one stays.)
+    // (Only the added ones: the window's own folder stays.)
+    assert_eq!(ask(&bridge, &mut ed, "table.concat(vim.fn.getcompletion('EshviRemoveFolder ', 'cmdline'), ',')"), path("two"));
     bridge.send(UiCommand::Workspace { root: base.join("one"), folders: vec![folder("one", false), folder("g", false)] });
-    wait_for(&bridge, &mut ed, "table.concat(vim.fn.getcompletion('EshviRemoveFolder ', 'cmdline'), ',')", &path("one"));
+    wait_for(&bridge, &mut ed, "table.concat(vim.fn.getcompletion('EshviRemoveFolder ', 'cmdline'), ',')", "");
     bridge.send(UiCommand::Workspace { root: base.join("one"), folders: vec![folder("one", false)] });
     wait_for(&bridge, &mut ed, "table.concat(vim.fn.getcompletion('EshviRemoveFolder ', 'cmdline'), ',')", "");
     cmd("EshviAddFolder".into());

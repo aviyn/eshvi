@@ -666,7 +666,7 @@ impl VimApp {
                 // explicit `:cd`s later.
                 let root = explorer_view::initial_root(&opts.request.folder);
                 if let (true, Some(root)) = (config.explorer.enabled, root) {
-                    e.set_folder(root, false, &ctx);
+                    e.set_folder(root.clone(), false, Some(root), &ctx);
                 }
                 e
             },
@@ -799,7 +799,7 @@ impl VimApp {
                 bar.keep_installed();
             }
         }
-        let folder = self.explorer.main();
+        let (folder, folders) = (self.explorer.main(), self.explorer.added().to_vec());
         // (What isn't asked about doesn't hold up macOS's quit either.)
         let mut busy = self.busy();
         if !self.config.agent.confirm_quit {
@@ -808,7 +808,7 @@ impl VimApp {
         if !self.config.terminal.confirm_quit {
             busy.terminals.clear();
         }
-        self.seat.report(folder, busy, self.unsaved);
+        self.seat.report(folder, folders, busy, self.unsaved);
         let place = ctx.input(|i| {
             let v = i.viewport();
             let (inner, outer) = (v.inner_rect?, v.outer_rect?);
@@ -828,6 +828,8 @@ impl VimApp {
                     self.set_focus(Focus::Editor);
                 }
                 crate::open_windows::Task::NewWindow => self.ask_path(ctx, crate::file_dialog::Purpose::NewWindow),
+                crate::open_windows::Task::ShowFolder(path) => self.show_folder_here(&path),
+                crate::open_windows::Task::LoadSession(name) => self.load_session(name),
             }
         }
         if self.seat.take_quit_wanted() {
@@ -967,18 +969,18 @@ impl VimApp {
         }
     }
 
-    /// Where a terminal or an agent starts: the current tab's folder, or the window's
-    /// when there is none (started in the home folder, or the explorer is off).
+    /// Where a terminal or an agent starts: the active folder, or the window's when there is
+    /// none (started in the home folder, or the explorer is off).
     pub(super) fn start_folder(&self) -> std::path::PathBuf {
-        self.explorer.current().unwrap_or(&self.request.folder).to_path_buf()
+        self.explorer.active().unwrap_or(&self.request.folder).to_path_buf()
     }
 
-    /// The folder git status is read in: the one chosen in the explorer (the current one's,
-    /// unless a row of another was), or the tab page's directory when the explorer is off.
+    /// The folder git status is read in: the active one, or the tab page's directory when
+    /// the explorer is off.
     pub(super) fn git_dir(&self) -> Option<std::path::PathBuf> {
         git_folder(
             self.explorer_enabled,
-            self.explorer.chosen(),
+            self.explorer.active(),
             self.tab_dir.as_deref(),
         )
     }
@@ -1132,18 +1134,23 @@ impl eframe::App for VimApp {
                 BridgeEvent::Gui(GuiEvent::DiffColors(colors)) => self.editor.diff_theme = colors.into_iter().collect(),
                 BridgeEvent::Gui(GuiEvent::TermColors(colors)) => self.editor.term_colors = colors,
                 BridgeEvent::Gui(GuiEvent::Copy(text)) => ctx.copy_text(text),
-                BridgeEvent::Gui(GuiEvent::Cwd { dir, own }) => {
+                BridgeEvent::Gui(GuiEvent::Cwd { dir, own, main }) => {
                     let cwd = std::path::PathBuf::from(dir);
                     if self.explorer_enabled {
-                        self.explorer.set_folder(cwd.clone(), own, ctx);
+                        self.explorer.set_folder(cwd.clone(), own, main.map(std::path::PathBuf::from), ctx);
                     }
                     self.tab_dir = Some(cwd);
                 }
+                BridgeEvent::Gui(GuiEvent::OpenSession { folder, name }) => self.open_folder(ctx, folder.into(), Some(name)),
                 BridgeEvent::Gui(GuiEvent::Buffer { path, filetype }) => {
                     self.active_filetype = filetype;
                     let path = (!path.is_empty()).then(|| std::path::PathBuf::from(path));
                     if let Some(p) = &path {
-                        self.explorer.set_active(p.clone(), ctx);
+                        // (A window without a folder yet shows the file's, but doesn't take it: its
+                        // session would then be this window's, a file opened from the Dock.)
+                        if let Some(root) = self.explorer.set_active(p.clone()).filter(|_| self.explorer_enabled) {
+                            let _ = self.explorer.add_folder(&root, ctx);
+                        }
                     }
                     // Another file in Neovim (an explorer click, a command): the diff
                     // that covered it goes.
@@ -1318,7 +1325,7 @@ impl eframe::App for VimApp {
                 d.on_disk_changed(Instant::now());
             }
         }
-        if let Some(root) = self.explorer.current().map(std::path::Path::to_path_buf) {
+        if let Some(root) = self.explorer.active().map(std::path::Path::to_path_buf) {
             let folder = |(name, path): (String, std::path::PathBuf)| nvim_bridge::WorkspaceFolder { name, added: self.explorer.added().contains(&path), path };
             let now = (root, self.explorer.folders().into_iter().map(folder).collect::<Vec<_>>());
             if self.sent_workspace.as_ref() != Some(&now) {

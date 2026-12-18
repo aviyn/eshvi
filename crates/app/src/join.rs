@@ -396,6 +396,7 @@ mod unix {
                 pos: None,
                 fullscreen: false,
                 env: Some(vec![("X".into(), "line\nbreak \"é\"".into())]),
+                session: Some("mine".into()),
             };
             Message { request, only_show: false }
         }

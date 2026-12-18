@@ -13,12 +13,14 @@ optional coding agent panel.
   config and plugins; LSP, tree-sitter and `:help` all work as they do in Neovim.
 - **Explorer**: icons, git status, nesting of related files, drag and drop, multi-select,
   file operations.
-- **Several folders in a window**: File › Add Folder to Window… (or `:EshviAddFolder`) gives
-  each its own section in the explorer. The file picker and grep cover them all, and Claude
-  Code is started with access to them (`--add-dir`). A tab in a folder of its own (`:tcd`,
-  Open Folder in New Tab) adds that folder for as long as the tab has it. Right-click a
-  folder's title to take it out again, the first one too: the next takes its place. Source
-  Control stays on one repository: the main folder's, or the current tab's.
+- **Several folders in a window**: a window is on the folder it was opened on, for as long
+  as it is open (a `:cd` doesn't move it). File › Add Folder to Window… (or
+  `:EshviAddFolder`) adds others, each a section of the explorer; so does a tab in a folder of
+  its own (`:tcd`, Open Folder in New Tab). The file picker and grep cover them all, and
+  Claude Code is started with access to them (`--add-dir`). Right-click an added folder's
+  title to take it out again. The folder you last clicked in, or whose file you opened, is
+  the active one, marked beside its title: Source Control, the title, new terminals and the
+  pickers go by it.
 - **Source Control**: stage, commit, push and pull, branches, and a commit graph with
   diffs.
 - **Diff view**: several files in one scrolling view, unified or side by side, with
@@ -37,7 +39,7 @@ optional coding agent panel.
   diagnostics and the **Git output**.
 - **⌃h/j/k/l moves between everything**: Neovim's windows, the side bar, the terminals and
   the agent panel.
-- **Sessions**: each folder's windows and panels come back when you open it again, with
+- **Sessions**: a window's tabs, folders and panels come back when you open its folder again, with
   its terminals in the folders they were in, under their last 200 lines, and Claude Code
   in the same conversations. Opened from the Dock, Eshvi brings back all the windows you
   quit with, where they were. Saved as you work, so a crash loses little. You can save named
@@ -92,7 +94,7 @@ You can also run it straight from the build: `target/release/eshvi [folder | fil
 `open -n -a Eshvi --args <folder>`.
 
 All windows are one app: with Eshvi running, `eshvi <folder>` in a terminal opens another window in it, or brings the
-folder's window forward if it has one. It waits until its window closes, so `EDITOR=eshvi git commit` works.
+window that has the folder forward (File › Open Folder… does the same). It waits until its window closes, so `EDITOR=eshvi git commit` works.
 `--new-instance` starts a separate Eshvi.
 
 ## Your Neovim config

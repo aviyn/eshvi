@@ -8,9 +8,10 @@
 --   :EshviSession save [name] | load {name} | delete {name}   (`!`: no questions)
 --   Eshvi.session.set_gui(state)   the GUI's part, pushed whenever it changes
 --   gui_session { gui }            sent after a load, for the GUI to apply
--- Files: `<state>/eshvi/sessions/auto/<hash of the folder>.{vim,json}` (saved as things
--- change and on quit, restored at start; `.lock` names the Neovim that saves it) and `.../named/<name>.{vim,json}`;
--- what the terminals printed is apart, in `.../terminals/` (`text_file`).
+-- Files: `<state>/eshvi/sessions/auto/<hash of the folder>.{vim,json}` (the window's
+-- own folder; saved as things change and on quit, restored at start; `.lock` names the Neovim that
+-- saves it) and `.../named/<name>.{vim,json}`; what the terminals printed is apart, in
+-- `.../terminals/` (`text_file`).
 local chan, opts = ...
 opts = opts or {}
 
@@ -54,17 +55,15 @@ local function real(path)
   return vim.uv.fs_realpath(path) or path
 end
 
--- The folder a session is for (under 'autochdir' Neovim's own is the current file's).
+-- The folder a session is for: the window's own, which a `:cd` doesn't move (before it has one,
+-- Neovim's global directory).
 local function cwd()
   return real(Eshvi.workspace())
 end
 
 -- The folders that get no automatic session, and from where the latest one restores: `/`
 -- and the home folder (where the Dock starts Neovim).
-local function is_home_or_root(dir)
-  local home = vim.env.HOME
-  return dir == '/' or (home ~= nil and home ~= '' and dir == real(home))
-end
+local is_home_or_root = Eshvi.is_home_or_root
 
 -- (`Eshvi.write_atomic`: aside, then renamed over the real file.)
 local function write_atomic(path, text)
@@ -323,8 +322,8 @@ local function capture(how)
   os.remove(tmp)
   if text and vim.o.autochdir then
     -- `:mksession` starts with a `cd` to the current file's folder: loading it would make that
-    -- the window's. (The files have their whole paths under 'autochdir'.)
-    local line = 'cd ' .. vim.fn.fnameescape(Eshvi.workspace())
+    -- the global one. (The files have their whole paths under 'autochdir'.)
+    local line = 'cd ' .. vim.fn.fnameescape(Eshvi.global_dir())
     text = ('\n' .. text):gsub('\ncd [^\n]*', function()
       return '\n' .. line
     end, 1):sub(2)
@@ -580,6 +579,17 @@ function S.load(name, discard)
     return notify('EshviSession: not a usable session name', vim.log.levels.ERROR)
   end
   local base = named_base(name)
+  -- Another folder's: its window (or a new one) loads it. A window with no folder yet takes
+  -- the session's.
+  local data = base and read_json(base .. '.json')
+  local folder = data and type(data.cwd) == 'string' and data.cwd ~= '' and real(data.cwd)
+  if folder and folder ~= cwd() and not is_home_or_root(cwd()) then
+    if vim.fn.isdirectory(folder) == 0 then
+      return notify('EshviSession: its folder is gone: ' .. folder, vim.log.levels.ERROR)
+    end
+    vim.rpcnotify(chan, 'gui_open_session', { folder = folder, name = name })
+    return
+  end
   if base and load(base, discard, name) then
     notify('Session "' .. name .. '" loaded')
   end
@@ -620,33 +630,30 @@ local function release()
   end
 end
 
+-- Whether another Neovim than this one holds the `.lock` file.
+local function held_by_other(file)
+  local pid = tonumber(read_file(file) or '')
+  if pid and pid ~= vim.fn.getpid() then
+    -- (The name too: after a crash another program may have got the number.)
+    local ok, proc = pcall(vim.api.nvim_get_proc, pid)
+    return ok and type(proc) == 'table' and tostring(proc.name):find('nvim', 1, true) ~= nil
+  end
+  return false
+end
+
 local function own(base)
   local file = base .. '.lock'
   if held == file then
     return true
   end
-  local pid = tonumber(read_file(file) or '')
-  if pid and pid ~= vim.fn.getpid() then
-    -- (The name too: after a crash another program may have got the number.)
-    local ok, proc = pcall(vim.api.nvim_get_proc, pid)
-    if ok and type(proc) == 'table' and tostring(proc.name):find('nvim', 1, true) then
-      return false
-    end
+  if held_by_other(file) then
+    return false
   end
-  -- Another folder's: this window goes there with all it has. What it kept under the one before
-  -- goes, or a window opened there later would be a copy of this one.
-  local before = held and held:sub(1, -#'.lock' - 1)
   release()
   if not write_atomic(file, tostring(vim.fn.getpid())) then
     return false
   end
   held = file
-  if before then
-    os.remove(before .. '.vim')
-    os.remove(before .. '.json')
-    os.remove(text_file(before))
-    had_texts[before] = nil
-  end
   return true
 end
 
@@ -736,6 +743,20 @@ local function latest_auto()
   return best
 end
 
+-- A window opened on a folder with nothing open (`Eshvi.window_folder`) gets the folder's
+-- automatic session, as a start in it would.
+function S.restore_window()
+  local dir = cwd()
+  if not opts.session_auto or is_home_or_root(dir) or has_content() then
+    return
+  end
+  local base = auto_base(dir)
+  if base and vim.fn.filereadable(base .. '.vim') == 1 then
+    load(base, true, 'automatic')
+    own(base)
+  end
+end
+
 -- At start, with no files on the command line: the folder's automatic session; from `/`
 -- or the home folder (the Dock), the latest one.
 local function restore_auto()
@@ -744,7 +765,11 @@ local function restore_auto()
   end
   local dir = cwd()
   local base
-  if is_home_or_root(dir) then
+  local named = valid_name(type(vim.g.eshvi_session_name) == 'string' and vim.g.eshvi_session_name or '')
+  if named then
+    -- (Opened for a named session of this folder: that one, not the automatic.)
+    base = named_base(named)
+  elseif is_home_or_root(dir) then
     -- (Started from the Dock: the latest session. Given the folder: its own, none.)
     if vim.g.eshvi_folder_given == 1 then
       return
@@ -754,10 +779,11 @@ local function restore_auto()
     base = auto_base(dir)
   end
   if base and vim.fn.filereadable(base .. '.vim') == 1 then
-    load(base, true, 'automatic')
-    -- (Its keeper from now on, if no other Neovim is: it goes along if this window moves.)
-    if base == auto_base(cwd()) then
-      own(base)
+    load(base, true, named or 'automatic')
+    -- (Its keeper from now on, if no other Neovim is, of the folder it is in now.)
+    dir = cwd()
+    if not is_home_or_root(dir) then
+      own(auto_base(dir))
     end
   end
 end

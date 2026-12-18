@@ -164,6 +164,7 @@ fn plain_request(folder: std::path::PathBuf) -> open_windows::Request {
         pos: None,
         fullscreen: false,
         env: None,
+        session: None,
     }
 }
 

@@ -48,12 +48,11 @@ pub enum UiCommand {
     OpenFile { path: std::path::PathBuf, split: bool },
     /// Files dropped on the window, in order: in window `win` if it can take them.
     OpenDropped { paths: Vec<std::path::PathBuf>, win: Option<i64> },
-    /// Change the working directory (explorer root changed in the GUI): the current tab
-    /// page's when it has its own or there are others, else the global one.
+    /// Change the current tab page's working directory (`:tcd`).
     Cd(std::path::PathBuf),
-    /// Change the window's folder, the global working directory: tab pages and windows with
-    /// one of their own keep it.
-    MainFolder(std::path::PathBuf),
+    /// A window with no folder yet (opened on `/` or home) takes this one as its own for good:
+    /// refused otherwise. Restores the folder's session if nothing is open.
+    WindowFolder(std::path::PathBuf),
     /// A new tab page in this folder (its own `:tcd`).
     TabFolder(std::path::PathBuf),
     /// The current folder (the explorer's), where the pickers work, and all the window's.
@@ -1034,7 +1033,7 @@ async fn handle_command(nvim: &Nvim, lane: &UnboundedSender<LaneCall>, cmd: UiCo
             Ok(())
         }
         UiCommand::Cd(path) => file_op(nvim, "cd", &[&path]),
-        UiCommand::MainFolder(path) => file_op(nvim, "main", &[&path]),
+        UiCommand::WindowFolder(path) => file_op(nvim, "window", &[&path]),
         UiCommand::TabFolder(path) => file_op(nvim, "tab", &[&path]),
         UiCommand::Workspace { root, folders } => {
             let folder = |f: &WorkspaceFolder| {

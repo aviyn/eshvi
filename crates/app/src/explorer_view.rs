@@ -59,19 +59,22 @@ pub enum Action {
     OpenSplit(PathBuf),
     /// Give keyboard focus back to Neovim.
     FocusEditor,
-    /// Make a folder the explorer root (and Neovim's working directory).
-    SetRoot(PathBuf),
-    /// Ask for a folder to use as root (native dialog).
-    PickRoot,
+    /// Open a folder: its window comes forward, else this one takes it (if it has none yet),
+    /// else a new window.
+    OpenFolder(PathBuf),
+    /// Ask for a folder to open (native dialog).
+    PickFolder,
+    /// The current tab's directory goes up to its parent (`:tcd ..`).
+    ParentFolder(PathBuf),
     /// Open a folder in a new tab page (its own `:tcd`), leaving the other tabs' folders.
     OpenInNewTab(PathBuf),
     /// Ask for a folder to open in a new tab page (native dialog).
     PickTabRoot,
-    /// Add a folder to the window, beside the one it was opened with.
+    /// Add a folder to the window, beside its own.
     AddFolder(PathBuf),
     /// Ask for a folder to add to the window (native dialog).
     PickAddFolder,
-    /// Take a folder out of the window.
+    /// Take an added folder out of the window.
     RemoveFolder(PathBuf),
     /// Start a terminal in a folder.
     Terminal(PathBuf),
@@ -180,15 +183,20 @@ enum Of<'a> {
 }
 
 pub struct ExplorerView {
-    /// The folder the window was opened with, or went to since (a `:cd`).
+    /// The window's own folder (W): the one it was opened on, fixed for its life; none while
+    /// the window is on `/` or the home folder.
     main: Option<PathBuf>,
-    /// Folders added by hand, in their order. They stay until they are removed.
+    /// The other folders of the window, in their order: added by hand, or a tab was in them
+    /// (it stays when the tab goes). They stay until they are removed.
     added: Vec<PathBuf>,
     /// The tab pages' own folders (`:tcd`), in the tabs' order.
     tabs: Vec<PathBuf>,
-    /// The current tab page's own folder, if it has one.
-    tab: Option<PathBuf>,
-    /// The folders shown (`wanted`): the main one, the added ones, then the tabs'.
+    /// The current tab page's directory: its own (`:tcd`), else Neovim's global one, which a
+    /// `:cd` moves away from `main`.
+    dir: Option<PathBuf>,
+    /// `dir` is the tab page's own.
+    own: bool,
+    /// The folders shown (`wanted`): the main one, then the added ones.
     sections: Vec<Section>,
     /// Trees of folders that left, oldest first: one that comes back shows as it was left.
     cache: Vec<CachedTree>,
@@ -203,8 +211,7 @@ pub struct ExplorerView {
     /// and its files in both.
     selected_in: Option<PathBuf>,
     /// The folder last chosen in: a row of its selected, by hand or as the current file. When
-    /// the current folder changes (another tab page's), the current file's. Source Control
-    /// goes by it.
+    /// the current folder changes (another tab page's), the current file's. `active` goes by it.
     chosen: Option<PathBuf>,
     /// The file shown in Neovim's current window.
     active: Option<PathBuf>,
@@ -282,7 +289,8 @@ impl ExplorerView {
             main: None,
             added: Vec::new(),
             tabs: Vec::new(),
-            tab: None,
+            dir: None,
+            own: false,
             sections: Vec::new(),
             cache: Vec::new(),
             restored: Default::default(),
@@ -320,27 +328,48 @@ impl ExplorerView {
         }
     }
 
-    /// The window's main folder: the one it was opened with, or went to since.
+    /// The window's own folder (W).
     pub fn main(&self) -> Option<&Path> {
         self.main.as_deref()
     }
 
-    /// The folder of the current tab page: its own (`:tcd`), else the main one. Source
-    /// Control, new agents and terminals go by it.
+    /// The folder of the current tab page: its own (`:tcd`), else Neovim's global one.
+    /// What the explorer itself goes by; the rest of the window goes by `active`.
     pub fn current(&self) -> Option<&Path> {
-        self.tab.as_deref().or(self.main())
+        self.dir.as_deref().or(self.main())
     }
 
-    /// The folder of what was chosen last in the explorer (see `chosen`), else the current one:
-    /// the one Source Control shows.
-    pub fn chosen(&self) -> Option<&Path> {
-        let shown = |c: &&PathBuf| self.several() && self.sections.iter().any(|s| s.tree.root == **c);
-        self.chosen.as_ref().filter(shown).map(PathBuf::as_path).or(self.current())
+    /// The section of the active folder: the one chosen last (with several), else the current
+    /// tab's.
+    fn active_section(&self) -> Option<usize> {
+        let chosen = self.chosen.as_ref().filter(|_| self.several());
+        let chosen = chosen.and_then(|c| self.sections.iter().position(|s| s.tree.root == *c));
+        chosen.or_else(|| self.current().and_then(|c| self.section_for(c)))
     }
 
-    /// The current tab page has a folder of its own.
-    pub fn tab_has_folder(&self) -> bool {
-        self.tab.is_some()
+    /// The active folder: the one you are in, which the window title, new terminals and
+    /// agents, the dialogs, Problems, the pickers and git go by. The folder last chosen (a row
+    /// by hand, the shown file's folder), but where the current tab page is inside it, that
+    /// folder (a `:tcd` of a subfolder stays exact).
+    pub fn active(&self) -> Option<&Path> {
+        let root = self.active_section().map(|i| self.sections[i].tree.root.as_path());
+        match (self.current(), root) {
+            (Some(cur), Some(root)) if cur.starts_with(root) => Some(cur),
+            (_, Some(root)) => Some(root),
+            (cur, None) => cur,
+        }
+    }
+
+    /// The window has this folder: its own, or one added.
+    pub fn has_folder(&self, dir: &Path) -> bool {
+        self.main.as_deref() == Some(dir) || self.added.iter().any(|a| a == dir)
+    }
+
+    /// Make a folder of the window the active one, shown. (It was asked for by name.)
+    pub fn choose(&mut self, dir: &Path) {
+        let Some(i) = self.sections.iter().position(|s| s.tree.root == dir).or_else(|| self.section_for(dir)) else { return };
+        self.show_folder(dir);
+        self.chosen = Some(self.sections[i].tree.root.clone());
     }
 
     /// All the folders shown, and what each is called.
@@ -358,8 +387,7 @@ impl ExplorerView {
         self.sections.len() > 1
     }
 
-    /// The folders to show, each once: the main one, the added ones, and the tab pages' own
-    /// that aren't inside another (those are shown in place).
+    /// The folders to show, each once: the main one, then the added ones.
     fn wanted(&self) -> Vec<PathBuf> {
         let mut out: Vec<PathBuf> = Vec::new();
         for dir in self.main.iter().chain(&self.added) {
@@ -367,14 +395,19 @@ impl ExplorerView {
                 out.push(dir.clone());
             }
         }
-        let tabs: Vec<&PathBuf> = self.tabs.iter().chain(&self.tab).collect();
-        for &dir in &tabs {
-            let inside = |other: &PathBuf| dir.starts_with(other) && other != dir;
-            if !out.iter().any(|o| dir.starts_with(o)) && !tabs.iter().any(|t| inside(t)) {
-                out.push(dir.clone());
-            }
-        }
         out
+    }
+
+    /// A folder a tab page is in joins the window for good (unless a folder of it holds it).
+    fn join(&mut self, dir: &Path) {
+        if !self.main.iter().chain(&self.added).any(|f| dir.starts_with(f)) {
+            self.added.push(dir.to_path_buf());
+        }
+    }
+
+    /// A tab page is in `dir` or inside it.
+    fn tab_in(&self, dir: &Path) -> bool {
+        self.tabs.iter().chain(&self.dir).any(|t| t.starts_with(dir))
     }
 
     /// Make the sections the folders there are now: those that stay keep their trees, those
@@ -452,33 +485,40 @@ impl ExplorerView {
         section
     }
 
-    /// The current tab page's folder, as Neovim reports it: the tab's `own` (`:tcd`), else
-    /// the window's, which becomes the main folder. It is opened and scrolled to.
-    pub fn set_folder(&mut self, dir: PathBuf, own: bool, ctx: &egui::Context) {
+    /// The current tab page's directory and the window's own folder, as Neovim reports
+    /// them: `dir` is the tab's own (`own`, `:tcd`) or the global one. A directory that isn't
+    /// inside a folder of the window joins it. It is opened and scrolled to.
+    pub fn set_folder(&mut self, dir: PathBuf, own: bool, main: Option<PathBuf>, ctx: &egui::Context) {
         // Real paths, like Neovim's buffer names (symlinks resolved).
-        let dir = dir.canonicalize().unwrap_or(dir);
-        if !dir.is_dir() {
-            return;
-        }
+        let real = |d: PathBuf| d.canonicalize().unwrap_or(d);
+        self.main = main.map(real).filter(|m| m.is_dir());
+        let dir = real(dir);
         let before = self.current().map(Path::to_path_buf);
-        if own {
-            self.tab = Some(dir.clone());
+        // (Without a folder of its own, the window isn't on the global directory: the home folder.)
+        if dir.is_dir() && (own || self.main.is_some()) {
+            self.join(&dir);
+            (self.dir, self.own) = (Some(dir), own);
         } else {
-            self.tab = None;
-            self.main = Some(dir.clone());
+            (self.dir, self.own) = (None, false);
         }
         self.sync_sections(ctx);
-        if before.as_ref() != Some(&dir) {
+        let now = self.current().map(Path::to_path_buf);
+        if before != now {
             // Another tab page's: back to the folder of the file shown, if one is.
             let file = self.active.as_ref().and_then(|a| self.section_for(a));
             self.chosen = file.map(|i| self.sections[i].tree.root.clone());
-            self.show_folder(&dir);
+            if let Some(now) = now {
+                self.show_folder(&now);
+            }
         }
     }
 
-    /// The tab pages' own folders, in the tabs' order.
+    /// The tab pages' own folders, in the tabs' order. Each joins the window.
     pub fn set_tab_folders(&mut self, dirs: Vec<PathBuf>, ctx: &egui::Context) {
         self.tabs = dirs.into_iter().map(|d| d.canonicalize().unwrap_or(d)).filter(|d| d.is_dir()).collect();
+        for dir in self.tabs.clone() {
+            self.join(&dir);
+        }
         self.sync_sections(ctx);
     }
 
@@ -496,25 +536,21 @@ impl ExplorerView {
         Ok(())
     }
 
-    /// Take a folder out of the window. (While a tab page has it, it stays as that tab's.)
-    /// The next one takes the main folder's place, and is returned: Neovim is to go there.
-    pub fn remove_folder(&mut self, dir: &Path, ctx: &egui::Context) -> Result<Option<PathBuf>, String> {
+    /// Take an added folder out of the window. Not its own, and not one a tab page is in.
+    pub fn remove_folder(&mut self, dir: &Path, ctx: &egui::Context) -> Result<(), String> {
         let dir = dir.canonicalize().unwrap_or(dir.to_path_buf());
-        let main = self.main.as_ref() == Some(&dir);
-        if !main && !self.added.contains(&dir) {
+        if self.main.as_ref() == Some(&dir) {
+            return Err(format!("{} is the window's own folder", dir.display()));
+        }
+        if !self.added.contains(&dir) {
             return Err(format!("{} was not added to the window", dir.display()));
         }
-        let mut next = None;
-        if main {
-            next = self.wanted().into_iter().find(|d| *d != dir && d.is_dir());
-            if next.is_none() {
-                return Err(format!("{} is the window's only folder", dir.display()));
-            }
-            self.main = next.clone();
+        if self.tab_in(&dir) {
+            return Err(format!("{} is open in a tab: close the tab first", dir.display()));
         }
-        self.added.retain(|a| *a != dir && Some(a) != next.as_ref());
+        self.added.retain(|a| *a != dir);
         self.sync_sections(ctx);
-        Ok(next)
+        Ok(())
     }
 
     /// Open folder `dir` and scroll to it, or to the current file when that is in it.
@@ -583,22 +619,20 @@ impl ExplorerView {
         self.chosen = self.selected_in.clone();
     }
 
-    /// Neovim switched to another file: reveal and select it. Without a
-    /// folder yet (launched from `/`, e.g. from Finder), the file's git root
-    /// (or its folder) becomes the main one.
-    pub fn set_active(&mut self, path: PathBuf, ctx: &egui::Context) {
+    /// Neovim switched to another file: reveal and select it. With nothing shown yet (a window
+    /// with no folder of its own, e.g. opened on a file from Finder), the file's git root (or
+    /// its folder) is returned, for the explorer to show as an added folder.
+    pub fn set_active(&mut self, path: PathBuf) -> Option<PathBuf> {
         if self.sections.is_empty() {
-            if let Some(root) = workspace_root_for(&path) {
-                self.active = Some(path.clone());
-                self.set_folder(root, false, ctx);
-                return;
-            }
+            self.active = Some(path.clone());
+            return workspace_root_for(&path);
         }
         if self.active.as_ref() == Some(&path) {
-            return;
+            return None;
         }
         self.active = Some(path.clone());
         self.reveal(&path);
+        None
     }
 
     pub fn reveal(&mut self, path: &Path) {
@@ -629,11 +663,15 @@ impl ExplorerView {
         self.sections.iter().filter(|s| !s.open).map(|s| s.tree.root.clone()).collect()
     }
 
-    /// The folders as a session has them: exactly these added (those that are gone are
-    /// returned), expanded and closed.
+    /// The folders as a session has them: these added (those that are gone are returned, and
+    /// the tabs' folders that are open are kept), expanded and closed.
     pub fn restore(&mut self, added: Vec<PathBuf>, expanded: Vec<PathBuf>, closed: Vec<PathBuf>, ctx: &egui::Context) -> Vec<PathBuf> {
         let (added, gone) = added.into_iter().partition(|d| d.is_dir());
         self.added = added;
+        // (The tabs' folders are still the window's.)
+        for dir in self.tabs.iter().chain(&self.dir).cloned().collect::<Vec<_>>() {
+            self.join(&dir);
+        }
         // (For the sections made from here on.)
         self.restored = Default::default();
         self.sync_sections(ctx);
@@ -861,12 +899,12 @@ impl ExplorerView {
     }
 
     /// Folder for a new entry: the selected folder, else the selected
-    /// file's folder, else the current one.
+    /// file's folder, else the active one.
     fn target_dir(&self, at: Option<&Row>) -> Option<PathBuf> {
         match at {
             Some(r) if r.is_dir => Some(r.path.clone()),
             Some(r) => r.path.parent().map(Path::to_path_buf),
-            None => self.current().map(Path::to_path_buf),
+            None => self.active().map(Path::to_path_buf),
         }
     }
 
@@ -1026,8 +1064,8 @@ impl ExplorerView {
             ui.separator();
         }
         if let Some(path) = path {
-            if is_dir && row.is_some() && ui.button("Open as Root").clicked() {
-                actions.push(Action::SetRoot(path.clone()));
+            if is_dir && row.is_some() && ui.button("Open in New Window").clicked() {
+                actions.push(Action::OpenFolder(path.clone()));
             }
             if is_dir && row.is_some() && ui.button("Open in New Tab").clicked() {
                 actions.push(Action::OpenInNewTab(path.clone()));
@@ -1071,13 +1109,10 @@ impl ExplorerView {
         if ui.button("Add Folder to Window…").clicked() {
             actions.push(Action::PickAddFolder);
         }
-        if let Some(dir) = folder.clone().filter(|_| self.several()) {
-            if self.main.as_ref() == Some(&dir) || self.added.contains(&dir) {
-                if ui.button("Remove from Window").clicked() {
-                    actions.push(Action::RemoveFolder(dir));
-                }
-            } else if ui.button("Keep in Window").on_hover_text("It is here for a tab, and goes with it").clicked() {
-                actions.push(Action::AddFolder(dir));
+        // (The window's own folder stays.)
+        if let Some(dir) = folder.clone().filter(|d| self.several() && self.added.contains(d)) {
+            if ui.button("Remove from Window").clicked() {
+                actions.push(Action::RemoveFolder(dir));
             }
         }
         ui.separator();
@@ -1105,15 +1140,15 @@ impl ExplorerView {
         }
         ui.separator();
         if ui.button("Open Folder…").clicked() {
-            actions.push(Action::PickRoot);
+            actions.push(Action::PickFolder);
         }
         if ui.button("Open Folder in New Tab…").clicked() {
             actions.push(Action::PickTabRoot);
         }
-        // (It is the current tab's folder that changes.)
-        if let Some(parent) = folder.as_deref().filter(|f| self.current() == Some(*f)).and_then(Path::parent) {
+        // (Only a tab with a `:tcd` of its own goes up: the window's folder stays.)
+        if let Some(parent) = folder.as_deref().filter(|f| self.own && self.current() == Some(*f)).and_then(Path::parent) {
             if ui.button("Go to Parent Folder").clicked() {
-                actions.push(Action::SetRoot(parent.to_path_buf()));
+                actions.push(Action::ParentFolder(parent.to_path_buf()));
             }
         }
         actions.extend(self.bookmark_items(ui));
@@ -1137,7 +1172,7 @@ impl ExplorerView {
                     actions.extend(self.bookmarks.remove(&folder).err().map(Action::Error));
                     actions.push(Action::Note(format!("{} is gone; bookmark removed", folder.display())));
                 } else {
-                    actions.push(Action::SetRoot(folder));
+                    actions.push(Action::OpenFolder(folder));
                 }
             }
         }
@@ -1342,8 +1377,8 @@ impl ExplorerView {
         });
         let scroll_to = std::mem::take(&mut self.scroll_to_selected);
         let scroll_to_folder = self.scroll_to_folder.take();
-        // The current tab page's folder is marked when there is another it could be.
-        let current = self.current().filter(|c| several || *c != first).map(Path::to_path_buf);
+        // The active folder is marked when there is another it could be.
+        let active_section = self.active_section().filter(|_| several);
         let selected_section = self.selected_section();
         #[cfg(test)]
         {
@@ -1412,7 +1447,7 @@ impl ExplorerView {
                 if drop_here {
                     p.rect_stroke(rect.shrink(0.5), 0.0, Stroke::new(crate::style::HAIRLINE, colors.accent), egui::StrokeKind::Inside);
                 }
-                let is_current = current.as_ref() == Some(&row.path);
+                let is_current = line.title && active_section == Some(line.section);
                 if is_current {
                     let bar = Rect::from_min_size(rect.min, Vec2::new(2.0, rect.height()));
                     p.rect_filled(bar, 0.0, colors.accent);
@@ -1935,6 +1970,24 @@ fn copy_paths(paths: &[PathBuf], dir: &Path) -> (Option<PathBuf>, Vec<String>) {
 mod tests {
     use super::*;
 
+    impl ExplorerView {
+        /// As Neovim reports a window on `dir`.
+        fn go_main(&mut self, dir: PathBuf, ctx: &egui::Context) {
+            self.set_folder(dir.clone(), false, Some(dir), ctx);
+        }
+
+        /// As it reports the current tab page's own folder, the window's staying.
+        fn go_tab(&mut self, dir: PathBuf, ctx: &egui::Context) {
+            let main = self.main.clone();
+            self.set_folder(dir, true, main, ctx);
+        }
+
+        /// The title lines' section numbers that have the active stripe.
+        fn stripes(&self) -> Vec<usize> {
+            self.active_section().filter(|_| self.several()).into_iter().collect()
+        }
+    }
+
     #[test]
     fn roots() {
         assert_eq!(initial_root(Path::new("/")), None);
@@ -1970,17 +2023,17 @@ mod tests {
         let ctx = egui::Context::default();
         let (a, b) = (folder("a", &["src/deep", "docs"]), folder("b", &["lib"]));
         let mut v = ExplorerView::new(true, true, 13.0);
-        v.set_folder(a.clone(), false, &ctx);
+        v.go_main(a.clone(), &ctx);
         v.sections[0].tree.set_expanded(&a.join("src"), true);
         v.sections[0].tree.set_expanded(&a.join("src/deep"), true);
         v.selected = Some(a.join("src"));
-        v.set_folder(b.clone(), false, &ctx);
+        v.go_main(b.clone(), &ctx);
         assert_eq!(v.main(), Some(b.as_path()));
         assert!(v.expanded_dirs().is_empty() && v.selected.is_none());
         v.sections[0].tree.set_expanded(&b.join("lib"), true);
         // The folder changed while it was away: the open folders are read again.
         std::fs::create_dir_all(a.join("src/new")).unwrap();
-        v.set_folder(a.clone(), false, &ctx);
+        v.go_main(a.clone(), &ctx);
         assert_eq!(v.expanded_dirs(), [a.join("src"), a.join("src/deep")]);
         assert_eq!(v.selected, Some(a.join("src")));
         assert!(v
@@ -1996,7 +2049,7 @@ mod tests {
             .changed
             .recv_timeout(std::time::Duration::from_secs(5))
             .is_ok());
-        v.set_folder(b.clone(), false, &ctx);
+        v.go_main(b.clone(), &ctx);
         assert_eq!(v.expanded_dirs(), [b.join("lib")]);
         for d in [a, b] {
             let _ = std::fs::remove_dir_all(d);
@@ -2011,14 +2064,14 @@ mod tests {
             .collect();
         let mut v = ExplorerView::new(true, true, 13.0);
         for d in &dirs {
-            v.set_folder(d.clone(), false, &ctx);
+            v.go_main(d.clone(), &ctx);
             v.sections[0].tree.set_expanded(&d.join("x"), true);
         }
         assert_eq!(v.cache.len(), KEEP_TREES);
         // The oldest is gone (comes back closed), a recent one kept its open folder.
-        v.set_folder(dirs[0].clone(), false, &ctx);
+        v.go_main(dirs[0].clone(), &ctx);
         assert!(v.expanded_dirs().is_empty());
-        v.set_folder(dirs[dirs.len() - 2].clone(), false, &ctx);
+        v.go_main(dirs[dirs.len() - 2].clone(), &ctx);
         assert_eq!(v.expanded_dirs(), [dirs[dirs.len() - 2].join("x")]);
         for d in dirs {
             let _ = std::fs::remove_dir_all(d);
@@ -2037,12 +2090,12 @@ mod tests {
     }
 
     #[test]
-    fn folders_are_sections_the_main_one_the_added_then_the_tabs() {
+    fn folders_are_sections_the_main_one_then_the_added() {
         let ctx = egui::Context::default();
         let w = folder("sections", &["one/src", "two/lib", "three/doc", "four"]);
         let dir = |d: &str| w.join(d);
         let mut v = ExplorerView::new(true, true, 13.0);
-        v.set_folder(dir("one"), false, &ctx);
+        v.go_main(dir("one"), &ctx);
         // One folder: no titles.
         assert_eq!(drawn(&v), ["src"]);
         v.add_folder(&dir("two"), &ctx).unwrap();
@@ -2053,73 +2106,88 @@ mod tests {
         v.add_folder(&dir("one"), &ctx).unwrap();
         assert!(v.add_folder(&dir("nowhere"), &ctx).is_err());
         assert_eq!(v.added(), [dir("two")]);
-        // A tab goes to a folder of its own: a section more, the others as they were.
-        v.set_folder(dir("three"), true, &ctx);
-        v.set_tab_folders(vec![dir("three")], &ctx);
-        assert_eq!(drawn(&v), ["[one]", "src", "[two]", "lib", "[three]", "doc"]);
-        assert_eq!((v.main(), v.current()), (Some(dir("one").as_path()), Some(dir("three").as_path())));
-        assert_eq!(v.scroll_to_folder, Some(dir("three")));
-        // Two tabs in it: once. One in a folder inside another: shown there, opened.
-        v.set_tab_folders(vec![dir("three"), dir("three"), dir("one/src")], &ctx);
-        assert_eq!(v.folders().len(), 3);
-        v.set_folder(dir("one/src"), true, &ctx);
+        // One folder inside another's: shown there, not a section of its own.
+        v.go_tab(dir("one/src"), &ctx);
+        v.set_tab_folders(vec![dir("one/src")], &ctx);
+        assert_eq!((v.folders().len(), v.added()), (2, [dir("two")].as_slice()));
         assert_eq!(v.current(), Some(dir("one/src").as_path()));
         assert_eq!(v.expanded_dirs(), [dir("one/src")]);
-        // Back in the first tab: nothing goes while the others are there.
-        v.set_folder(dir("one"), false, &ctx);
-        assert_eq!(v.folders().len(), 3);
-        // `:tcd` elsewhere takes its section's place; the tabs closed take theirs along. The
-        // added one stays until it is removed.
-        v.set_tab_folders(vec![dir("four")], &ctx);
-        assert_eq!(drawn(&v), ["[one]", "src", "[two]", "lib", "[four]"]);
-        v.set_tab_folders(vec![], &ctx);
-        assert_eq!(drawn(&v), ["[one]", "src", "[two]", "lib"]);
-        assert!(v.remove_folder(&dir("four"), &ctx).is_err());
-        // Removed while a tab has it: it stays for the tab.
-        v.set_tab_folders(vec![dir("two")], &ctx);
-        assert_eq!(v.remove_folder(&dir("two"), &ctx), Ok(None));
-        assert_eq!(drawn(&v), ["[one]", "src", "[two]", "lib"]);
-        v.set_tab_folders(vec![], &ctx);
-        assert_eq!(drawn(&v), ["src"]);
         let _ = std::fs::remove_dir_all(w);
     }
 
     #[test]
-    fn the_main_folder_removed_the_next_one_takes_its_place() {
+    fn a_folder_a_tab_is_in_joins_the_window_and_stays_when_the_tab_goes() {
         let ctx = egui::Context::default();
-        let w = folder("main-removed", &["one/src", "two/lib", "three/doc"]);
+        let w = folder("joins", &["one/src", "two/lib", "three/doc", "four"]);
         let dir = |d: &str| w.join(d);
         let mut v = ExplorerView::new(true, true, 13.0);
-        v.set_folder(dir("one"), false, &ctx);
-        // The only one stays.
-        assert!(v.remove_folder(&dir("one"), &ctx).unwrap_err().contains("only folder"));
+        v.go_main(dir("one"), &ctx);
+        // A tab goes to a folder of its own: added, the others as they were.
+        v.go_tab(dir("three"), &ctx);
+        v.set_tab_folders(vec![dir("three")], &ctx);
+        assert_eq!(drawn(&v), ["[one]", "src", "[three]", "doc"]);
+        assert_eq!((v.added(), v.current()), ([dir("three")].as_slice(), Some(dir("three").as_path())));
+        assert_eq!(v.scroll_to_folder, Some(dir("three")));
+        // Two tabs in it: once. Another in a folder of its own: after it.
+        v.set_tab_folders(vec![dir("three"), dir("three"), dir("two")], &ctx);
+        assert_eq!(v.added(), [dir("three"), dir("two")]);
+        // The tabs gone: the folders are still the window's.
+        v.go_main(dir("one"), &ctx);
+        v.set_tab_folders(vec![], &ctx);
+        assert_eq!(drawn(&v), ["[one]", "src", "[three]", "doc", "[two]", "lib"]);
+        // A `:cd` elsewhere (a tab without its own): the window's folder stays, and the new
+        // directory joins.
+        v.set_folder(dir("four"), false, Some(dir("one")), &ctx);
+        assert_eq!((v.main(), v.current()), (Some(dir("one").as_path()), Some(dir("four").as_path())));
+        assert_eq!(v.added(), [dir("three"), dir("two"), dir("four")]);
+        // Inside a folder of the window: no section of its own.
+        v.set_folder(dir("one/src"), false, Some(dir("one")), &ctx);
+        assert_eq!(v.added().len(), 3);
+        let _ = std::fs::remove_dir_all(w);
+    }
+
+    #[test]
+    fn a_window_without_its_own_folder_shows_what_its_tabs_are_in_only() {
+        let ctx = egui::Context::default();
+        let w = folder("homeless", &["one/src", "two"]);
+        let mut v = ExplorerView::new(true, true, 13.0);
+        // On the home folder (Neovim: no window folder yet): nothing to show.
+        v.set_folder(w.clone(), false, None, &ctx);
+        assert!(v.main().is_none() && v.current().is_none() && v.folders().is_empty());
+        v.set_folder(w.join("one"), true, None, &ctx);
+        assert_eq!(drawn(&v), ["src"]);
+        // It gets one: that one first.
+        v.set_folder(w.join("two"), false, Some(w.join("two")), &ctx);
+        assert_eq!((v.main(), v.added()), (Some(w.join("two").as_path()), [w.join("one")].as_slice()));
+        let _ = std::fs::remove_dir_all(w);
+    }
+
+    #[test]
+    fn the_windows_own_folder_cant_be_removed_nor_one_a_tab_is_in() {
+        let ctx = egui::Context::default();
+        let w = folder("removed", &["one/src", "two/lib", "three/doc"]);
+        let dir = |d: &str| w.join(d);
+        let mut v = ExplorerView::new(true, true, 13.0);
+        v.go_main(dir("one"), &ctx);
+        let err = v.remove_folder(&dir("one"), &ctx).unwrap_err();
+        assert_eq!(err, format!("{} is the window's own folder", dir("one").display()));
+        // Not added: no.
+        assert!(v.remove_folder(&dir("two"), &ctx).unwrap_err().contains("not added"));
         v.add_folder(&dir("two"), &ctx).unwrap();
         v.add_folder(&dir("three"), &ctx).unwrap();
-        assert_eq!(v.remove_folder(&dir("one"), &ctx), Ok(Some(dir("two"))));
-        assert_eq!(drawn(&v), ["[two]", "lib", "[three]", "doc"]);
-        assert_eq!((v.main(), v.current()), (Some(dir("two").as_path()), Some(dir("two").as_path())));
-        assert_eq!(v.added(), [dir("three")]);
-        // A tab in a folder of its own stays there; one that has the removed folder keeps it.
-        v.set_tab_folders(vec![dir("two")], &ctx);
-        v.set_folder(dir("two"), true, &ctx);
-        assert_eq!(v.remove_folder(&dir("two"), &ctx), Ok(Some(dir("three"))));
-        assert_eq!(drawn(&v), ["[three]", "doc", "[two]", "lib"]);
-        assert_eq!((v.main(), v.current()), (Some(dir("three").as_path()), Some(dir("two").as_path())));
-        // With only a tab's folder left beside it, that one is next.
-        assert_eq!(v.remove_folder(&dir("three"), &ctx), Ok(Some(dir("two"))));
-        assert_eq!((drawn(&v), v.main()), (vec!["lib".to_owned()], Some(dir("two").as_path())));
-        // Added first and gone to since: out altogether. A folder no longer on disk isn't next.
+        // A tab in it (its own folder, or in a folder inside it), or the current one's.
+        v.set_tab_folders(vec![dir("two/lib")], &ctx);
+        let err = v.remove_folder(&dir("two"), &ctx).unwrap_err();
+        assert_eq!(err, format!("{} is open in a tab: close the tab first", dir("two").display()));
+        v.go_tab(dir("three"), &ctx);
+        assert!(v.remove_folder(&dir("three"), &ctx).unwrap_err().contains("close the tab first"));
+        assert_eq!(drawn(&v), ["[one]", "src", "[two]", "lib", "[three]", "doc"]);
+        // The tabs elsewhere: they can go.
         v.set_tab_folders(vec![], &ctx);
-        v.set_folder(dir("one"), false, &ctx);
-        for d in ["two", "three"] {
-            v.add_folder(&dir(d), &ctx).unwrap();
-        }
-        v.set_folder(dir("three"), false, &ctx);
-        std::fs::remove_dir_all(dir("two")).unwrap();
-        assert!(v.remove_folder(&dir("three"), &ctx).is_err());
-        v.add_folder(&dir("one"), &ctx).unwrap();
-        assert_eq!(v.remove_folder(&dir("three"), &ctx), Ok(Some(dir("one"))));
-        assert!(!v.added().contains(&dir("three")));
+        v.go_main(dir("one"), &ctx);
+        assert_eq!(v.remove_folder(&dir("two"), &ctx), Ok(()));
+        assert_eq!(v.remove_folder(&dir("three"), &ctx), Ok(()));
+        assert_eq!((drawn(&v), v.added().len()), (vec!["src".to_owned()], 0));
         let _ = std::fs::remove_dir_all(w);
     }
 
@@ -2130,11 +2198,11 @@ mod tests {
         std::fs::write(w.join("one/a.rs"), "").unwrap();
         std::fs::write(w.join("one/b.rs"), "").unwrap();
         let mut v = ExplorerView::new(true, true, 13.0);
-        v.set_folder(w.join("one"), false, &ctx);
+        v.go_main(w.join("one"), &ctx);
         v.add_folder(&w, &ctx).unwrap();
         v.sections[1].tree.set_expanded(&w.join("one"), true);
         // The file is in both; it is shown in the current tab's, the main one.
-        v.set_active(w.join("one/a.rs"), &ctx);
+        v.set_active(w.join("one/a.rs"));
         let name = w.file_name().unwrap().to_string_lossy();
         let outer = format!("[{name}]");
         assert_eq!(drawn(&v), ["[one]", "src", "a.rs *", "b.rs", outer.as_str(), "one", "  src", "  a.rs", "  b.rs"]);
@@ -2151,7 +2219,7 @@ mod tests {
         let ctx = egui::Context::default();
         let w = folder("titles", &["one/src", "two/lib"]);
         let mut v = ExplorerView::new(true, true, 13.0);
-        v.set_folder(w.join("one"), false, &ctx);
+        v.go_main(w.join("one"), &ctx);
         v.add_folder(&w.join("two"), &ctx).unwrap();
         let press = |v: &mut ExplorerView, keys: &[Key]| keys.iter().for_each(|&k| assert_eq!(v.key(k, Modifiers::NONE), None, "{k:?}"));
         press(&mut v, &[Key::J, Key::J, Key::J]);
@@ -2173,7 +2241,7 @@ mod tests {
         assert_eq!(drawn(&v), ["[one]", "src", "[two] *", "lib"]);
         // The file edited opens a closed section it is in.
         press(&mut v, &[Key::Enter]);
-        v.set_active(w.join("two/lib/x.rs"), &ctx);
+        v.set_active(w.join("two/lib/x.rs"));
         assert!(v.closed_folders().is_empty());
         let _ = std::fs::remove_dir_all(w);
     }
@@ -2184,7 +2252,7 @@ mod tests {
         let w = folder("restore", &["one/src", "two/lib", "three/doc/deep"]);
         let dir = |d: &str| w.join(d);
         let mut v = ExplorerView::new(true, true, 13.0);
-        v.set_folder(dir("one"), false, &ctx);
+        v.go_main(dir("one"), &ctx);
         let gone = v.restore(
             vec![dir("two"), dir("gone")],
             vec![dir("one/src"), dir("three/doc")],
@@ -2207,7 +2275,7 @@ mod tests {
         let ctx = egui::Context::default();
         let w = folder("watched", &["one", "two"]);
         let mut v = ExplorerView::new(true, true, 13.0);
-        v.set_folder(w.join("one"), false, &ctx);
+        v.go_main(w.join("one"), &ctx);
         v.add_folder(&w.join("two"), &ctx).unwrap();
         std::fs::write(w.join("one/a"), "").unwrap();
         std::fs::write(w.join("two/b"), "").unwrap();
@@ -2611,8 +2679,7 @@ mod tests {
         h.run();
         assert_eq!(h.state().view.selected_row, Rect::NOTHING);
         let file = h.state().dir.join("project/file_39.rs");
-        let ctx = h.ctx.clone();
-        h.state_mut().view.set_active(file, &ctx);
+        h.state_mut().view.set_active(file);
         h.run();
         h.run();
         let row = h.state().view.selected_row;
@@ -2652,11 +2719,11 @@ mod tests {
         std::fs::write(s.dir.join("tests/run.sh"), "").unwrap();
         // (As Neovim reports them.)
         let dir = s.dir.canonicalize().unwrap();
-        s.view.set_folder(dir.join("project"), false, &ctx);
+        s.view.go_main(dir.join("project"), &ctx);
         s.view.add_folder(&dir.join("library"), &ctx).unwrap();
         s.view.set_tab_folders(vec![dir.join("tests")], &ctx);
-        s.view.set_folder(dir.join("tests"), true, &ctx);
-        s.view.set_active(dir.join("tests/run.sh"), &ctx);
+        s.view.go_tab(dir.join("tests"), &ctx);
+        s.view.set_active(dir.join("tests/run.sh"));
         s.view.outline_enabled = false;
         h.run();
         h
@@ -2674,7 +2741,7 @@ mod tests {
     }
 
     #[test]
-    fn source_control_goes_by_the_folder_chosen_last() {
+    fn the_active_folder_is_the_one_chosen_last_else_the_current_ones() {
         let ctx = egui::Context::default();
         let w = folder("chosen", &["one/src", "two/lib", "three"]);
         let dir = |d: &str| w.join(d).canonicalize().unwrap();
@@ -2682,41 +2749,84 @@ mod tests {
             std::fs::write(w.join(f), "").unwrap();
         }
         let mut v = ExplorerView::new(true, true, 13.0);
-        v.set_folder(dir("one"), false, &ctx);
-        assert_eq!(v.chosen(), Some(dir("one").as_path()));
+        assert_eq!(v.active(), None);
+        v.go_main(dir("one"), &ctx);
+        // One folder: the current one.
+        assert_eq!(v.active(), Some(dir("one").as_path()));
         v.add_folder(&dir("two"), &ctx).unwrap();
-        // A file of another folder becomes the current one.
-        v.set_active(dir("two").join("b.rs"), &ctx);
-        assert_eq!(v.chosen(), Some(dir("two").as_path()));
+        // A file of another folder becomes the active one.
+        v.set_active(dir("two").join("b.rs"));
+        assert_eq!(v.active(), Some(dir("two").as_path()));
         // A row chosen by hand (here, the title of the first).
         let title = v.lines().into_iter().find(|l| l.title && l.row.path == dir("one")).unwrap();
         v.select_line(&title);
-        assert_eq!(v.chosen(), Some(dir("one").as_path()));
+        assert_eq!(v.active(), Some(dir("one").as_path()));
         let lib = v.lines().into_iter().find(|l| l.row.path == dir("two").join("lib")).unwrap();
         v.select_line(&lib);
-        assert_eq!(v.chosen(), Some(dir("two").as_path()));
-        // Another tab page in a folder of its own, its file there.
+        assert_eq!(v.active(), Some(dir("two").as_path()));
+        // Another tab page in a folder of its own (it joined), its file there.
         v.set_tab_folders(vec![dir("three")], &ctx);
-        v.set_folder(dir("three"), true, &ctx);
-        v.set_active(dir("three").join("c.rs"), &ctx);
-        assert_eq!(v.chosen(), Some(dir("three").as_path()));
+        v.go_tab(dir("three"), &ctx);
+        v.set_active(dir("three").join("c.rs"));
+        assert_eq!(v.active(), Some(dir("three").as_path()));
         v.select_line(&lib);
-        assert_eq!(v.chosen(), Some(dir("two").as_path()));
+        assert_eq!(v.active(), Some(dir("two").as_path()));
         // Back in the first tab page, showing a file of the first folder.
-        v.set_active(dir("one").join("a.rs"), &ctx);
-        v.set_folder(dir("one"), false, &ctx);
-        assert_eq!(v.chosen(), Some(dir("one").as_path()));
+        v.set_active(dir("one").join("a.rs"));
+        v.go_main(dir("one"), &ctx);
+        assert_eq!(v.active(), Some(dir("one").as_path()));
         // A file not in any folder: the current one.
-        v.set_active(PathBuf::from("/nowhere/x.rs"), &ctx);
-        v.set_folder(dir("three"), true, &ctx);
-        assert_eq!(v.chosen(), Some(dir("three").as_path()));
+        v.set_active(PathBuf::from("/nowhere/x.rs"));
+        v.go_tab(dir("three"), &ctx);
+        assert_eq!(v.active(), Some(dir("three").as_path()));
         // A chosen folder taken out: the current one.
-        v.set_folder(dir("one"), false, &ctx);
+        v.go_main(dir("one"), &ctx);
         v.set_tab_folders(vec![], &ctx);
-        v.set_active(dir("two").join("b.rs"), &ctx);
-        assert_eq!(v.chosen(), Some(dir("two").as_path()));
+        v.set_active(dir("two").join("b.rs"));
+        assert_eq!(v.active(), Some(dir("two").as_path()));
         v.remove_folder(&dir("two"), &ctx).unwrap();
-        assert_eq!(v.chosen(), Some(dir("one").as_path()));
+        assert_eq!(v.active(), Some(dir("one").as_path()));
+        let _ = std::fs::remove_dir_all(w);
+    }
+
+    #[test]
+    fn a_tabs_subfolder_stays_exact_and_choosing_a_section_moves_the_active_folder() {
+        let ctx = egui::Context::default();
+        let w = folder("exact", &["one/src/deep", "two/lib"]);
+        let dir = |d: &str| w.join(d).canonicalize().unwrap();
+        let mut v = ExplorerView::new(true, true, 13.0);
+        v.go_main(dir("one"), &ctx);
+        v.add_folder(&dir("two"), &ctx).unwrap();
+        // The tab's `:tcd` is in the section it is in: itself.
+        v.go_tab(dir("one/src"), &ctx);
+        v.set_tab_folders(vec![dir("one/src")], &ctx);
+        assert_eq!(v.active(), Some(dir("one/src").as_path()));
+        // Another section chosen: that section's folder; the first again: the tab's.
+        v.choose(&dir("two"));
+        assert_eq!(v.active(), Some(dir("two").as_path()));
+        v.choose(&dir("one"));
+        assert_eq!(v.active(), Some(dir("one/src").as_path()));
+        // Another tab (the window's folder): the choice starts over.
+        v.choose(&dir("two"));
+        v.go_main(dir("one"), &ctx);
+        assert_eq!(v.active(), Some(dir("one").as_path()));
+        // A `:cd` into a folder of the section: exact too.
+        v.set_folder(dir("one/src/deep"), false, Some(dir("one")), &ctx);
+        assert_eq!(v.active(), Some(dir("one/src/deep").as_path()));
+        let _ = std::fs::remove_dir_all(w);
+    }
+
+    #[test]
+    fn the_active_section_has_a_stripe_only_with_several() {
+        let ctx = egui::Context::default();
+        let w = folder("stripe", &["one", "two"]);
+        let mut v = ExplorerView::new(true, true, 13.0);
+        v.go_main(w.join("one"), &ctx);
+        assert!(v.stripes().is_empty(), "one folder");
+        v.add_folder(&w.join("two"), &ctx).unwrap();
+        assert_eq!(v.stripes(), [0]);
+        v.choose(&w.join("two"));
+        assert_eq!(v.stripes(), [1]);
         let _ = std::fs::remove_dir_all(w);
     }
 
@@ -2739,7 +2849,7 @@ mod tests {
         // The only folder's title too.
         let ctx = h.ctx.clone();
         let view = &mut h.state_mut().view;
-        view.set_folder(dir.join("project"), false, &ctx);
+        view.go_main(dir.join("project"), &ctx);
         view.set_tab_folders(vec![], &ctx);
         view.remove_folder(&dir.join("library"), &ctx).unwrap();
         h.run();
@@ -2756,31 +2866,74 @@ mod tests {
         click(&mut h, line(0.0));
         let dir = h.state().dir.canonicalize().unwrap();
         assert_eq!(h.state().view.closed_folders(), [dir.join("project")]);
-        // (The main one can go too: there are others.) library, its folder and file, then tests.
-        for (at, shown, hidden, action) in [
-            (0.0, "Remove from Window", "Keep in Window", Action::RemoveFolder(dir.join("project"))),
-            (1.0, "Remove from Window", "Keep in Window", Action::RemoveFolder(dir.join("library"))),
-            (4.0, "Keep in Window", "Remove from Window", Action::AddFolder(dir.join("tests"))),
-        ] {
+        // project (the window's own: nothing to remove), then library, its folder and file, then tests
+        // (added for its tab).
+        for (at, action) in [(0.0, None), (1.0, Some(Action::RemoveFolder(dir.join("library")))), (4.0, Some(Action::RemoveFolder(dir.join("tests"))))] {
             mouse(&mut h, line(at), egui::PointerButton::Secondary);
             h.run();
-            assert!(h.query_by_label(hidden).is_none());
+            assert!(h.query_by_label("Keep in Window").is_none());
             h.state_mut().actions.clear();
-            h.get_by_label(shown).click();
+            match action {
+                None => assert!(h.query_by_label("Remove from Window").is_none()),
+                Some(action) => {
+                    h.get_by_label("Remove from Window").click();
+                    h.run();
+                    assert_eq!(h.state().actions, [action]);
+                }
+            }
+            // (The one without an item for it is still open.)
+            h.key_press(Key::Escape);
             h.run();
-            assert_eq!(h.state().actions, [action]);
         }
-        // The only folder is not to take out.
+        // The only folder: no title, no removing.
         let ctx = h.ctx.clone();
         let view = &mut h.state_mut().view;
-        view.set_folder(dir.join("project"), false, &ctx);
+        view.go_main(dir.join("project"), &ctx);
         view.set_tab_folders(vec![], &ctx);
         view.remove_folder(&dir.join("library"), &ctx).unwrap();
+        view.remove_folder(&dir.join("tests"), &ctx).unwrap();
         h.run();
         mouse(&mut h, line(0.0), egui::PointerButton::Secondary);
         h.run();
-        assert!(h.query_by_label("Remove from Window").is_none() && h.query_by_label("Keep in Window").is_none());
+        assert!(h.query_by_label("Remove from Window").is_none());
         assert!(h.query_by_label("Add Folder to Window…").is_some());
+    }
+
+    #[test]
+    fn go_to_parent_folder_is_for_a_tab_with_its_own_folder_only() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = pane("dark", 400.0, 700.0, 2);
+        h.run();
+        let root = h.state().view.main().unwrap().to_path_buf();
+        open_menu(&mut h);
+        assert!(h.query_by_label("Go to Parent Folder").is_none(), "the window's folder stays");
+        h.key_press(Key::Escape);
+        h.run();
+        let ctx = h.ctx.clone();
+        h.state_mut().view.go_tab(root.clone(), &ctx);
+        h.run();
+        open_menu(&mut h);
+        h.get_by_label("Go to Parent Folder").click();
+        h.run();
+        h.run();
+        assert_eq!(std::mem::take(&mut h.state_mut().actions), vec![Action::ParentFolder(root.canonicalize().unwrap().parent().unwrap().to_path_buf())]);
+    }
+
+    #[test]
+    fn a_folder_rows_menu_opens_it_in_a_new_window() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = pane("dark", 400.0, 420.0, 2);
+        h.run();
+        let src = h.state().view.main().unwrap().join("src");
+        let row_h = crate::side_bar::row_height(13.0);
+        mouse(&mut h, Pos2::new(100.0, row_h * 3.2), egui::PointerButton::Secondary);
+        h.run();
+        h.run();
+        assert!(h.query_by_label("Open as Root").is_none());
+        h.get_by_label("Open in New Window").click();
+        h.run();
+        h.run();
+        assert_eq!(std::mem::take(&mut h.state_mut().actions), vec![Action::OpenFolder(src)]);
     }
 
     #[test]
@@ -2951,7 +3104,7 @@ mod tests {
         h.get_by_label_contains("other").click();
         h.run();
         h.run();
-        assert_eq!(std::mem::take(&mut h.state_mut().actions), vec![Action::SetRoot(other.clone())]);
+        assert_eq!(std::mem::take(&mut h.state_mut().actions), vec![Action::OpenFolder(other.clone())]);
 
         // A folder that is gone: removed when clicked, with a note.
         open_menu(&mut h);

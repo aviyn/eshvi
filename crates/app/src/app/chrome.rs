@@ -201,7 +201,7 @@ impl VimApp {
         }
         let name = |p: &std::path::Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
         let file = self.active_file.as_deref().and_then(name);
-        let project = self.explorer.current().and_then(name);
+        let project = self.explorer.active().and_then(name);
         match (file, project) {
             (Some(f), Some(p)) => format!("{f} — {p}"),
             (Some(f), None) => f,

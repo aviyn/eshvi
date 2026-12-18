@@ -109,7 +109,7 @@ impl VimApp {
         if self.dialog.is_some() {
             return;
         }
-        let root = self.explorer.current().map(std::path::Path::to_path_buf);
+        let root = self.explorer.active().map(std::path::Path::to_path_buf);
         let dir = match purpose {
             Purpose::OpenFolder | Purpose::TabFolder => root,
             // (The folders beside it.)
@@ -129,7 +129,7 @@ impl VimApp {
         let (Some(dialog), Some(path)) = (self.dialog.take(), answer) else { return };
         match dialog.purpose {
             Purpose::OpenFile => self.bridge.send(UiCommand::OpenFile { path, split: false }),
-            Purpose::OpenFolder => self.explorer_action(ctx, explorer_view::Action::SetRoot(path)),
+            Purpose::OpenFolder => self.open_folder(ctx, path, None),
             Purpose::TabFolder => self.bridge.send(UiCommand::TabFolder(path)),
             Purpose::AddFolder => {
                 self.explorer_action(ctx, explorer_view::Action::AddFolder(path));
@@ -141,14 +141,63 @@ impl VimApp {
             Purpose::SaveAs => {
                 self.bridge.send(UiCommand::Lua { code: "return Eshvi.save_as(...)".into(), args: vec![RpcValue::from(path.to_string_lossy().as_ref())] });
             }
-            Purpose::NewWindow => {
-                let pos = crate::open_windows::beside(ctx);
-                let request = crate::open_windows::Request { size: crate::open_windows::SIZE, pos, fullscreen: false, ..self.request.clone() };
-                if let Err(e) = self.seat.open(request.on_folder(path)) {
+            Purpose::NewWindow => self.open_folder(ctx, path, None),
+        }
+    }
+
+    /// Open a folder, as every way of asking for one does (menus, bookmarks, `eshvi <folder>`):
+    /// the window that has it comes forward (this one shows it); else this window takes it,
+    /// if it has no folder of its own yet; else a new window. `session`: a named session of
+    /// the folder to load there.
+    pub(super) fn open_folder(&mut self, ctx: &egui::Context, path: std::path::PathBuf, session: Option<String>) {
+        let path = path.canonicalize().unwrap_or(path);
+        if !path.is_dir() {
+            self.editor.push_message("emsg", &format!("Not a folder: {}", path.display()));
+            return;
+        }
+        let pos = crate::open_windows::beside(ctx);
+        let request = crate::open_windows::Request { size: crate::open_windows::SIZE, pos, fullscreen: false, ..self.request.clone() };
+        let mut request = request.on_folder(path.clone());
+        if let Some(name) = &session {
+            request = request.with_session(name);
+        }
+        // (A named session is its window's own folder's: one where it is only added would hand
+        // it back, as Neovim's `load` does for another folder's session.)
+        let here = self.explorer_enabled && if session.is_some() { self.explorer.main() == Some(path.as_path()) } else { self.explorer.has_folder(&path) };
+        let elsewhere = !here && self.seat.show_elsewhere(&request);
+        // (Without the explorer the window can't tell its folder: a window of its own.)
+        let has_main = !self.explorer_enabled || self.explorer.main().is_some();
+        match where_to_open(here, elsewhere, has_main) {
+            Where::Here => {
+                self.show_folder_here(&path);
+                if let Some(name) = session {
+                    self.load_session(name);
+                }
+            }
+            Where::Elsewhere => {}
+            Where::InPlace => {
+                self.bridge.send(UiCommand::WindowFolder(path));
+                if let Some(name) = session {
+                    self.load_session(name);
+                }
+            }
+            Where::New => {
+                if let Err(e) = self.seat.open(request) {
                     self.editor.push_message("emsg", &e);
                 }
             }
         }
+    }
+
+    /// Show a folder of this window in the explorer, and make it the active one.
+    pub(super) fn show_folder_here(&mut self, path: &std::path::Path) {
+        self.explorer.choose(path);
+        (self.explorer.visible, self.side) = (true, SideView::Explorer);
+    }
+
+    /// Load a named session in place (it asks about unsaved buffers).
+    pub(super) fn load_session(&mut self, name: String) {
+        self.bridge.send(UiCommand::Lua { code: "return Eshvi.session.load(...)".into(), args: vec![RpcValue::from(name.as_str())] });
     }
 
     pub(super) fn explorer_action(&mut self, ctx: &egui::Context, action: explorer_view::Action) {
@@ -163,13 +212,10 @@ impl VimApp {
                 self.set_focus(Focus::Editor);
             }
             Action::FocusEditor => self.set_focus(Focus::Editor),
-            Action::SetRoot(path) => {
-                // (The tab's or the window's, as `Cd` decides: `file_ops.lua`.)
-                let own = self.explorer.tab_has_folder() || self.editor.tabs.len() > 1;
-                self.explorer.set_folder(path.clone(), own, ctx);
-                self.bridge.send(UiCommand::Cd(path));
-            }
-            Action::PickRoot => self.ask_path(ctx, Purpose::OpenFolder),
+            Action::OpenFolder(path) => self.open_folder(ctx, path, None),
+            Action::PickFolder => self.ask_path(ctx, Purpose::OpenFolder),
+            // (The current tab's `:tcd`; the explorer follows when Neovim reports it.)
+            Action::ParentFolder(path) => self.bridge.send(UiCommand::Cd(path)),
             // (The explorer follows the new tab's directory when Neovim reports it.)
             Action::OpenInNewTab(path) => self.bridge.send(UiCommand::TabFolder(path)),
             Action::PickTabRoot => self.ask_path(ctx, Purpose::TabFolder),
@@ -200,18 +246,13 @@ impl VimApp {
     pub(super) fn change_folder(&mut self, ctx: &egui::Context, op: &str, path: std::path::PathBuf) {
         let done = match op {
             _ if !self.explorer_enabled => Err("the explorer is off ([explorer] enabled)".to_owned()),
-            // (No folder to add it to: it is the one.)
+            // (No folder of its own yet: it is the one.)
             "add" if self.explorer.main().is_none() && path.is_dir() => {
-                self.explorer_action(ctx, explorer_view::Action::SetRoot(path));
+                self.bridge.send(UiCommand::WindowFolder(path));
                 Ok(())
             }
             "add" => self.explorer.add_folder(&path, ctx),
-            // (The main one: Neovim goes to the one that takes its place.)
-            _ => self.explorer.remove_folder(&path, ctx).map(|next| {
-                if let Some(main) = next {
-                    self.bridge.send(UiCommand::MainFolder(main));
-                }
-            }),
+            _ => self.explorer.remove_folder(&path, ctx),
         };
         if let Err(e) = done {
             self.editor.push_message("emsg", &e);
@@ -492,4 +533,42 @@ pub(super) struct OpenPopup {
     pub(super) pos: Pos2,
     /// Where it is (last drawn): presses there are its.
     pub(super) rect: Option<Rect>,
+}
+
+/// Where `open_folder` opens a folder.
+#[derive(Debug, PartialEq)]
+enum Where {
+    /// This window has it.
+    Here,
+    /// Another window has it, and came forward.
+    Elsewhere,
+    /// This window has no folder of its own yet: it takes it.
+    InPlace,
+    /// A new window.
+    New,
+}
+
+fn where_to_open(here: bool, elsewhere: bool, has_main: bool) -> Where {
+    match (here, elsewhere, has_main) {
+        (true, ..) => Where::Here,
+        (_, true, _) => Where::Elsewhere,
+        (_, _, false) => Where::InPlace,
+        _ => Where::New,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_opens_where_it_is_already_else_in_a_window_without_one_else_in_a_new_one() {
+        assert_eq!(where_to_open(true, false, true), Where::Here);
+        // (This window has it: no other is asked.)
+        assert_eq!(where_to_open(true, true, false), Where::Here);
+        assert_eq!(where_to_open(false, true, true), Where::Elsewhere);
+        assert_eq!(where_to_open(false, true, false), Where::Elsewhere, "another's first, also for a window with no folder");
+        assert_eq!(where_to_open(false, false, false), Where::InPlace);
+        assert_eq!(where_to_open(false, false, true), Where::New);
+    }
 }

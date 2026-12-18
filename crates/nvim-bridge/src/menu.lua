@@ -489,8 +489,8 @@ local function update_sessions()
     items = { { 'No Sessions' } }
   end
   local disabled = { [1] = #names == 0 }
-  local opened = set_items('File.Open\\ Session', '10.95', items, 'menu_open_session', disabled)
-  local deleted = set_items('File.Delete\\ Session', '10.96', items, 'menu_delete_session', disabled)
+  local opened = set_items('File.Open\\ Session', '10.125', items, 'menu_open_session', disabled)
+  local deleted = set_items('File.Delete\\ Session', '10.126', items, 'menu_delete_session', disabled)
   return opened or deleted
 end
 

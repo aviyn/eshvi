@@ -34,6 +34,9 @@ pub struct Request {
     /// The environment of what runs in it, when it came from another `eshvi` (`join.rs`);
     /// `None`: this process's.
     pub env: Option<Vec<(String, String)>>,
+    /// A named session of the folder to load instead of its automatic one.
+    #[serde(default)]
+    pub session: Option<String>,
 }
 
 /// Where a window is, as the others see it.
@@ -51,6 +54,10 @@ pub enum Task {
     OpenFile(PathBuf),
     /// Ask for a folder, as New Window does.
     NewWindow,
+    /// Show one of the window's added folders and make it the active one.
+    ShowFolder(PathBuf),
+    /// Load a named session in place (of the window's folder).
+    LoadSession(String),
 }
 
 impl Request {
@@ -76,7 +83,16 @@ impl Request {
     pub fn on_folder(self, folder: PathBuf) -> Self {
         // (One name for a folder, whatever link led there: an open one is found by it.)
         let folder = folder.canonicalize().unwrap_or(folder);
-        Self { folder, nvim_args: vec!["--cmd".into(), "let g:eshvi_folder_given = 1".into()], with_args: false, ..self }
+        Self { folder, nvim_args: vec!["--cmd".into(), "let g:eshvi_folder_given = 1".into()], with_args: false, session: None, ..self }
+    }
+
+    /// Load the named session of the folder (Neovim restores it instead of the automatic one).
+    pub fn with_session(mut self, name: &str) -> Self {
+        // (Vimscript's double-quoted string.)
+        let quoted = name.replace('\\', "\\\\").replace('"', "\\\"");
+        self.nvim_args.extend(["--cmd".into(), format!("let g:eshvi_session_name = \"{quoted}\"")]);
+        self.session = Some(name.to_owned());
+        self
     }
 
     /// A window for `files`.
@@ -108,6 +124,8 @@ struct Open {
     no: No,
     ctx: egui::Context,
     folder: PathBuf,
+    /// The folders added to it, beside its own.
+    folders: Vec<PathBuf>,
     /// It is the window of that folder.
     of_folder: bool,
     has_neovim: bool,
@@ -158,9 +176,19 @@ impl Open {
 }
 
 impl Windows {
-    /// The window of the folder that is asked for, if it is open.
-    fn of_folder(&self, request: &Request) -> Option<&Open> {
-        self.open.iter().find(|w| !request.with_args && w.of_folder && w.folder == request.folder)
+    /// The window that has the folder that is asked for, if it is open: the one whose own it
+    /// is, else one that has it added (`true`: it is shown there). A named
+    /// session is of the window's own folder only.
+    fn of_folder(&self, request: &Request, skip: Option<No>) -> Option<(&Open, bool)> {
+        if request.with_args {
+            return None;
+        }
+        let others = || self.open.iter().filter(|w| w.of_folder && Some(w.no) != skip);
+        if let Some(w) = others().find(|w| w.folder == request.folder) {
+            return Some((w, false));
+        }
+        let added = others().find(|w| w.folders.contains(&request.folder));
+        added.filter(|_| request.session.is_none()).map(|w| (w, true))
     }
 
     /// The window that had the keyboard last and has a Neovim.
@@ -255,6 +283,7 @@ impl Shared {
             no,
             ctx: ctx.clone(),
             folder: folder.to_path_buf(),
+            folders: Vec::new(),
             of_folder,
             has_neovim,
             place: None,
@@ -290,11 +319,22 @@ impl Shared {
         self.0.borrow_mut().spares = n;
     }
 
-    /// Bring forward the window of the folder that is asked for; `false`: it isn't open.
+    /// Bring forward the window that has the folder that is asked for; `false`: none has it.
+    /// A window that has it added shows it; one that is to load a session does.
     pub fn show_folder(&self, request: &Request) -> bool {
-        let w = self.0.borrow();
-        let there = w.of_folder(request);
-        there.inspect(|w| w.show()).is_some()
+        self.show_folder_but(request, None)
+    }
+
+    /// `show_folder`, not in window `skip` (the one that asks).
+    fn show_folder_but(&self, request: &Request, skip: Option<No>) -> bool {
+        let mut w = self.0.borrow_mut();
+        let Some((there, added)) = w.of_folder(request, skip) else { return false };
+        let (no, added) = (there.no, added.then(|| request.folder.clone()));
+        let Some(open) = w.open.iter_mut().find(|w| w.no == no) else { return false };
+        open.tasks.extend(added.map(Task::ShowFolder));
+        open.tasks.extend(request.session.clone().map(Task::LoadSession));
+        open.show();
+        true
     }
 
     /// Bring the front window forward.
@@ -319,10 +359,12 @@ impl Shared {
         let mut w = self.0.borrow_mut();
         let home = match &task {
             Task::OpenFile(file) => {
-                let around = w.open.iter().filter(|w| w.of_folder && file.starts_with(&w.folder));
-                around.max_by_key(|w| w.folder.components().count()).map(|w| w.no)
+                // (Of its folders, the innermost one that holds it.)
+                let depth = |w: &Open| std::iter::once(&w.folder).chain(&w.folders).filter(|f| file.starts_with(f)).map(|f| f.components().count()).max();
+                let around = w.open.iter().filter(|w| w.of_folder).filter_map(|w| Some((depth(w)?, w.no)));
+                around.max_by_key(|(depth, _)| *depth).map(|(_, no)| no)
             }
-            Task::NewWindow => None,
+            Task::NewWindow | Task::ShowFolder(_) | Task::LoadSession(_) => None,
         };
         let Some(no) = home.or_else(|| w.front_neovim()) else { return false };
         let Some(open) = w.open.iter_mut().find(|w| w.no == no) else { return false };
@@ -426,14 +468,21 @@ impl Seat {
         self.shared.0.borrow().open.len() <= 1
     }
 
-    /// Tell the others of this window (each frame; `folder`: its main one, if it is known).
-    pub fn report(&self, folder: Option<&Path>, busy: Busy, unsaved: bool) {
+    /// Tell the others of this window (each frame; `folder`: its own one, if it is known;
+    /// `folders`: those added).
+    pub fn report(&self, folder: Option<&Path>, folders: Vec<PathBuf>, busy: Busy, unsaved: bool) {
         let mut w = self.shared.0.borrow_mut();
         let Some(me) = w.open.iter_mut().find(|w| w.no == self.no) else { return };
         if let Some(folder) = folder.filter(|f| *f != me.folder) {
             me.folder = folder.to_path_buf();
         }
-        (me.busy, me.unsaved) = (busy, unsaved);
+        (me.folders, me.busy, me.unsaved) = (folders, busy, unsaved);
+    }
+
+    /// Bring forward another window that has the folder (see `Shared::show_folder`); `false`:
+    /// none has.
+    pub fn show_elsewhere(&self, request: &Request) -> bool {
+        self.shared.show_folder_but(request, Some(self.no))
     }
 
     /// Open a window, or bring forward the one that is on that folder already.
@@ -523,7 +572,7 @@ mod tests {
     use super::*;
 
     fn request(folder: &str) -> Request {
-        Request { folder: folder.into(), nvim: "nvim".into(), nvim_args: vec![], with_args: false, font_size: None, size: [800.0, 600.0], pos: None, fullscreen: false, env: None }
+        Request { folder: folder.into(), nvim: "nvim".into(), nvim_args: vec![], with_args: false, font_size: None, size: [800.0, 600.0], pos: None, fullscreen: false, env: None, session: None }
     }
 
     fn three() -> (Shared, Seat, Seat, Seat) {
@@ -542,13 +591,66 @@ mod tests {
         a.open(request("/d")).unwrap();
         assert_eq!(shared.take_wanted(), [request("/d")]);
         // It went on to another folder, or closed: free again.
-        b.report(Some(Path::new("/e")), Busy::default(), false);
+        b.report(Some(Path::new("/e")), vec![], Busy::default(), false);
         a.open(request("/b")).unwrap();
         assert_eq!(shared.take_wanted().len(), 1);
         drop(b);
         a.open(request("/e")).unwrap();
         a.open(request("/f")).unwrap();
         assert!(a.open(request("/g")).is_err(), "no more spares");
+    }
+
+    #[test]
+    fn a_request_finds_the_window_that_has_the_folder_added_and_that_one_shows_it() {
+        let (shared, a, b, _c) = three();
+        a.report(Some(Path::new("/a")), vec!["/x".into(), "/y/z".into()], Busy::default(), false);
+        // Another window's own folder is preferred over this one's added.
+        b.report(Some(Path::new("/x")), vec![], Busy::default(), false);
+        assert!(shared.show_folder(&request("/x")));
+        assert!(b.take_tasks().is_empty() && a.take_tasks().is_empty(), "its own: nothing to show");
+        assert!(shared.show_folder(&request("/y/z")));
+        assert_eq!(a.take_tasks(), [Task::ShowFolder("/y/z".into())]);
+        // Not folders inside an added one.
+        assert!(!shared.show_folder(&request("/y/z/deeper")) && !shared.show_folder(&request("/y")));
+        // Asking from the window that has it: no other.
+        assert!(!a.show_elsewhere(&request("/y/z")) && b.show_elsewhere(&request("/y/z")));
+        assert_eq!(a.take_tasks(), [Task::ShowFolder("/y/z".into())]);
+        // Opening goes through it, and files are no folders.
+        b.open(request("/y/z")).unwrap();
+        assert!(shared.take_wanted().is_empty());
+        assert!(!shared.show_folder(&request("/y/z").on_files(&["/y/z/f".into()])));
+    }
+
+    #[test]
+    fn a_session_goes_to_the_window_of_its_folder_and_loads_there() {
+        let (shared, a, b, _c) = three();
+        a.report(Some(Path::new("/a")), vec!["/x".into()], Busy::default(), false);
+        assert!(shared.show_folder(&request("/b").with_session("mine")));
+        assert_eq!(b.take_tasks(), [Task::LoadSession("mine".into())]);
+        // Without a session: nothing to load.
+        assert!(shared.show_folder(&request("/b")) && b.take_tasks().is_empty());
+        // Another window's added folder isn't where a session of it is (its own window is).
+        assert!(!shared.show_folder(&request("/x").with_session("mine")) && a.take_tasks().is_empty());
+        // A window that isn't open: a new one that starts with the session.
+        let new = request("/d").on_folder("/d".into()).with_session("a \"b\" c\\");
+        assert_eq!(new.session.as_deref(), Some("a \"b\" c\\"));
+        assert_eq!(&new.nvim_args[2..], ["--cmd", "let g:eshvi_session_name = \"a \\\"b\\\" c\\\\\""]);
+        a.open(new.clone()).unwrap();
+        assert_eq!(shared.take_wanted(), [new]);
+    }
+
+    #[test]
+    fn a_file_goes_to_the_innermost_folder_of_any_window() {
+        let (shared, a, b, c) = three();
+        a.report(Some(Path::new("/a")), vec!["/p/q".into()], Busy::default(), false);
+        b.report(Some(Path::new("/b")), vec!["/p".into(), "/a/deep".into()], Busy::default(), false);
+        let file = |f: &str| Task::OpenFile(f.into());
+        for f in ["/p/q/r", "/p/s", "/a/deep/t", "/a/u"] {
+            assert!(shared.give(file(f)));
+        }
+        assert_eq!(a.take_tasks(), [file("/p/q/r"), file("/a/u")]);
+        assert_eq!(b.take_tasks(), [file("/p/s"), file("/a/deep/t")]);
+        assert!(c.take_tasks().is_empty());
     }
 
     #[test]
@@ -662,8 +764,8 @@ mod tests {
     #[test]
     fn windows_with_unsaved_changes_are_asked_first() {
         let (_shared, a, b, c) = three();
-        b.report(None, Busy::default(), true);
-        c.report(None, Busy::default(), true);
+        b.report(None, vec![], Busy::default(), true);
+        c.report(None, vec![], Busy::default(), true);
         c.quit_all();
         assert!(b.turn().is_some(), "before the clean one, and before the asking one");
         drop(b);
@@ -734,14 +836,14 @@ mod tests {
         let (shared, a, b, _c) = three();
         assert!(!shared.would_lose());
         let run = |name: &str, state| Busy { agents: vec![(name.into(), state)], terminals: vec![] };
-        b.report(None, run("Claude", AgentState::Idle), false);
+        b.report(None, vec![], run("Claude", AgentState::Idle), false);
         assert!(!shared.would_lose(), "an idle agent");
-        b.report(None, Busy { terminals: vec![Program { name: "make".into(), folder: None }], ..run("Claude", AgentState::Running) }, false);
+        b.report(None, vec![], Busy { terminals: vec![Program { name: "make".into(), folder: None }], ..run("Claude", AgentState::Running) }, false);
         assert!(shared.would_lose());
         let all = a.all_busy(run("Codex", AgentState::Running));
         let names: Vec<&str> = all.agents.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!((names, all.terminals), (vec!["Codex", "Claude in b"], vec![Program { name: "make".into(), folder: Some("b".into()) }]));
-        b.report(None, Busy::default(), true);
+        b.report(None, vec![], Busy::default(), true);
         assert!(shared.would_lose(), "unsaved changes");
     }
 }

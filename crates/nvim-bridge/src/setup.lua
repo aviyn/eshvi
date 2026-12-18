@@ -387,10 +387,33 @@ end
 -- own shows under 'autochdir', where the global directory is just the current file's.
 local workspace
 local started_in = vim.fn.getcwd(-1, -1)
--- The window's folder: the global directory, but not the current file's under 'autochdir'.
 _G.Eshvi = _G.Eshvi or {}
-function Eshvi.workspace()
+local function real(path)
+  return vim.uv.fs_realpath(path) or path
+end
+-- `/` and the home folder (where the Dock starts Neovim): no window's own folder.
+function Eshvi.is_home_or_root(dir)
+  local home = vim.env.HOME
+  return dir == '/' or (home ~= nil and home ~= '' and dir == real(home))
+end
+-- The window's folder (W): the one it was opened on, fixed for as long as it lives, and what
+-- names its session. A `:cd` doesn't move it. A window opened on `/` or the home folder has
+-- none until the first folder it goes to.
+local main
+local function set_main(dir)
+  dir = real(dir)
+  if not main and not Eshvi.is_home_or_root(dir) then
+    main = dir
+  end
+end
+set_main(started_in)
+-- The global directory, but not the current file's under 'autochdir'.
+function Eshvi.global_dir()
   return vim.o.autochdir and (workspace or started_in) or vim.fn.getcwd(-1, -1)
+end
+-- The window's folder; before it has one, the global directory.
+function Eshvi.workspace()
+  return main or Eshvi.global_dir()
 end
 local moving = false
 local function report_cwd()
@@ -401,12 +424,21 @@ local function report_cwd()
   local own = vim.fn.haslocaldir(-1, 0) == 1
   if not own then
     workspace = cwd
+    set_main(cwd)
   end
-  vim.rpcnotify(chan, 'gui_cwd', { cwd = cwd, own = own })
+  vim.rpcnotify(chan, 'gui_cwd', { cwd = cwd, own = own, main = main })
 end
--- Make `path` the window's folder: the global directory. (`:cd` takes the current tab page's
--- and window's own away: they get them back.) Returns `ok, err`.
-function Eshvi.main_folder(path)
+-- A window with no folder yet takes `path` as its own for good (the explorer's Open Folder,
+-- `eshvi <folder>` in a window on the home folder); a session of the folder is restored if
+-- nothing is open. The tab pages' and windows' own directories stay. Returns `ok, err`.
+function Eshvi.window_folder(path)
+  if main then
+    return false, 'This window is already on ' .. main
+  end
+  path = vim.fn.fnamemodify(vim.fs.normalize(path), ':p')
+  if vim.fn.isdirectory(path) == 0 then
+    return false, 'Not a folder: ' .. path
+  end
   local tab = vim.fn.haslocaldir(-1, 0) == 1 and vim.fn.getcwd(-1, 0)
   local win = vim.fn.haslocaldir(0) == 1 and vim.fn.getcwd(0)
   moving = true
@@ -414,6 +446,7 @@ function Eshvi.main_folder(path)
   -- (Neovim says nothing of a change to where the tab page already was.)
   if ok then
     workspace = vim.fn.getcwd(-1, -1)
+    set_main(workspace)
   end
   if tab then
     pcall(vim.fn.chdir, tab, 'tabpage')
@@ -422,6 +455,9 @@ function Eshvi.main_folder(path)
     pcall(vim.fn.chdir, win, 'window')
   end
   moving = false
+  if ok and Eshvi.session then
+    Eshvi.session.restore_window()
+  end
   report_cwd()
   return ok, err
 end
@@ -430,7 +466,7 @@ end
 local function report_tab_cwd()
   if vim.o.autochdir and vim.fn.haslocaldir(-1, 0) ~= 1 then
     if workspace then
-      vim.rpcnotify(chan, 'gui_cwd', { cwd = workspace, own = false })
+      vim.rpcnotify(chan, 'gui_cwd', { cwd = workspace, own = false, main = main })
     end
     return
   end
@@ -475,8 +511,8 @@ end, {
   desc = 'eshvi: a new tab page in a folder',
 })
 -- :EshviAddFolder [path]: one more folder in this window (a section of the explorer, its files
--- in the pickers and grep); without one, ask for it. :EshviRemoveFolder {path} takes one out
--- (the main one: the next takes its place).
+-- in the pickers and grep); without one, ask for it. :EshviRemoveFolder {path} takes an added
+-- one out (not the window's own).
 vim.api.nvim_create_user_command('EshviAddFolder', function(o)
   if o.args == '' then
     vim.rpcnotify(chan, 'gui_action', 'add_folder')
@@ -494,10 +530,8 @@ end, {
   nargs = 1,
   complete = function(lead)
     local out = {}
-    local folders = vim.g.eshvi_folders or {}
-    for i, f in ipairs(folders) do
-      -- (The first is the main one, which goes if there are others.)
-      if (f.added or i == 1 and #folders > 1) and vim.startswith(f.path, lead) then
+    for _, f in ipairs(vim.g.eshvi_folders or {}) do
+      if f.added and vim.startswith(f.path, lead) then
         table.insert(out, f.path)
       end
     end

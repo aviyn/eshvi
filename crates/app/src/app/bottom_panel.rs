@@ -1237,7 +1237,7 @@ impl VimApp {
     /// The file being edited and the root, for the file scope and the folders shown.
     fn sync_problem_context(&mut self) {
         let m = &mut self.bottom.problems;
-        let root = self.explorer.current().map(std::path::Path::to_path_buf);
+        let root = self.explorer.active().map(std::path::Path::to_path_buf);
         let folders = self.explorer.folders();
         if m.current != self.active_file || m.root != root || m.folders != folders {
             m.current = self.active_file.clone();

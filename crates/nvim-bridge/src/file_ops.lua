@@ -1,10 +1,8 @@
 -- Keep buffers in sync with file operations done in the GUI explorer.
 --   'rename', from, to : buffers of `from` (or files under it) follow the move
 --   'delete', path     : unmodified buffers of `path` (or under it) are wiped
---   'cd', path         : change the working directory: the tab page's (`:tcd`) if it
---                        has its own or there are other tab pages (they keep theirs),
---                        else the global one
---   'main', path       : change the global one only (`Eshvi.main_folder`)
+--   'cd', path         : the current tab page's working directory (`:tcd`)
+--   'window', path     : the window's folder, for a window that has none (`Eshvi.window_folder`)
 --   'tab', path        : a new tab page whose `:tcd` is `path` (`Eshvi.tab_folder`)
 --   'root', path, list : the current folder (g:eshvi_root), where the pickers work, and
 --                        the window's folders (g:eshvi_folders, { name, path, added } each)
@@ -23,15 +21,11 @@ local function real(p)
 end
 a, b = real(a), type(b) == 'string' and real(b) or b
 if op == 'cd' then
-  if vim.fn.haslocaldir(-1, 0) == 1 or #vim.api.nvim_list_tabpages() > 1 then
-    vim.fn.chdir(a, 'tabpage')
-  else
-    vim.fn.chdir(a)
-  end
+  vim.fn.chdir(a, 'tabpage')
   return
 end
-if op == 'tab' or op == 'main' then
-  local ok, err = Eshvi[op == 'tab' and 'tab_folder' or 'main_folder'](a)
+if op == 'tab' or op == 'window' then
+  local ok, err = Eshvi[op == 'tab' and 'tab_folder' or 'window_folder'](a)
   if not ok then
     vim.notify(tostring(err), vim.log.levels.ERROR)
   end
