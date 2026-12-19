@@ -20,6 +20,9 @@ pub(super) enum Route {
     MessageCopy,
     /// Esc with the Changes popup open: closes it.
     ChangesEsc,
+    /// Esc with one of egui's menus or popups open (the explorer's right-click menu, a branch
+    /// menu): egui closes it, and the key goes no further (not to a preview, nor Neovim).
+    PopupEscape,
     Zoom,
     ToggleSideBar,
     FocusExplorer,
@@ -79,6 +82,8 @@ pub(super) struct RouteState {
     pub picker_open: bool,
     pub dialog_open: bool,
     pub changes_popup: bool,
+    /// One of egui's menus or popups is open.
+    pub egui_popup: bool,
     /// The native menu bar is on (it takes ⌘= ⌘- ⌘0 ⌘B and the View items).
     pub menu_bar: bool,
     pub explorer_enabled: bool,
@@ -132,6 +137,9 @@ pub(super) fn route_rest(ev: &Event, st: &RouteState) -> Route {
     }
     if st.changes_popup && matches!(ev, Event::Key { key: Key::Escape, pressed: true, .. }) {
         return Route::ChangesEsc;
+    }
+    if st.egui_popup && matches!(ev, Event::Key { key: Key::Escape, pressed: true, .. }) {
+        return Route::PopupEscape;
     }
     let plain = |m: &Modifiers| !m.any();
     match ev {
@@ -240,6 +248,17 @@ mod tests {
         let st = RouteState { changes_popup: true, ..Default::default() };
         assert_eq!(route_rest(&key(Key::Escape, Modifiers::NONE), &st), Route::ChangesEsc);
         assert_eq!(route_rest(&key(Key::Escape, Modifiers::NONE), &RouteState::default()), Route::Key);
+    }
+
+    #[test]
+    fn esc_closes_an_egui_menu_and_goes_no_further() {
+        // (Not even to an in-place preview, which it would leave, or the explorer.)
+        let st = RouteState { egui_popup: true, in_place_preview_focused: true, explorer_focused: true, ..Default::default() };
+        assert_eq!(route_rest(&key(Key::Escape, Modifiers::NONE), &st), Route::PopupEscape);
+        assert_eq!(route_rest(&key(Key::Escape, Modifiers::SHIFT), &st), Route::PopupEscape);
+        assert_eq!(route_rest(&key(Key::A, Modifiers::NONE), &RouteState { egui_popup: true, ..Default::default() }), Route::Key);
+        let closed = RouteState { in_place_preview_focused: true, ..Default::default() };
+        assert_eq!(route_rest(&key(Key::Escape, Modifiers::NONE), &closed), Route::PreviewEscape);
     }
 
     #[test]

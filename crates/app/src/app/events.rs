@@ -173,6 +173,7 @@ impl VimApp {
         let mut st = RouteState {
             dialog_open,
             changes_popup: self.changes.popup,
+            egui_popup: egui::Popup::is_any_open(ctx),
             menu_bar: self.menu_bar.is_some(),
             explorer_enabled: self.explorer_enabled,
             side_wants_keyboard: self.side_wants_keyboard(ctx) || ctx.memory(|m| m.has_focus(problems_filter_id())),
@@ -342,6 +343,10 @@ impl VimApp {
             let st = self.route_state(ctx, &ev, dialog_open);
             let route = route_rest(&ev, &st);
             if route == Route::MessageCopy {
+                continue;
+            }
+            // Esc with one of egui's menus open: egui closes it, from the same key.
+            if route == Route::PopupEscape {
                 continue;
             }
             // The Changes popup closes on a click elsewhere (the click
