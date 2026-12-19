@@ -1634,8 +1634,11 @@ impl VimApp {
             }
         }
         let status_top = self.status_bar_top(rect, m);
+        // The command line and the messages (a question's too) keep to the editor, above the
+        // bottom panel.
+        let editor_area = layout::editor_area(rect, panel_rect);
         let cmdline =
-            cmdline::show(&ctx, &self.editor, &self.grid_fonts, m, rect, self.focused, self.config.cmdline.position, status_top);
+            cmdline::show(&ctx, &self.editor, &self.grid_fonts, m, editor_area, self.focused, self.config.cmdline.position, status_top);
         if let Some(c) = &cmdline {
             self.popup_rects.push(c.rect);
         }
@@ -1681,7 +1684,7 @@ impl VimApp {
         // (Over the other popups, under the messages.)
         self.show_picker(&ctx, rect, m);
         self.show_term_debug(&ctx);
-        let rects = self.msgs.show(&ctx, &mut self.editor, &self.grid_fonts, m, rect, cmdline.as_ref().filter(|c| c.at_bottom).map(|c| c.rect));
+        let rects = self.msgs.show(&ctx, &mut self.editor, &self.grid_fonts, m, editor_area, cmdline.as_ref().filter(|c| c.at_bottom).map(|c| c.rect));
         self.popup_rects.extend(rects);
 
         let grids = &self.editor.grids;

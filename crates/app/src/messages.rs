@@ -94,9 +94,10 @@ fn chunks_job(editor: &Editor, chunks: &[StyledChunk], fonts: &GridFonts, prose:
     job
 }
 
-/// The tallest the dialog's text gets; longer text scrolls.
+/// The tallest the dialog's text gets; longer text scrolls. (A few lines
+/// even over a short editor, the bottom panel's taken most of the window.)
 fn dialog_text_height(screen: Rect) -> f32 {
-    (screen.height() * 0.4).min(300.0)
+    (screen.height() * 0.4).clamp(120.0, 300.0)
 }
 
 /// The widest a toast gets.

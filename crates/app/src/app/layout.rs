@@ -507,6 +507,12 @@ pub(super) fn separators(wins: &[(CellRect, bool)]) -> Vec<Separator> {
     out
 }
 
+/// Where the command line and the messages go: the editor, above the bottom
+/// panel (`panel`, when it's shown), not over its terminals.
+pub(super) fn editor_area(area: Rect, panel: Option<Rect>) -> Rect {
+    panel.map_or(area, |p| Rect::from_min_max(area.min, Pos2::new(area.max.x, p.min.y.clamp(area.min.y, area.max.y))))
+}
+
 /// A block of cells: row, column, height, width.
 pub(super) type CellRect = (i64, i64, usize, usize);
 
@@ -616,5 +622,14 @@ mod tests {
         assert!(!super::covers(bx, &[(6, 6, 10, 20)]));
         // Floats reaching past it still count for the part they cover.
         assert!(super::covers((2, 2, 3, 3), &[(0, 0, 10, 10)]));
+    }
+
+    #[test]
+    fn the_command_line_and_messages_keep_above_the_bottom_panel() {
+        use egui::{Pos2, Rect};
+        let area = Rect::from_min_max(Pos2::new(260.0, 40.0), Pos2::new(1000.0, 800.0));
+        assert_eq!(super::editor_area(area, None), area);
+        let panel = Rect::from_min_max(Pos2::new(260.0, 520.0), Pos2::new(1000.0, 780.0));
+        assert_eq!(super::editor_area(area, Some(panel)), Rect::from_min_max(Pos2::new(260.0, 40.0), Pos2::new(1000.0, 520.0)));
     }
 }
