@@ -36,6 +36,10 @@ pub(super) fn agent_env(base: &[(String, String)], status: Option<&std::path::Pa
     let mut env = base.to_vec();
     if let Some(file) = status {
         env.push((agent_status::ENV.to_owned(), file.to_string_lossy().into_owned()));
+        // The edit hooks run this program (`agent_edits`).
+        if let Ok(exe) = std::env::current_exe() {
+            env.push((agent_status::HOOK_ENV.to_owned(), exe.to_string_lossy().into_owned()));
+        }
     }
     env.push(("ConEmuANSI".to_owned(), "ON".to_owned()));
     env
@@ -884,6 +888,10 @@ impl VimApp {
         self.tell_ide_about_the_shown_agent();
         let agents = self.agents_for_changes();
         self.changes.on_agents(&agents);
+        // The hooks wrote (their edit logs too): who changed what is looked at again.
+        if reports {
+            self.changes.hooks_wrote();
+        }
     }
 
     /// The agents' folders and activity, for the Changes list.
@@ -894,7 +902,13 @@ impl VimApp {
             .iter()
             .filter_map(|t| {
                 let d = self.agents.data.get(&t.id)?;
-                Some(crate::changes::AgentInfo { id: t.id, cwd: d.cwd.to_string_lossy().into_owned(), active: d.activity.running() })
+                Some(crate::changes::AgentInfo {
+                    id: t.id,
+                    cwd: d.cwd.to_string_lossy().into_owned(),
+                    active: d.activity.running(),
+                    title: d.shown_title().to_owned(),
+                    status: d.status.clone(),
+                })
             })
             .collect()
     }
@@ -1669,7 +1683,8 @@ mod tests {
     #[test]
     fn agents_get_the_conemu_variable_and_their_status_file() {
         let env = agent_env(&[("A".into(), "1".into())], Some(std::path::Path::new("/tmp/s")));
-        assert_eq!(env, [("A".into(), "1".into()), (agent_status::ENV.into(), "/tmp/s".into()), ("ConEmuANSI".into(), "ON".into())]);
+        let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        assert_eq!(env, [("A".into(), "1".into()), (agent_status::ENV.into(), "/tmp/s".into()), (agent_status::HOOK_ENV.into(), exe), ("ConEmuANSI".into(), "ON".into())]);
         assert_eq!(agent_env(&[], None), [("ConEmuANSI".to_owned(), "ON".to_owned())], "also without hooks");
         // The bottom panel's terminals are spawned without it: nothing there names it.
         let bottom = include_str!("bottom_panel.rs");

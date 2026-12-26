@@ -47,7 +47,10 @@ optional coding agent panel.
   Machine and deleted when the terminal is closed; `restore_scrollback = 0` under
   `[terminal]` keeps none.
 - **Agent panel** (off unless you turn it on) for Claude Code or another coding agent.
-  Its changes open in the diff view for review; it can be maximized over the editor.
+  Its changes open in the diff view for review; it can be maximized over the editor. The
+  Changes list has a section for each agent, and one for each git worktree it works in; review
+  or accept a section or a single file. What you save in Eshvi yourself isn't listed. Telling
+  agents apart needs Claude Code: what others change is under "Other changes".
 - **Native popups** for completion, hover, signature help and diagnostics, a status bar,
   tabs, a macOS menu bar, smooth scrolling and font ligatures.
 - **SystemVerilog design hierarchy and signal trace** with

@@ -35,15 +35,18 @@ impl VimApp {
         }
     }
 
-    /// The agents' changes as a view's files: each against the snapshot, as it is now
-    /// (`only`: that file alone).
-    pub(super) fn changes_request(&self, only: Option<&str>) -> Option<Request> {
-        let s = self.changes.current()?;
+    /// The agents' changes in the place at `top` as a view's files: each against the place's
+    /// snapshot, as it is now. `include`: which of them, each once.
+    pub(super) fn changes_request(&self, top: &std::path::Path, include: Include) -> Option<Request> {
+        let place = self.changes.place(top)?;
+        let mut seen = std::collections::HashSet::new();
         let files: Vec<FileSpec> = self
             .changes
-            .files
+            .sections(self.agents.tabs.current)
             .iter()
-            .filter(|f| only.is_none_or(|p| f.path == p))
+            .filter(|s| s.top == top)
+            .flat_map(|s| s.files.iter())
+            .filter(|f| include.takes(&f.path) && seen.insert(f.path.clone()))
             .map(|f| FileSpec {
                 path: f.path.clone(),
                 old_path: None,
@@ -52,13 +55,13 @@ impl VimApp {
                     'D' => Status::Deleted,
                     _ => Status::Modified,
                 },
-                left: Side::Ref(s.base.clone()),
+                left: Side::Ref(place.base.clone()),
                 right: Side::Disk,
             })
             .collect();
         (!files.is_empty()).then(|| Request {
-            top: s.top.clone(),
-            compared: "before the agents → now".into(),
+            top: place.top.clone(),
+            compared: compared_text(place.from_branch_point).into(),
             focus: None,
             files: Files::List(files),
             mode: Mode::Agents,
@@ -211,7 +214,7 @@ impl VimApp {
             }
             Edit::Accept { path } => {
                 // (The snapshot moves on: the view reads its files against the new one.)
-                self.changes.accept(path);
+                self.changes.accept(&top, std::slice::from_ref(path));
             }
             _ if edit.discards() => {
                 let paths: Vec<RpcValue> = match &edit {
@@ -284,8 +287,8 @@ impl VimApp {
         view.poll();
         // The agents' snapshot moved (a file was accepted): read against the new one.
         if view.mode == Mode::Agents {
-            if let Some(s) = self.changes.current() {
-                view.rebase(&s.base);
+            if let Some(place) = self.changes.place(&view.top) {
+                view.rebase(&place.base);
             }
         }
         // Neovim's command line, opened from the view, has been and gone: the view has the keyboard again.
@@ -322,6 +325,37 @@ impl VimApp {
     }
 }
 
+/// Which of a place's changed files the diff view shows.
+#[derive(Clone, Copy)]
+pub(super) enum Include<'a> {
+    /// That file alone.
+    File(&'a str),
+    /// These files (one section's).
+    Files(&'a [String]),
+    /// All of the place's.
+    All,
+}
+
+impl Include<'_> {
+    fn takes(&self, path: &str) -> bool {
+        match self {
+            Include::File(p) => *p == path,
+            Include::Files(ps) => ps.iter().any(|p| p == path),
+            Include::All => true,
+        }
+    }
+}
+
+/// What the view says the files are compared with: a place that starts at its branch point
+/// says so.
+fn compared_text(from_branch_point: bool) -> &'static str {
+    if from_branch_point {
+        "where it branched off → now"
+    } else {
+        "before the agents → now"
+    }
+}
+
 /// Keep a discard until Neovim says its files have no unsaved changes; false
 /// (and nothing kept) while another is waiting. One at a time: Neovim's
 /// answer doesn't say which it is for, so a second would take the first's
@@ -340,6 +374,20 @@ mod tests {
 
     fn discard(path: &str) -> Edit {
         Edit::Patch { path: path.into(), patch: String::new(), cached: false, reverse: true }
+    }
+
+    #[test]
+    fn the_comparison_names_where_it_starts() {
+        assert_eq!(compared_text(false), "before the agents → now");
+        assert_eq!(compared_text(true), "where it branched off → now");
+    }
+
+    #[test]
+    fn include_takes_what_it_names() {
+        let two = vec!["a".to_owned(), "b".to_owned()];
+        assert!(Include::File("a").takes("a") && !Include::File("a").takes("b"));
+        assert!(Include::Files(&two).takes("b") && !Include::Files(&two).takes("c"));
+        assert!(Include::All.takes("anything"));
     }
 
     #[test]

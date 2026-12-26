@@ -1,6 +1,7 @@
 // Release builds on Windows are GUI apps: no console window beside them.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod agent_edits;
 mod agent_status;
 mod app;
 mod bookmarks;
@@ -61,6 +62,12 @@ fn usage() -> ! {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Claude Code's hook: before anything else, and whatever else is on the command line (an
+    // argument this program doesn't know opens a window). It prints nothing and exits 0.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--agent-hook")) {
+        agent_edits::hook_main();
+        std::process::exit(0);
+    }
     env_logger::init();
     if std::env::args().nth(1).as_deref() == Some(join::APP) {
         return app_for_terminals();

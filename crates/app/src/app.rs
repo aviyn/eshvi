@@ -51,6 +51,7 @@ mod windows;
 use chrome::mode_color;
 use crate::style::{self, panel_bg, Chrome, Glyph};
 use tabs::{digits_middle, problems_filter_id, truncate_chars};
+use diff::Include;
 
 pub const DEFAULT_FONT_SIZE: f32 = 13.0;
 
@@ -1016,14 +1017,11 @@ impl VimApp {
         for result in self.git.results.try_iter().collect::<Vec<_>>() {
             let crate::git::StatusResult::Status(repo, details) = result;
             self.decos.set_git(repo.as_ref().map(crate::git::Repo::decorations).unwrap_or_default());
-            // A commit accepts the agents' changes that went into it.
-            if let Some(r) = &repo {
-                self.changes.on_head(&r.top, r.head.as_deref());
-            }
             self.scm.set_repo(repo);
             if let Some(details) = details {
                 self.scm.set_details(details);
             }
+            self.changes.git_read();
         }
         self.read_file_head();
         // The Changes count (and popup) follows the disk.
@@ -1214,7 +1212,9 @@ impl eframe::App for VimApp {
                 BridgeEvent::Gui(GuiEvent::Diagnostics(files)) => self.decos.set_problems(files.into_iter().map(|f| {
                     (std::path::PathBuf::from(f.path), Problems { errors: f.errors, warnings: f.warnings })
                 })),
-                BridgeEvent::Gui(GuiEvent::Saved(_)) => {
+                BridgeEvent::Gui(GuiEvent::Saved(path)) => {
+                    // (A file the user saved isn't the agents' change: the changes model decides.)
+                    self.changes.saved(std::path::Path::new(&path));
                     self.saved = true;
                     self.config_checked = None;
                 }
@@ -1587,43 +1587,53 @@ impl VimApp {
             match self.hits.agent_strip {
                 Some(strip) => {
                     let font_size = self.status_font_size + 1.0;
-                    let (r, action) = crate::changes_popup::show(&ctx, &self.editor, &self.changes, strip, font_size);
+                    let current = self.agents.tabs.current;
+                    let (r, action) = crate::changes_popup::show(&ctx, &self.editor, &self.changes, current, strip, font_size);
                     self.popup_rects.push(r);
                     self.hits.changes_rect = Some(r);
                     match action {
                         Some(crate::changes_popup::Action::ReviewAll) => {
-                            if let Some(req) = self.changes_request(None) {
+                            // (Offered only when every section is in one place.)
+                            let top = self.changes.sections(current).first().map(|s| s.top.clone());
+                            if let Some(req) = top.and_then(|top| self.changes_request(&top, Include::All)) {
                                 self.open_diff(&ctx, req);
                             }
                             self.changes.popup = false;
                         }
-                        Some(crate::changes_popup::Action::Diff(path)) if self.config.agent.diff == crate::config::DiffView::Native => {
+                        Some(crate::changes_popup::Action::ReviewSection(top, paths)) => {
+                            if let Some(req) = self.changes_request(&top, Include::Files(&paths)) {
+                                self.open_diff(&ctx, req);
+                            }
+                            self.changes.popup = false;
+                        }
+                        Some(crate::changes_popup::Action::AcceptSection(top, paths)) => {
+                            self.changes.accept(&top, &paths);
+                            if self.changes.is_empty() {
+                                self.changes.popup = false;
+                            }
+                        }
+                        Some(crate::changes_popup::Action::Diff(top, path)) if self.config.agent.diff == crate::config::DiffView::Native => {
                             // That file alone ("Review All" shows them all).
-                            if let Some(req) = self.changes_request(Some(&path)) {
+                            if let Some(req) = self.changes_request(&top, Include::File(&path)) {
                                 self.open_diff(&ctx, req);
                             }
                             self.changes.popup = false;
                         }
-                        Some(crate::changes_popup::Action::Diff(path)) => {
-                            if let (Some(s), Some(f)) = (self.changes.current(), self.changes.files.iter().find(|f| f.path == path)) {
-                                let spec = scm_view::DiffSpec {
-                                    top: s.top.clone(),
-                                    base: s.base.clone(),
-                                    path,
-                                    deleted: f.status == 'D',
-                                    ..Default::default()
-                                };
+                        Some(crate::changes_popup::Action::Diff(top, path)) => {
+                            let deleted = self.changes.sections(current).iter().any(|s| s.top == top && s.files.iter().any(|f| f.path == path && f.status == 'D'));
+                            if let Some(place) = self.changes.place(&top) {
+                                let spec = scm_view::DiffSpec { top: top.clone(), base: place.base.clone(), path, deleted, ..Default::default() };
                                 self.bridge.send(spec.lua(self.config.agent.diff.name()));
                             }
                             self.changes.popup = false;
                         }
                         Some(crate::changes_popup::Action::AcceptAll) => self.changes.accept_all(),
-                        Some(crate::changes_popup::Action::Accept(path)) => self.changes.accept(&path),
-                        Some(crate::changes_popup::Action::Reject(path)) => {
-                            if self.changes.confirm_reject.as_deref() == Some(path.as_str()) {
-                                self.changes.reject(&path);
+                        Some(crate::changes_popup::Action::Accept(top, path)) => self.changes.accept(&top, &[path]),
+                        Some(crate::changes_popup::Action::Reject(top, path)) => {
+                            if self.changes.confirm_reject.as_ref().is_some_and(|(t, p)| *t == top && *p == path) {
+                                self.changes.reject(&top, &path);
                             } else {
-                                self.changes.confirm_reject = Some(path);
+                                self.changes.confirm_reject = Some((top, path));
                             }
                         }
                         None => {}

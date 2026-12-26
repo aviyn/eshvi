@@ -9,7 +9,7 @@ use crate::agent_status::AgentState;
 impl VimApp {
     /// What the agents changed, as the chip at the strip's right end shows it.
     pub(super) fn changes_chip(&self) -> Option<ChangesChip> {
-        (!self.changes.files.is_empty()).then(|| {
+        (!self.changes.is_empty()).then(|| {
             let (added, removed) = self.changes.totals();
             let deco = crate::decorations::DecoColors::from_editor(&self.editor);
             ChangesChip { added, removed, unseen: self.changes.unseen, open: self.changes.popup, colors: (deco.added, deco.deleted) }

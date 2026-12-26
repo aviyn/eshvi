@@ -18,6 +18,9 @@ use std::time::SystemTime;
 /// The environment variable that names an agent's status file.
 pub const ENV: &str = "ESHVI_AGENT_STATUS";
 
+/// The environment variable that names the program the edit hooks run: this one.
+pub const HOOK_ENV: &str = "ESHVI_AGENT_HOOK";
+
 /// What an agent is doing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AgentState {
@@ -73,6 +76,21 @@ const HOOKS: &[(&str, Option<&str>, &str)] = &[
 /// print nothing: Claude would read that as context.)
 const SESSION_HOOK: &str = "cat > \"${ESHVI_AGENT_STATUS%.status}.session\"";
 
+/// The tools whose calls `agent_edits` logs, at every phase.
+const EDIT_TOOLS: &str = "Edit|Write|MultiEdit|NotebookEdit|Bash";
+
+/// The tools that move the agent's folder (a worktree), logged after they ran.
+const WORKTREE_TOOLS: &str = "EnterWorktree|ExitWorktree";
+
+/// The command of the edit hooks. Nothing happens if the program is gone (an Eshvi that was
+/// replaced or removed while Claude runs), and the status is always 0: a failing hook shows in
+/// Claude. (`-f` too: `-x` alone is true for a folder.)
+pub const EDIT_HOOK_COMMAND: &str = "[ -f \"$ESHVI_AGENT_HOOK\" ] && [ -x \"$ESHVI_AGENT_HOOK\" ] && \"$ESHVI_AGENT_HOOK\" --agent-hook; true";
+
+/// The settings file's name. Changed when the hooks change: an older Eshvi running beside this
+/// one rewrites its own file, not this.
+const SETTINGS_FILE: &str = "claude-hooks-2.json";
+
 /// The settings Eshvi passes to Claude Code: only hooks.
 pub fn hooks_json() -> String {
     let mut hooks = serde_json::Map::new();
@@ -85,6 +103,11 @@ pub fn hooks_json() -> String {
     }
     let entry = serde_json::json!({ "hooks": [{ "type": "command", "command": SESSION_HOOK }] });
     hooks["SessionStart"].as_array_mut().unwrap().push(entry);
+    // After the state hooks: those keep their places.
+    for (event, matcher) in [("PreToolUse", EDIT_TOOLS.to_owned()), ("PostToolUse", EDIT_TOOLS.to_owned()), ("PostToolUseFailure", EDIT_TOOLS.to_owned()), ("PostToolUse", WORKTREE_TOOLS.to_owned())] {
+        let entry = serde_json::json!({ "matcher": matcher, "hooks": [{ "type": "command", "command": EDIT_HOOK_COMMAND }] });
+        hooks.entry(event).or_insert_with(|| serde_json::json!([])).as_array_mut().unwrap().push(entry);
+    }
     serde_json::json!({ "hooks": hooks }).to_string()
 }
 
@@ -127,7 +150,7 @@ impl StatusFiles {
         use notify::Watcher;
         std::fs::create_dir_all(&dir).ok()?;
         remove_stale(&dir);
-        let settings = dir.join("claude-hooks.json");
+        let settings = dir.join(SETTINGS_FILE);
         let json = hooks_json();
         if std::fs::read_to_string(&settings).ok().as_deref() != Some(&json) {
             // Beside it, then renamed: another instance may be starting Claude with it now.
@@ -136,7 +159,7 @@ impl StatusFiles {
         let generation = Arc::new(AtomicU64::new(0));
         let bump = generation.clone();
         let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-            if res.is_ok_and(|e| e.paths.iter().any(|p| p.extension().is_some_and(|x| x == "status" || x == "session"))) {
+            if res.is_ok_and(|e| e.paths.iter().any(|p| p.extension().is_some_and(|x| x == "status" || x == "session" || x == "edits"))) {
                 bump.fetch_add(1, Ordering::Relaxed);
                 wake();
             }
@@ -219,6 +242,30 @@ pub fn conversation(file: &Path) -> Option<Conversation> {
 pub fn remove(file: &Path) {
     let _ = std::fs::remove_file(file);
     let _ = std::fs::remove_file(file.with_extension("session"));
+    let _ = std::fs::remove_file(file.with_extension("edits"));
+    remove_before(&file.with_extension("before"));
+}
+
+/// Remove a folder of before copies: only one named `agent-<pid>-<n>.before`, and a symlink
+/// by that name is removed, not followed.
+fn remove_before(dir: &Path) {
+    let named = dir.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".before")).and_then(|n| n.strip_prefix("agent-")).is_some_and(|n| {
+        let mut parts = n.split('-');
+        let digits = |p: Option<&str>| p.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+        digits(parts.next()) && digits(parts.next()) && parts.next().is_none()
+    });
+    if !named {
+        return;
+    }
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() => {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        Ok(_) => {
+            let _ = std::fs::remove_file(dir);
+        }
+        Err(_) => {}
+    }
 }
 
 /// The Eshvi whose agent's file this is (`agent-<pid>-<n>`).
@@ -237,7 +284,11 @@ fn remove_stale(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         if owner(&entry.path()).is_some_and(|pid| !alive(pid)) {
-            let _ = std::fs::remove_file(entry.path());
+            if entry.path().extension().is_some_and(|x| x == "before") {
+                remove_before(&entry.path());
+            } else {
+                let _ = std::fs::remove_file(entry.path());
+            }
         }
     }
 }
@@ -273,12 +324,101 @@ mod tests {
             for e in entries.as_array().unwrap() {
                 assert_eq!(e["hooks"][0]["type"], "command");
                 let c = e["hooks"][0]["command"].as_str().unwrap();
-                if c == SESSION_HOOK {
+                if c == SESSION_HOOK || c == EDIT_HOOK_COMMAND {
                     continue;
                 }
                 assert!(["running", "waiting", "idle"].iter().any(|w| c.starts_with(&format!("printf {w} > "))), "{c}");
             }
         }
+    }
+
+    #[test]
+    fn the_edit_hooks_follow_the_state_hooks_for_the_edit_tools() {
+        let json: serde_json::Value = serde_json::from_str(&hooks_json()).unwrap();
+        let hooks = json["hooks"].as_object().unwrap();
+        let edit_entries = |event: &str| -> Vec<(String, String)> {
+            hooks[event].as_array().unwrap().iter().filter(|e| e["hooks"][0]["command"] == EDIT_HOOK_COMMAND).map(|e| (e["matcher"].as_str().unwrap().to_owned(), e["hooks"][0]["type"].as_str().unwrap().to_owned())).collect()
+        };
+        let tools = "Edit|Write|MultiEdit|NotebookEdit|Bash".to_owned();
+        assert_eq!(edit_entries("PreToolUse"), [(tools.clone(), "command".to_owned())]);
+        assert_eq!(edit_entries("PostToolUse"), [(tools.clone(), "command".to_owned()), ("EnterWorktree|ExitWorktree".to_owned(), "command".to_owned())]);
+        assert_eq!(edit_entries("PostToolUseFailure"), [(tools, "command".to_owned())]);
+        // The state hooks keep their places, first.
+        assert_eq!(hooks["PreToolUse"][0]["hooks"][0]["command"], "printf running > \"$ESHVI_AGENT_STATUS\"");
+        assert!(hooks["PreToolUse"][0].get("matcher").is_none());
+        assert!(!hooks.contains_key("PostToolUseFailure") || hooks["PostToolUseFailure"].as_array().unwrap().len() == 1);
+        assert!(EDIT_HOOK_COMMAND.contains(HOOK_ENV) && EDIT_HOOK_COMMAND.contains("--agent-hook"));
+    }
+
+    #[test]
+    fn the_settings_have_their_own_file_name() {
+        let dir = std::env::temp_dir().join(format!("eshvi-status-settings-{}", std::process::id()));
+        let files = StatusFiles::in_dir(dir.clone(), || {}).unwrap();
+        assert_eq!(files.settings().file_name().unwrap(), "claude-hooks-2.json");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn removing_an_agent_takes_its_edit_log_and_before_copies() {
+        let dir = std::env::temp_dir().join(format!("eshvi-status-remove-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("agent-77-1.status");
+        let other = dir.join("agent-77-2.status");
+        for f in [&file, &other] {
+            std::fs::write(f, "idle").unwrap();
+            std::fs::write(f.with_extension("edits"), "{}\n").unwrap();
+            std::fs::create_dir_all(f.with_extension("before")).unwrap();
+            std::fs::write(f.with_extension("before").join("toolu_1"), "x").unwrap();
+        }
+        remove(&file);
+        assert!(!file.exists() && !file.with_extension("edits").exists() && !file.with_extension("before").exists());
+        assert!(other.exists() && other.with_extension("edits").exists() && other.with_extension("before").join("toolu_1").exists());
+        // Only names of the form `agent-<pid>-<n>.before`.
+        for name in ["notes.before", "agent-x-1.before", "agent-1.before", "agent-1-2-3.before", "agent--1.before"] {
+            let odd = dir.join(name);
+            std::fs::create_dir_all(&odd).unwrap();
+            remove_before(&odd);
+            assert!(odd.exists(), "{name}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_symlink_named_like_a_before_folder_is_not_followed() {
+        let dir = std::env::temp_dir().join(format!("eshvi-status-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let precious = dir.join("precious");
+        std::fs::create_dir_all(&precious).unwrap();
+        std::fs::write(precious.join("keep"), "x").unwrap();
+        let file = dir.join("agent-77-1.status");
+        std::os::unix::fs::symlink(&precious, file.with_extension("before")).unwrap();
+        remove(&file);
+        assert!(precious.join("keep").exists(), "the target is left alone");
+        // The same for the files of a dead instance.
+        let dead = dir.join("agent-4194303-1.before");
+        std::os::unix::fs::symlink(&precious, &dead).unwrap();
+        remove_stale(&dir);
+        assert!(precious.join("keep").exists());
+        assert!(dead.symlink_metadata().is_err(), "the link itself goes");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stale_edit_files_and_before_folders_of_dead_instances_go() {
+        let dir = std::env::temp_dir().join(format!("eshvi-status-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("agent-4194303-1.before")).unwrap();
+        std::fs::write(dir.join("agent-4194303-1.before").join("toolu_1"), "x").unwrap();
+        std::fs::write(dir.join("agent-4194303-1.edits"), "{}\n").unwrap();
+        // A live one's (this process) stays.
+        let mine = dir.join(format!("agent-{}-1.before", std::process::id()));
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::write(dir.join(format!("agent-{}-1.edits", std::process::id())), "{}\n").unwrap();
+        remove_stale(&dir);
+        assert!(!dir.join("agent-4194303-1.before").exists() && !dir.join("agent-4194303-1.edits").exists());
+        assert!(mine.exists() && dir.join(format!("agent-{}-1.edits", std::process::id())).exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
