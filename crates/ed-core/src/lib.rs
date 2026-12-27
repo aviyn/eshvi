@@ -295,6 +295,11 @@ impl Core {
         self.get(file).map_or(String::new(), |f| f.text.to_text())
     }
 
+    /// The same, for other threads: it is not a copy.
+    pub fn rope(&self, file: FileId) -> ropey::Rope {
+        self.get(file).map_or(ropey::Rope::new(), |f| f.text.rope().clone())
+    }
+
     /// The text as it is written to disk.
     pub fn contents(&self, file: FileId) -> String {
         self.get(file).map_or(String::new(), |f| f.contents())

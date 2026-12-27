@@ -173,9 +173,10 @@ impl Window {
             recovery: folders.recovery(),
             clipboard,
             layout: Box::new(Cells),
+            languages: languages.clone(),
             wake: Box::new(repaint(ctx)),
         });
-        let setup = Setup::new(folders.init_lua(), languages.clone(), repaint(ctx));
+        let setup = Setup::new(folders.init_lua(), folders.home().to_owned(), languages.clone(), repaint(ctx));
         setup.run();
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let fonts = install_fonts(ctx, &config, 0.0);
@@ -332,6 +333,7 @@ impl Window {
         for news in self.setup.hear() {
             match news {
                 News::Init { set, keymaps } => self.configure(set, keymaps),
+                News::Languages => self.send(Command::LanguagesChanged),
                 News::Wrong(what) => self.complain(&what),
                 News::Note(what) => self.editor.push_message("echo", &what),
             }
@@ -399,6 +401,10 @@ impl Window {
             self.setup.run();
         } else if is(self.folders.config_toml()) || path.starts_with(self.folders.themes()) {
             self.read_config(ctx);
+        } else if let Ok(query) = path.strip_prefix(self.folders.languages()) {
+            // (`<name>/highlights.scm`)
+            let name = query.parent().and_then(Path::to_str).filter(|n| !n.is_empty());
+            name.into_iter().for_each(|n| self.setup.queries_changed(n));
         }
         self.saved_one();
     }

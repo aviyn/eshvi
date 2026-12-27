@@ -1,16 +1,18 @@
 //! What goes on beside the window: `init.lua` is run, and languages are installed. That can
 //! take a while, so it is done on threads, and the window hears of it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 
 use ed_proto::Keymap;
-use ed_syntax::{Languages, State};
+use ed_syntax::{Added, Indent, Languages, Place, Source, State};
 
 #[derive(Debug, PartialEq)]
 pub enum News {
     /// What `init.lua` sets.
     Init { set: Vec<String>, keymaps: Vec<Keymap> },
+    /// Files can be in other languages now, or have other colors.
+    Languages,
     /// Something is wrong, and what.
     Wrong(String),
     /// Something to say.
@@ -25,6 +27,7 @@ enum Heard {
 
 pub struct Setup {
     init: PathBuf,
+    home: PathBuf,
     languages: Arc<Languages>,
     say: mpsc::Sender<Heard>,
     heard: mpsc::Receiver<Heard>,
@@ -37,11 +40,12 @@ pub struct Setup {
 }
 
 impl Setup {
-    /// `changed` is called when there is news.
-    pub fn new(init: PathBuf, languages: Arc<Languages>, changed: impl Fn() + Send + Sync + 'static) -> Self {
+    /// `home` is what `~` is; `changed` is called when there is news.
+    pub fn new(init: PathBuf, home: PathBuf, languages: Arc<Languages>, changed: impl Fn() + Send + Sync + 'static) -> Self {
         let (say, heard) = mpsc::channel();
         Self {
             init,
+            home,
             languages,
             say,
             heard,
@@ -68,17 +72,22 @@ impl Setup {
         });
     }
 
-    /// Run `init.lua`, and make the languages it lists ready.
+    /// Run `init.lua`, and make the languages it lists or adds ready.
     pub fn run(&self) {
-        let path = self.init.clone();
+        let (path, home) = (self.init.clone(), self.home.clone());
         self.work(move |languages, say| {
             let (init, error) = ed_lua::init(&path);
             if let Some(error) = error {
                 say(Heard::News(News::Wrong(error)));
             }
             let keymaps = init.keymaps.into_iter().map(|[modes, keys, to]| Keymap { modes, keys, to }).collect();
+            let mut names = init.grammars;
+            names.extend(init.languages.iter().filter(|l| l.grammar.is_some()).map(|l| l.name.clone()));
+            let folder = path.parent().unwrap_or(Path::new(""));
+            languages.add(init.languages.into_iter().map(|l| added(l, folder, &home)).collect());
             say(Heard::News(News::Init { set: init.set, keymaps }));
-            languages.want(&init.grammars, false, &|name, state| say(Heard::Language { name: name.to_owned(), state, asked: false }));
+            say(Heard::News(News::Languages));
+            languages.want(&names, false, &|name, state| say(Heard::Language { name: name.to_owned(), state, asked: false }));
         });
     }
 
@@ -91,12 +100,25 @@ impl Setup {
                 ed_proto::Languages::Update => languages.update(&names, &report),
                 ed_proto::Languages::Uninstall => {
                     for name in names {
+                        say(Heard::News(News::Languages));
                         say(Heard::News(match languages.uninstall(&name) {
                             Ok(()) => News::Note(format!("{name} is uninstalled")),
                             Err(why) => News::Wrong(why),
                         }));
                     }
                 }
+            }
+        });
+    }
+
+    /// The user's own queries for a language were changed.
+    pub fn queries_changed(&self, name: &str) {
+        let name = name.to_owned();
+        self.work(move |languages, say| {
+            languages.forget(&name);
+            // (One that isn't installed has no use for them yet.)
+            if languages.name(&name).is_some() {
+                languages.want(&[name], false, &|name, state| say(Heard::Language { name: name.to_owned(), state, asked: false }));
             }
         });
     }
@@ -116,6 +138,9 @@ impl Setup {
                         },
                         State::OwnQuery { why } => news.push(News::Wrong(format!("Your own query for {name} isn't used: {why}"))),
                         State::Ready | State::Failed { .. } => {
+                            if state == State::Ready {
+                                news.push(News::Languages);
+                            }
                             let made = at.map(|i| self.busy.remove(i)).is_some();
                             match state {
                                 State::Failed { before: true, .. } => {}
@@ -128,6 +153,10 @@ impl Setup {
                 }
             }
         }
+        // (Many are ready at once at the start.)
+        let last = news.iter().rposition(|n| *n == News::Languages);
+        let mut at = 0..;
+        news.retain(|n| at.next() == last || *n != News::Languages);
         news
     }
 
@@ -149,6 +178,23 @@ impl Setup {
     }
 }
 
+/// What `language.add` said, with its folder found: from the home folder, or from `init.lua`'s.
+fn added(language: ed_lua::Language, folder: &Path, home: &Path) -> Added {
+    let ed_lua::Language { name, extensions, comment, indent, aliases, grammar } = language;
+    let place = |place| match place {
+        ed_lua::Place::Git { url, revision } => Place::Git { url, revision },
+        ed_lua::Place::Path(path) => Place::Folder(match path.strip_prefix('~') {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => home.join(rest.trim_start_matches('/')),
+            _ => folder.join(path),
+        }),
+    };
+    let indent = indent.map(|i| match i {
+        ed_lua::Indent::Spaces(n) => Indent::Spaces(n),
+        ed_lua::Indent::Tab => Indent::Tab,
+    });
+    Added { name, extensions, comment, indent, aliases, grammar: grammar.map(|g| Source { place: place(g.place), dir: g.dir }) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,7 +210,7 @@ mod tests {
         }
 
         fn setup(&self) -> Setup {
-            Setup::new(self.0.join("init.lua"), Arc::new(Languages::new(self.0.join("grammars"), self.0.join("languages"))), || {})
+            Setup::new(self.0.join("init.lua"), self.0.clone(), Arc::new(Languages::new(self.0.join("grammars"), self.0.join("languages"))), || {})
         }
     }
 
@@ -186,7 +232,7 @@ mod tests {
         let dir = Folder::new("init");
         let mut setup = dir.setup();
         setup.run();
-        assert_eq!(all(&mut setup), [News::Init { set: vec![], keymaps: vec![] }]);
+        assert_eq!(all(&mut setup), [News::Init { set: vec![], keymaps: vec![] }, News::Languages]);
         std::fs::write(dir.0.join("init.lua"), "set.shiftwidth = 2\nkeymap('n', 'Q', ':q')\ntreesitter.install { 'rust', 'klingon' }\nnonsense()").unwrap();
         setup.run();
         let keymaps = vec![Keymap { modes: "n".into(), keys: "Q".into(), to: ":q".into() }];
@@ -195,6 +241,7 @@ mod tests {
             [
                 News::Wrong("init.lua:4: attempt to call a nil value (global 'nonsense')".into()),
                 News::Init { set: vec!["shiftwidth=2".into()], keymaps },
+                News::Languages,
                 News::Wrong("klingon has no colors: Eshvi has no grammar of this name".into()),
             ]
         );
@@ -206,9 +253,9 @@ mod tests {
         let dir = Folder::new("asked");
         let mut setup = dir.setup();
         setup.languages(ed_proto::Languages::Install, vec!["rust".into()]);
-        assert_eq!(all(&mut setup), [News::Note("rust is ready".into())]);
+        assert_eq!(all(&mut setup), [News::Languages, News::Note("rust is ready".into())]);
         setup.languages(ed_proto::Languages::Uninstall, vec!["rust".into(), "zig".into()]);
-        assert_eq!(all(&mut setup), [News::Wrong("rust is part of Eshvi".into()), News::Wrong("zig isn't installed".into())]);
+        assert_eq!(all(&mut setup), [News::Wrong("rust is part of Eshvi".into()), News::Languages, News::Wrong("zig isn't installed".into())]);
     }
 
     #[test]
@@ -223,13 +270,13 @@ mod tests {
         assert_eq!(setup.busy().as_deref(), Some("zig: downloading its grammar (and 1 more)"));
         tell(&setup, "zig", State::Compiling);
         tell(&setup, "cpp", State::Ready);
-        assert_eq!(setup.hear(), [News::Note("cpp is ready".into())]);
+        assert_eq!(setup.hear(), [News::Languages, News::Note("cpp is ready".into())]);
         assert_eq!(setup.busy().as_deref(), Some("zig: compiling its grammar"));
         tell(&setup, "zig", State::Failed { why: "no compiler\nhere".into(), before: false });
         assert_eq!(setup.hear(), [News::Wrong("zig has no colors: no compiler here".into())]);
         // One that was there already, or whose failure was said at an earlier start.
         tell(&setup, "rust", State::Ready);
         tell(&setup, "zig", State::Failed { why: "no compiler".into(), before: true });
-        assert_eq!((setup.hear(), setup.busy()), (vec![], None));
+        assert_eq!((setup.hear(), setup.busy()), (vec![News::Languages], None));
     }
 }

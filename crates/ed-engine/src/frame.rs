@@ -1,14 +1,15 @@
 //! What the window shows, as it is in the core now.
 
 use std::ops::Range;
-use std::path::PathBuf;
 
 use ed_core::Core;
-use ed_proto::{Area, CommandLine, Frame, Pos, Span, StyledLine, Tab, ViewFrame, ViewId, SEARCH_CURRENT, SEARCH_MATCH, SELECTION};
+use ed_proto::{Area, CommandLine, Frame, Pos, Span, StyledLine, ViewFrame, ViewId, SEARCH_CURRENT, SEARCH_MATCH, SELECTION};
 
-pub fn frame(core: &Core) -> Frame {
+use crate::colors::Colors;
+
+pub fn frame(core: &Core, colors: &Colors) -> Frame {
     Frame {
-        views: core.areas().into_iter().filter_map(|(view, area)| view_frame(core, view, area)).collect(),
+        views: core.areas().into_iter().filter_map(|(view, area)| view_frame(core, colors, view, area)).collect(),
         dividers: core.dividers(),
         active: core.active(),
         mode: core.mode(),
@@ -17,12 +18,12 @@ pub fn frame(core: &Core) -> Frame {
     }
 }
 
-fn view_frame(core: &Core, view: ViewId, area: Area) -> Option<ViewFrame> {
+fn view_frame(core: &Core, colors: &Colors, view: ViewId, area: Area) -> Option<ViewFrame> {
     let file = core.file_of(view)?;
     let top = core.top(view);
     let shown = top..top + core.shown(view);
     let mut lines: Vec<StyledLine> =
-        shown.clone().map(|n| StyledLine { number: n as u32, text: core.text_of_line(file, n).into(), spans: Vec::new() }).collect();
+        shown.clone().map(|n| StyledLine { number: n as u32, text: core.text_of_line(file, n).into(), spans: colors.on(file, n).to_vec() }).collect();
     for found in core.matches(view, shown.clone()) {
         mark(&mut lines, top, found, SEARCH_MATCH);
     }
@@ -65,10 +66,6 @@ fn mark(lines: &mut [StyledLine], top: usize, range: Range<Pos>, name: &str) {
             shown.spans.push(Span { start, end, name: name.into() });
         }
     }
-}
-
-pub fn tabs(core: &Core) -> Vec<Tab> {
-    core.files().into_iter().map(|file| Tab { file, path: core.path(file).map(PathBuf::from), modified: core.modified(file) }).collect()
 }
 
 pub fn command_line(core: &Core) -> Option<CommandLine> {

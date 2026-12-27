@@ -7,8 +7,10 @@ publish = false
 
 # Tree-sitter's one place in eshvi. It gives names (`keyword`), not colors, and knows no GUI.
 [dependencies]
+ed-proto.workspace = true
 anyhow.workspace = true
 log.workspace = true
+ropey.workspace = true
 serde.workspace = true
 toml.workspace = true
 tree-sitter.workspace = true

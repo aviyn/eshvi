@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 ed-core.workspace = true
 ed-proto.workspace = true
+ed-syntax.workspace = true
 arboard.workspace = true
 log.workspace = true
 serde.workspace = true

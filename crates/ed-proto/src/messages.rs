@@ -50,6 +50,8 @@ pub enum Command {
     Workspace(Vec<PathBuf>),
     /// What `init.lua` sets: the arguments of `:set`, and keys.
     Configure { set: Vec<String>, keymaps: Vec<Keymap> },
+    /// A language can be colored now that couldn't be before, or is another one.
+    LanguagesChanged,
     /// Look whether files were changed on disk (the window has the keyboard again).
     CheckFiles,
     Quit(Unsaved),
@@ -150,6 +152,8 @@ pub struct Tab {
     /// `None`: it has no name yet.
     pub path: Option<PathBuf>,
     pub modified: bool,
+    /// Its language's name, if that is known.
+    pub language: Option<Arc<str>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

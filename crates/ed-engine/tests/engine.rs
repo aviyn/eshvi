@@ -2,10 +2,12 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ed_engine::{Cells, Engine, Private, Start};
 use ed_proto::*;
+use ed_syntax::{Added, Indent};
 
 /// A folder that goes away with the test.
 struct Folder(PathBuf);
@@ -45,6 +47,7 @@ impl Drop for Folder {
 /// An engine, with what it said last of each kind.
 struct App {
     engine: Engine,
+    languages: Arc<ed_syntax::Languages>,
     frame: Option<Frame>,
     tabs: Vec<Tab>,
     line: Option<CommandLine>,
@@ -54,14 +57,16 @@ struct App {
 
 impl App {
     fn new(folder: &Folder) -> App {
+        let languages = Arc::new(ed_syntax::Languages::new(folder.0.join("grammars"), folder.0.join("languages")));
         let engine = Engine::start(Start {
             folder: folder.0.join("work"),
             recovery: folder.0.join("recovery"),
             clipboard: Box::new(Private::default()),
             layout: Box::new(Cells),
+            languages: languages.clone(),
             wake: Box::new(|| {}),
         });
-        App { engine, frame: None, tabs: Vec::new(), line: None, news: Vec::new() }
+        App { engine, languages, frame: None, tabs: Vec::new(), line: None, news: Vec::new() }
     }
 
     fn hear(&mut self, events: Vec<Event>) {
@@ -116,6 +121,18 @@ impl App {
             return String::new();
         }
         self.view().lines.iter().map(|l| &*l.text).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The names on a line that aren't of the editor, with their text.
+    fn names(&self, line: usize) -> Vec<(String, String)> {
+        let Some(line) = self.frame.as_ref().and_then(|_| self.view().lines.iter().find(|l| l.number == line as u32)) else { return Vec::new() };
+        let syntax = line.spans.iter().filter(|s| !["selection", "search"].contains(&s.name.split('.').next().unwrap()));
+        syntax.map(|s| (line.text[s.start as usize..s.end as usize].to_owned(), s.name.to_string())).collect()
+    }
+
+    #[track_caller]
+    fn colored(&mut self, line: usize, text: &str, name: &str) {
+        self.until(&format!("{text} is {name}"), |a| a.names(line).contains(&(text.into(), name.into())));
     }
 
     fn said(&mut self) -> String {
@@ -359,4 +376,91 @@ fn a_frame_has_what_is_on_the_screen() {
     let frame = app.frame.clone().unwrap();
     let area = |v: ViewId| frame.views.iter().find(|f| f.view == v).unwrap().area;
     assert_eq!((frame.views.len(), app.view().file, area(frame.active).x < area(old).x), (4, bee, true));
+}
+
+#[test]
+fn text_is_colored_as_it_is_typed() {
+    let folder = Folder::new();
+    folder.file("a.rs", &format!("fn main() {{}}\n{}", "// more\n".repeat(200)));
+    let mut app = App::new(&folder);
+    app.open(Path::new("a.rs"));
+    let view = app.view().view;
+    app.send(Command::ViewSize { view, rows: 10, columns: 80 });
+    app.colored(0, "fn", "keyword");
+    assert_eq!(app.tabs[0].language.as_deref(), Some("rust"));
+    app.keys("Oconst A: u8 = \"x\";<Esc>");
+    app.colored(0, "const", "keyword");
+    app.colored(0, "\"x\"", "string");
+    app.colored(1, "fn", "keyword");
+    // Undone, with a selection on top, and far below.
+    app.keys("uv");
+    app.colored(0, "fn", "keyword");
+    assert_eq!(app.view().lines[0].spans.last().unwrap().name.as_ref(), SELECTION);
+    app.keys("<Esc>G");
+    app.colored(200, "// more", "comment");
+    // The same file in two splits, at two places; and a file read again.
+    app.keys("<C-w>vgg");
+    app.colored(0, "fn", "keyword");
+    let other = app.frame.as_ref().unwrap().views.iter().find(|v| v.view == view).unwrap();
+    assert!(other.lines.iter().any(|l| l.number > 190 && l.spans.iter().any(|s| &*s.name == "comment")));
+    folder.file("a.rs", "struct A;\n");
+    app.send(Command::CheckFiles);
+    app.colored(0, "struct", "keyword");
+}
+
+#[test]
+fn a_files_language_goes_by_its_name() {
+    let folder = Folder::new();
+    folder.file("run", "#!/usr/bin/env python3\nreturn 1\n");
+    folder.file("plain", "return 1\n");
+    let mut app = App::new(&folder);
+    app.open(Path::new("run"));
+    app.colored(1, "return", "keyword");
+    app.keys(":e plain<CR>i<Tab><Esc>");
+    assert_eq!((app.view().lines[0].text.as_ref(), app.names(0)), ("\treturn 1", vec![]));
+    // By its new name it is Python, which is indented by four spaces.
+    app.send(Command::SaveAs("plain.py".into()));
+    app.colored(0, "return", "keyword");
+    app.keys("0C<Tab>");
+    assert_eq!((app.text(), app.view().tab), ("    ".into(), 4));
+    app.keys("<Esc>");
+    // What `:set` says in it stays, and `init.lua` is for files whose language says nothing.
+    app.keys(":set ts=2<CR>");
+    assert_eq!(app.view().tab, 2);
+    app.send(Command::Configure { set: vec!["ts=3".into()], keymaps: vec![] });
+    assert_eq!(app.view().tab, 4);
+    app.languages.add(vec![Added { name: "python".into(), indent: Some(Indent::Tab), ..Added::default() }]);
+    app.send(Command::LanguagesChanged);
+    assert_eq!(app.view().tab, 3);
+    app.keys("0C<Tab>x<Esc>");
+    assert_eq!(app.text(), "\tx");
+    app.send(Command::SaveAs("plain.txt".into()));
+    assert_eq!((app.view().tab, app.names(0)), (3, vec![]));
+}
+
+#[test]
+fn a_file_is_colored_once_its_language_is_known() {
+    let folder = Folder::new();
+    folder.file("a.ml1", "return 1\n");
+    let mut app = App::new(&folder);
+    app.open(Path::new("a.ml1"));
+    assert_eq!((app.names(0), app.tabs[0].language.clone()), (vec![], None));
+    app.languages.add(vec![Added { name: "python".into(), extensions: vec!["ml1".into()], ..Added::default() }]);
+    app.send(Command::LanguagesChanged);
+    app.colored(0, "return", "keyword");
+    app.languages.add(vec![]);
+    app.send(Command::LanguagesChanged);
+    app.until("it is plain again", |a| a.names(0).is_empty());
+}
+
+#[test]
+fn a_file_that_is_too_large_has_no_colors() {
+    let folder = Folder::new();
+    folder.file("a.json", &format!("[\n{}1]\n", "1,\n".repeat(4 << 20)));
+    let mut app = App::new(&folder);
+    app.open(Path::new("a.json"));
+    assert_eq!(app.said(), "a.json has no colors: it is larger than 10 MB");
+    assert_eq!(app.names(1), []);
+    app.keys("ggx");
+    assert_eq!(app.view().lines[0].text.as_ref(), "");
 }

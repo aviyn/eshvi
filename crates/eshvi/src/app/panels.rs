@@ -215,10 +215,7 @@ impl Window {
             self.held = (file, [0.0; 2]);
         }
         let name = tab.as_ref().and_then(|t| t.path.as_deref()).and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
-        let filetype = name.as_deref().and_then(|n| {
-            let kind = self.languages.name(ui::code::language(n))?;
-            Some((kind.to_owned(), IconTheme::get().file_icon(n).to_owned()))
-        });
+        let filetype = name.as_deref().zip(tab.as_ref().and_then(|t| t.language.as_deref())).map(|(n, kind)| (kind.to_owned(), IconTheme::get().file_icon(n).to_owned()));
         let (line, column, lines) = self.active().map_or((1, 1, 1), |v| {
             let at = v.cursors.first().map(|c| c.pos).unwrap_or_default();
             let text = v.lines.iter().find(|l| l.number == at.line).map(|l| l.text.as_ref()).unwrap_or_default();
@@ -337,7 +334,7 @@ mod tests {
 
     #[test]
     fn tabs_of_the_same_name_say_their_folder() {
-        let tab = |n, path: &str| Tab { file: FileId(n), path: (!path.is_empty()).then(|| path.into()), modified: false };
+        let tab = |n, path: &str| Tab { file: FileId(n), path: (!path.is_empty()).then(|| path.into()), modified: false, language: None };
         assert_eq!(labels(&[tab(1, "/w/a/lib.rs"), tab(2, "/w/b/lib.rs"), tab(3, "/w/main.rs"), tab(4, "")]), ["lib.rs — a", "lib.rs — b", "main.rs", "Untitled"]);
     }
 }

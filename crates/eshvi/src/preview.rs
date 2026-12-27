@@ -84,7 +84,8 @@ fn preview(languages: &Languages, ask: &Ask) -> PickerPreview {
     let end = (lnum.saturating_sub(WINDOW / 2).max(1) - 1 + WINDOW).min(total);
     let first = end.saturating_sub(WINDOW);
     // (A grammar needs what is before them too.)
-    let spans = spans(languages, &ask.theme, &lines[..end], first, ui::code::language(&ask.path));
+    let lang = languages.of_file(&ask.path, lines.first().map_or("", String::as_str)).unwrap_or_default();
+    let spans = spans(languages, &ask.theme, &lines[..end], first, &lang);
     lines.truncate(end);
     PickerPreview { first_line: first + 1, lines: lines.split_off(first), spans, lnum, total, ..answer }
 }

@@ -3,16 +3,20 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ed_core::{Ask, Core, Options, Out};
+use ed_core::{Ask, Core, Indent, Options, Out};
 use ed_proto::{keys, Command, CommandLine, Do, Event, FileId, Frame, Key, Mode, Pos, Side, Tab, Unsaved};
 
+use ed_syntax::Languages;
+
+use crate::colors::{Colors, LARGEST};
 use crate::disk::{self, Now, Stamp};
 use crate::frame;
 use crate::keymaps::Keymaps;
 use crate::recovery::{Found, Store};
-use crate::Start;
+use crate::{In, Start};
 
 /// Unsaved text is copied this long after the last change...
 const QUIET: Duration = Duration::from_secs(2);
@@ -36,8 +40,20 @@ struct OnDisk {
     found: Option<Found>,
 }
 
+/// What an open file's name says of it.
+struct Kind {
+    /// Of what this is.
+    path: Option<String>,
+    generation: u64,
+    language: Option<Arc<str>>,
+    indent: Option<ed_syntax::Indent>,
+}
+
 struct State {
     core: Core,
+    languages: Arc<Languages>,
+    kinds: HashMap<FileId, Kind>,
+    colors: Colors,
     folders: Vec<PathBuf>,
     keymaps: Keymaps,
     /// When keys that wait for more are given up.
@@ -53,10 +69,13 @@ struct State {
     ended: bool,
 }
 
-pub fn run(start: Start, inbox: Receiver<Command>, outbox: Sender<Vec<Event>>) {
+pub fn run(start: Start, itself: Sender<In>, inbox: Receiver<In>, outbox: Sender<Vec<Event>>) {
     let core = Core::with(Options::default(), start.clipboard, start.layout);
     let mut state = State {
         core,
+        languages: start.languages.clone(),
+        kinds: HashMap::new(),
+        colors: Colors::new(start.languages, move || drop(itself.send(In::Colors))),
         folders: vec![start.folder],
         keymaps: Keymaps::default(),
         keys_until: None,
@@ -82,11 +101,18 @@ pub fn run(start: Start, inbox: Receiver<Command>, outbox: Sender<Vec<Event>>) {
             return;
         }
         match inbox.recv_timeout(state.next().saturating_duration_since(Instant::now())) {
-            Ok(command) => {
-                state.guarded(|s| s.command(command));
+            Ok(first) => {
                 // (Keys can come faster than frames are of use.)
-                while let Some(command) = (!state.ended).then(|| inbox.try_recv().ok()).flatten() {
-                    state.guarded(|s| s.command(command));
+                for next in std::iter::once(first).chain(inbox.try_iter()) {
+                    match next {
+                        In::Command(command) => state.guarded(|s| s.command(command)),
+                        In::Colors => {}
+                        // The window is gone, and nobody said what to do with what isn't saved.
+                        In::Gone => return state.copy_all(),
+                    }
+                    if state.ended {
+                        break;
+                    }
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -94,7 +120,6 @@ pub fn run(start: Start, inbox: Receiver<Command>, outbox: Sender<Vec<Event>>) {
         }
         state.guarded(State::tick);
     }
-    // The window is gone, and nobody said what to do with what isn't saved.
     state.copy_all();
 }
 
@@ -104,6 +129,7 @@ impl State {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             f(self);
             self.carry_out();
+            self.find_kinds();
         }));
         if result.is_err() {
             self.core.take();
@@ -138,7 +164,7 @@ impl State {
 
     /// Tell the GUI what is different now.
     fn show(&mut self) {
-        let tabs = frame::tabs(&self.core);
+        let tabs = self.all_tabs();
         if tabs != self.tabs {
             self.tabs = tabs.clone();
             self.events.push(Event::Tabs(tabs));
@@ -148,11 +174,49 @@ impl State {
             self.line = line.clone();
             self.events.push(Event::CommandLine(line));
         }
-        let frame = frame::frame(&self.core);
+        self.colors.look(&self.core);
+        let frame = frame::frame(&self.core, &self.colors);
         if self.frame.as_ref() != Some(&frame) {
             self.frame = Some(frame.clone());
             self.events.push(Event::Frame(frame));
         }
+    }
+
+    /// The language of each file, and what that says of it, where it can be another one now.
+    fn find_kinds(&mut self) {
+        let generation = self.languages.generation();
+        for file in self.core.files() {
+            let path = self.core.path(file);
+            let old = self.kinds.get(&file);
+            if old.is_some_and(|k| k.generation == generation && k.path.as_deref() == path) {
+                continue;
+            }
+            let path = path.map(str::to_owned);
+            let text = self.core.rope(file);
+            let first_line: String = text.line(0).chars().take(200).collect();
+            let language = path.as_deref().and_then(|p| self.languages.of_file(p, &first_line));
+            let indent = language.as_deref().and_then(|l| self.languages.indent(l));
+            if indent != old.and_then(|k| k.indent) {
+                let all = self.core.options().indent;
+                self.core.set_indent(file, match indent {
+                    None => all,
+                    Some(ed_syntax::Indent::Spaces(n)) => Indent { tabstop: n.max(1), shiftwidth: n.max(1), expandtab: true },
+                    Some(ed_syntax::Indent::Tab) => Indent { shiftwidth: 0, expandtab: false, ..all },
+                });
+            }
+            let new = old.is_none_or(|k| k.language.as_deref() != language.as_deref());
+            if new && language.is_some() && text.len_bytes() > LARGEST {
+                let name = path.as_deref().unwrap_or_default().to_owned();
+                self.say(format!("{name} has no colors: it is larger than {} MB", LARGEST >> 20));
+            }
+            self.kinds.insert(file, Kind { path, generation, language: language.as_deref().map(Arc::from), indent });
+            self.colors.set_language(file, language);
+        }
+    }
+
+    fn all_tabs(&self) -> Vec<Tab> {
+        let language = |file| self.kinds.get(&file).and_then(|k| k.language.clone());
+        self.core.files().into_iter().map(|file| Tab { file, path: self.path(file), modified: self.core.modified(file), language: language(file) }).collect()
     }
 
     fn message(&mut self, error: bool, text: impl Into<String>) {
@@ -221,11 +285,17 @@ impl State {
             Command::Recover { file, restore } => self.recover(file, restore),
             Command::Workspace(folders) if folders.is_empty() => {}
             Command::Workspace(folders) => self.folders = folders,
+            Command::LanguagesChanged => {}
             Command::Configure { set, keymaps } => {
+                let indent = self.core.options().indent;
                 for arg in set {
                     if let Err(error) = self.core.configure(&arg) {
                         self.complain(format!("init.lua: {error}"));
                     }
+                }
+                // (That was for every file, but a language has its own.)
+                if self.core.options().indent != indent {
+                    self.kinds.values_mut().for_each(|k| (k.generation, k.indent) = (u64::MAX, None));
                 }
                 self.keymaps.set(keymaps);
             }
@@ -305,7 +375,8 @@ impl State {
             }
             for out in asked {
                 match out {
-                    Out::Edited { file, .. } => {
+                    Out::Edited { file, version, edits } => {
+                        self.colors.edited(file, version, edits);
                         let now = Instant::now();
                         let disk = self.disk.entry(file).or_default();
                         disk.changed = Some((disk.changed.map_or(now, |(first, _)| first), now));
@@ -327,6 +398,8 @@ impl State {
                     Out::Closed { file } => {
                         self.store.drop(file);
                         self.disk.remove(&file);
+                        self.kinds.remove(&file);
+                        self.colors.closed(file);
                     }
                     Out::Quit => self.end(),
                 }
@@ -365,7 +438,7 @@ impl State {
     }
 
     fn tabs_of(&self, files: &[FileId]) -> Vec<Tab> {
-        frame::tabs(&self.core).into_iter().filter(|t| files.contains(&t.file)).collect()
+        self.all_tabs().into_iter().filter(|t| files.contains(&t.file)).collect()
     }
 
     // Files.
@@ -405,6 +478,7 @@ impl State {
         };
         let file = self.core.open(name, &text, split, at);
         self.disk.insert(file, OnDisk { stamp, ..OnDisk::default() });
+        self.find_kinds();
         self.look_for_copy(file);
     }
 
@@ -423,11 +497,13 @@ impl State {
 
     fn is_as_on_disk(&mut self, file: FileId, stamp: Option<Stamp>) {
         // (What changed the text until now doesn't need a copy.)
-        self.core.take().into_iter().filter(|o| !matches!(o, Out::Edited { file: f, .. } if *f == file)).for_each(|o| {
-            if let Out::Message { error, text } = o {
-                self.message(error, text);
+        for out in self.core.take() {
+            match out {
+                Out::Edited { file, version, edits } => self.colors.edited(file, version, edits),
+                Out::Message { error, text } => self.message(error, text),
+                _ => {}
             }
-        });
+        }
         let disk = self.disk.entry(file).or_default();
         (disk.stamp, disk.other, disk.changed) = (stamp, None, None);
         self.store.drop(file);

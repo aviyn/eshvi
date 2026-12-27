@@ -57,25 +57,25 @@ pub enum Capture {
     Not,
 }
 
-pub fn capture(name: &str) -> Capture {
+/// `aliases` are the user's own, which count before those here.
+pub fn capture(name: &str, aliases: &[(String, String)]) -> Capture {
     let name = name.to_ascii_lowercase();
+    let own = || prefixes(&name).find_map(|part| aliases.iter().find(|(n, _)| *n == part).map(|(_, same)| format!("{same}{}", &name[part.len()..])));
+    let name = own().unwrap_or(name);
     if name.starts_with('_') || ["error", "spell", "nospell", "conceal", "clean", "fold", "indent", "local", "injection"].contains(&name.split('.').next().unwrap_or("")) {
         return Capture::Not;
     }
     if name == "none" {
         return Capture::Plain;
     }
-    // The longest first part that has another name here; the rest stays behind it.
-    let mut end = name.len();
-    loop {
-        if let Some((_, same)) = SAME.iter().find(|(n, _)| *n == &name[..end]) {
-            return Capture::Is(format!("{same}{}", &name[end..]));
-        }
-        match name[..end].rfind('.') {
-            Some(dot) => end = dot,
-            None => return Capture::Is(name),
-        }
-    }
+    let same = prefixes(&name).find_map(|part| SAME.iter().find(|(n, _)| *n == part).map(|(_, same)| format!("{same}{}", &name[part.len()..])));
+    Capture::Is(same.unwrap_or(name))
+}
+
+/// The name and its first parts, the longest first: `a.b.c`, `a.b`, `a`. (What has another
+/// name here is the longest of them; the rest stays behind it.)
+fn prefixes(name: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(name), |n| n.rfind('.').map(|dot| &n[..dot]))
 }
 
 #[cfg(test)]
@@ -84,7 +84,7 @@ mod tests {
 
     #[test]
     fn grammars_names_are_made_the_same() {
-        let is = |n: &str| match capture(n) {
+        let is = |n: &str| match capture(n, &[]) {
             Capture::Is(name) => name,
             other => panic!("{n}: {other:?}"),
         };
@@ -94,8 +94,12 @@ mod tests {
         assert_eq!(is("function.macro"), "function.macro");
         assert_eq!(is("text.title"), "markup.heading");
         assert_eq!(is("cImport"), "keyword");
-        assert_eq!(capture("none"), Capture::Plain);
-        assert_eq!(capture("_name"), Capture::Not);
-        assert_eq!(capture("spell"), Capture::Not);
+        assert_eq!(capture("none", &[]), Capture::Plain);
+        assert_eq!(capture("_name", &[]), Capture::Not);
+        assert_eq!(capture("spell", &[]), Capture::Not);
+        let own = [("my.thing".to_owned(), "conditional".to_owned()), ("field".into(), "type".into())];
+        assert_eq!(capture("my.thing.x", &own), Capture::Is("keyword.x".into()));
+        assert_eq!(capture("field", &own), Capture::Is("type".into()));
+        assert_eq!(capture("my", &own), Capture::Is("my".into()));
     }
 }

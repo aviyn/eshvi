@@ -1,8 +1,8 @@
 //! The languages that can be installed (`languages.toml`, which says what each key is).
 
-use std::sync::Mutex;
-
 use serde::Deserialize;
+
+use crate::added::Indent;
 
 pub const LANGUAGES: &str = include_str!("languages.toml");
 
@@ -27,9 +27,8 @@ pub struct Listed {
     pub injections: Vec<String>,
     #[serde(default)]
     pub with: Vec<String>,
-    /// Held while it is made ready.
-    #[serde(skip)]
-    pub making: Mutex<()>,
+    pub comment: Option<String>,
+    pub indent: Option<Indent>,
 }
 
 fn highlights() -> Vec<String> {
@@ -40,6 +39,11 @@ impl Listed {
     /// Whether `lang` (in small letters) is one of its names.
     pub fn is(&self, lang: &str) -> bool {
         self.name == lang || self.also.iter().any(|a| a == lang)
+    }
+
+    /// Whether `part`, of a file's name, is one that its files have.
+    pub fn is_of(&self, part: &str, whole: bool) -> bool {
+        (!whole && self.name == part) || self.also.iter().any(|a| a == part)
     }
 
     /// The function in its library that gives the grammar.

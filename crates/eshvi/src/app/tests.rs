@@ -556,6 +556,44 @@ fn settings_are_followed_when_they_are_saved() {
     w.until("it is wrong", |w| w.editor.messages.iter().any(|m| m.text().starts_with("init.lua:1:")));
 }
 
+/// A folder with a grammar: the published one for JSON.
+fn grammar() -> PathBuf {
+    let host = env!("CARGO_MANIFEST_DIR");
+    let run = |program: &str, args: &[&str]| String::from_utf8(std::process::Command::new(program).args(args).current_dir(host).output().unwrap().stdout).unwrap();
+    // (For this platform alone: the other platforms' packages would all be downloaded.)
+    let rustc = run("rustc", &["-vV"]);
+    let host = rustc.lines().find_map(|l| l.strip_prefix("host: ")).unwrap();
+    let meta: serde_json::Value = serde_json::from_str(&run(env!("CARGO"), &["metadata", "--format-version", "1", "--filter-platform", host])).unwrap();
+    let package = meta["packages"].as_array().unwrap().iter().find(|p| p["name"] == "tree-sitter-json").unwrap();
+    Path::new(package["manifest_path"].as_str().unwrap()).parent().unwrap().to_owned()
+}
+
+#[test]
+fn a_language_that_only_init_lua_knows_is_colored() {
+    let init = |more: &str| format!("language.add('mylang', {{ extensions = {{ 'ml1' }}, comment = '#', indent = 2, grammar = {{ path = '{}' }}{more} }})\n", grammar().display());
+    let home = Home::new(&[("work/a.ml1", "{ \"a\": 1 }\n"), (".config/eshvi/init.lua", &init(""))]);
+    let mut w = home.open(&["a.ml1"]);
+    let called = |w: &Window, text: &str, name: &str| {
+        let line = &w.active().unwrap().lines[0];
+        line.spans.iter().any(|s| &line.text[s.start as usize..s.end as usize] == text && &*s.name == name)
+    };
+    w.until("it is compiled and colored", |w| called(w, "1", "number"));
+    assert_eq!((w.w().active_tab().unwrap().language.as_deref(), w.w().active().unwrap().tab), (Some("mylang"), 2));
+    assert!(w.message().contains("mylang is ready"), "{}", w.message());
+    // As it is typed.
+    w.typed("f1a23");
+    w.key(Key::Escape, Modifiers::NONE);
+    w.until("what is typed is colored too", |w| called(w, "123", "number"));
+    // Queries of one's own are used as soon as they are saved.
+    home.write(".config/eshvi/languages/mylang/highlights.scm", "(number) @constant.mine");
+    w.h.state_mut().as_mut().unwrap().setup.queries_changed("mylang");
+    w.until("the numbers have another name", |w| called(w, "123", "constant.mine"));
+    // And without it in init.lua the file is plain.
+    home.write(".config/eshvi/init.lua", "");
+    w.h.state_mut().as_mut().unwrap().setup.run();
+    w.until("it is plain", |w| w.active().unwrap().lines[0].spans.is_empty());
+}
+
 #[test]
 fn a_key_closes_a_list_and_typing_in_a_name_field_is_not_the_texts() {
     let home = Home::new(&[("work/a.txt", "one\n")]);
@@ -595,7 +633,7 @@ fn pictures() {
     w.key(Key::Enter, Modifiers::NONE);
     w.settle();
     w.typed("Gkkkwvjj");
-    w.settle();
+    w.until("the colors are there", |w| w.active().unwrap().lines.iter().all(|l| l.text.is_empty() || !l.spans.is_empty()));
     quiet(&mut w);
     w.h.snapshot("two_splits");
     w.key(Key::Escape, Modifiers::NONE);

@@ -10,13 +10,16 @@
 #                with "@" is a compiled-in language's (`builtin.rs`)
 #   extra        patterns of our own, after those
 #   with         languages it needs, installed along with it
+#   comment      what starts a comment that goes to the end of the line
+#   indent       how many spaces, or "tab"; only where nearly everybody does the same
 
 [[language]]
 name = "bash"
-also = ["sh", "shell", "shellscript", "zsh"]
+also = ["sh", "shell", "shellscript", "zsh", "dash", "ksh", "bashrc", "bash_profile", "zshrc", "zprofile", "zshenv", "profile"]
 crate = "tree-sitter-bash"
 version = "0.25.1"
 sha256 = "9e5ec769279cc91b561d3df0d8a5deb26b0ad40d183127f409494d6d8fc53062"
+comment = "#"
 
 [[language]]
 name = "c_sharp"
@@ -24,13 +27,17 @@ also = ["cs", "csharp", "c#"]
 crate = "tree-sitter-c-sharp"
 version = "0.25.1"
 sha256 = "08c32d24994e063f731000657d74dec6910ee6b1bcffa5db3c8f5deba97e3830"
+comment = "//"
+indent = 4
 injections = ["queries/injections.scm"]
 
 [[language]]
 name = "cmake"
+also = ["cmakelists.txt"]
 crate = "tree-sitter-cmake"
 version = "0.7.6"
 sha256 = "4af210143be775f7ceede9e5ff6340d348945b42a2bace67a93cb7808c0083f8"
+comment = "#"
 injections = ["queries/injections.scm"]
 
 [[language]]
@@ -39,6 +46,7 @@ also = ["c++", "cc", "cxx", "hpp", "hh", "hxx"]
 crate = "tree-sitter-cpp"
 version = "0.23.4"
 sha256 = "df2196ea9d47b4ab4a31b9297eaa5a5d19a0b121dceb9f118f6790ad0ab94743"
+comment = "//"
 highlights = ["@c", "queries/highlights.scm"]
 injections = ["queries/injections.scm"]
 
@@ -61,6 +69,8 @@ also = ["golang"]
 crate = "tree-sitter-go"
 version = "0.25.0"
 sha256 = "c8560a4d2f835cc0d4d2c2e03cbd0dde2f6114b43bc491164238d333e28b16ea"
+comment = "//"
+indent = "tab"
 # (Its query has these before the general `(identifier) @variable`.)
 extra = '''
 (call_expression function: (identifier) @function)
@@ -84,13 +94,17 @@ name = "java"
 crate = "tree-sitter-java"
 version = "0.23.5"
 sha256 = "0aa6cbcdc8c679b214e616fd3300da67da0e492e066df01bcf5a5921a71e90d6"
+comment = "//"
+indent = 4
 
 [[language]]
 name = "make"
-also = ["makefile", "mk"]
+also = ["makefile", "gnumakefile", "mk"]
 crate = "tree-sitter-make"
 version = "1.1.1"
 sha256 = "c5998dc7cbcbdab19fae8aefef982bf2d6544513d8d2e69cc44aec4c63810104"
+comment = "#"
+indent = "tab"
 
 [[language]]
 name = "markdown"
@@ -117,6 +131,8 @@ name = "php"
 crate = "tree-sitter-php"
 version = "0.26.0"
 sha256 = "1fe289445372ee2671ec665866ea497f0677826bc1ab3221923d45a44c6b79b5"
+comment = "//"
+indent = 4
 dir = "php"
 injections = ["queries/injections.scm"]
 
@@ -128,16 +144,19 @@ sha256 = "bd8a59be9f0ac131fd8f062eaaba14882b2fa5a6a7882a20134cb1d60df2e625"
 
 [[language]]
 name = "ruby"
-also = ["rb"]
+also = ["rb", "gemfile", "rakefile"]
 crate = "tree-sitter-ruby"
 version = "0.23.1"
 sha256 = "be0484ea4ef6bb9c575b4fdabde7e31340a8d2dbc7d52b321ac83da703249f95"
+comment = "#"
+indent = 2
 
 [[language]]
 name = "swift"
 crate = "tree-sitter-swift"
 version = "0.7.4"
 sha256 = "2688c06564afa397313e0db17d140a73e2c6a47f3884794614246167c9dd5dfd"
+comment = "//"
 injections = ["queries/injections.scm"]
 
 [[language]]
@@ -146,12 +165,15 @@ also = ["sv", "svh", "verilog", "v", "vh"]
 crate = "tree-sitter-systemverilog"
 version = "0.5.0"
 sha256 = "6d24502baf857f6e2b075da31a5ac3a4ecf1297224b29c87ab7ddeadf897542f"
+comment = "//"
 
 [[language]]
 name = "toml"
+also = ["cargo.lock"]
 crate = "tree-sitter-toml-ng"
 version = "0.7.0"
 sha256 = "e9adc2c898ae49730e857d75be403da3f92bb81d8e37a2f918a08dd10de5ebb1"
+comment = "#"
 # (Its query names the whole pair a property, and the key a type.)
 extra = "(pair (bare_key) @property)"
 
@@ -160,6 +182,7 @@ name = "tsx"
 crate = "tree-sitter-typescript"
 version = "0.23.2"
 sha256 = "6c5f76ed8d947a75cc446d5fccd8b602ebf0cde64ccf2ffa434d873d7a575eff"
+comment = "//"
 dir = "tsx"
 highlights = ["@jsx", "queries/highlights.scm"]
 
@@ -169,6 +192,7 @@ also = ["ts", "mts", "cts"]
 crate = "tree-sitter-typescript"
 version = "0.23.2"
 sha256 = "6c5f76ed8d947a75cc446d5fccd8b602ebf0cde64ccf2ffa434d873d7a575eff"
+comment = "//"
 dir = "typescript"
 highlights = ["@javascript", "queries/highlights.scm"]
 
@@ -187,11 +211,15 @@ also = ["yml"]
 crate = "tree-sitter-yaml"
 version = "0.7.2"
 sha256 = "53c223db85f05e34794f065454843b0668ebc15d240ada63e2b5939f43ce7c97"
+comment = "#"
+indent = 2
 
 [[language]]
 name = "zig"
 crate = "tree-sitter-zig"
 version = "1.1.2"
 sha256 = "ab11fc124851b0db4dd5e55983bbd9631192e93238389dcd44521715e5d53e28"
+comment = "//"
+indent = 4
 injections = ["queries/injections.scm"]
 

@@ -5,7 +5,20 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 
-use ed_syntax::{Languages, State};
+use ed_syntax::{Added, Indent, Languages, Place as From, Source, State};
+
+/// Where cargo has the published tree-sitter-json.
+fn json_source() -> PathBuf {
+    // (For this platform alone: the other platforms' packages would all be downloaded.)
+    let rustc = String::from_utf8(Command::new("rustc").arg("-vV").output().unwrap().stdout).unwrap();
+    let host = rustc.lines().find_map(|l| l.strip_prefix("host: ")).unwrap();
+    let mut cargo = Command::new(env!("CARGO"));
+    cargo.args(["metadata", "--format-version", "1", "--filter-platform", host, "--manifest-path", concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")]);
+    let meta = cargo.output().unwrap();
+    let meta: serde_json::Value = serde_json::from_slice(&meta.stdout).expect("cargo metadata");
+    let package = meta["packages"].as_array().unwrap().iter().find(|p| p["name"] == "tree-sitter-json").unwrap();
+    Path::new(package["manifest_path"].as_str().unwrap()).parent().unwrap().to_owned()
+}
 
 struct Place(PathBuf);
 
@@ -23,15 +36,7 @@ impl Place {
 
     /// The published tree-sitter-json, as "notes", a language of the list this returns.
     fn publish(&self, version: &str) -> String {
-        // (For this platform alone: the other platforms' packages would all be downloaded.)
-        let rustc = String::from_utf8(Command::new("rustc").arg("-vV").output().unwrap().stdout).unwrap();
-        let host = rustc.lines().find_map(|l| l.strip_prefix("host: ")).unwrap();
-        let mut cargo = Command::new(env!("CARGO"));
-        cargo.args(["metadata", "--format-version", "1", "--filter-platform", host, "--manifest-path", concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")]);
-        let meta = cargo.output().unwrap();
-        let meta: serde_json::Value = serde_json::from_slice(&meta.stdout).expect("cargo metadata");
-        let package = meta["packages"].as_array().unwrap().iter().find(|p| p["name"] == "tree-sitter-json").unwrap();
-        let source = Path::new(package["manifest_path"].as_str().unwrap()).parent().unwrap();
+        let source = json_source();
         let to = self.0.join("from/notes");
         std::fs::create_dir_all(&to).unwrap();
         let file = to.join(format!("notes-{version}.crate"));
@@ -90,7 +95,7 @@ fn a_grammar_is_compiled_once_and_used_after_a_restart() {
     // Nothing is left but the grammar.
     let mut left: Vec<String> = std::fs::read_dir(p.0.join("grammars/notes")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     left.sort();
-    assert!(left.len() == 4 && left[2].starts_with("parser-1.0.0-"), "{left:?}");
+    assert!(left.len() == 5 && left[2].starts_with("parser-1.0.0-"), "{left:?}");
     assert_eq!(std::fs::read_dir(p.0.join("grammars")).unwrap().count(), 1);
 }
 
@@ -110,7 +115,7 @@ fn a_newer_version_is_installed_when_asked_and_a_language_removed() {
     assert_eq!(update(&new, &[]), [State::Downloading, State::Compiling, State::Ready]);
     assert_eq!(std::fs::read_to_string(p.0.join("grammars/notes/version")).unwrap(), "2.0.0");
     assert!(colored(&new, "notes"));
-    assert_eq!((new.name("NT"), new.name("rs"), new.name("x")), (Some("notes"), Some("rust"), None));
+    assert_eq!((new.name("NT").as_deref(), new.name("rs").as_deref(), new.name("x")), (Some("notes"), Some("rust"), None));
     assert_eq!(new.uninstall("nt"), Ok(()));
     assert!(!colored(&new, "notes") && !p.0.join("grammars/notes").exists());
     assert_eq!(new.uninstall("nt"), Err("nt isn't installed".into()));
@@ -170,10 +175,139 @@ fn the_users_own_query_is_used_when_it_works() {
     assert_eq!(states(&l, false).last(), Some(&State::Ready));
     let spans = l.highlight(r#"{"a": 1}"#, "notes").unwrap();
     assert_eq!(spans.iter().map(|s| (s.start, s.end, &*s.name)).collect::<Vec<_>>(), [(6, 7, "constant.mine")]);
+    // Another one is used once it is loaded again.
+    std::fs::write(&own, "(number) @constant.other").unwrap();
+    l.forget("notes");
+    assert_eq!(states(&l, false), [State::Ready]);
+    assert_eq!(&*l.highlight("1", "notes").unwrap()[0].name, "constant.other");
     std::fs::write(&own, "(no_such_node) @x").unwrap();
     let l = p.languages(&list);
     assert!(matches!(&states(&l, false)[..], [State::OwnQuery { why }, State::Ready] if why.contains("highlights.scm")));
     assert!(colored(&l, "notes"), "the grammar's own query is kept");
+}
+
+/// A language that Eshvi doesn't list, with the grammar for JSON.
+fn mylang(place: From, dir: &str) -> Added {
+    Added { name: "mylang".into(), extensions: vec!["ml1".into()], comment: Some("#".into()), grammar: Some(Source { place, dir: dir.into() }), ..Added::default() }
+}
+
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().flatten() {
+        let to = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy(&entry.path(), &to);
+        } else {
+            std::fs::copy(entry.path(), to).unwrap();
+        }
+    }
+}
+
+fn mylangs(languages: &Languages) -> Vec<State> {
+    want(languages, &["mylang"], false).into_iter().map(|(_, s)| s).collect()
+}
+
+#[test]
+fn a_language_is_added_with_a_grammar_from_a_folder() {
+    let p = Place::new("folder");
+    let grammar = p.0.join("grammar");
+    for dir in ["src", "queries"] {
+        copy(&json_source().join(dir), &grammar.join("one").join(dir));
+    }
+    let added = mylang(From::Folder(grammar.clone()), "one");
+    let l = p.languages("language = []");
+    let before = l.generation();
+    l.add(vec![added.clone()]);
+    assert!(l.generation() > before);
+    assert_eq!((l.of_file("/a/b.ML1", ""), l.comment("mylang"), l.indent("mylang")), (Some("mylang".into()), Some("#".into()), None));
+    assert!(!colored(&l, "mylang"));
+    assert_eq!(mylangs(&l), [State::Compiling, State::Ready]);
+    assert!(colored(&l, "ml1") && grammar.join("one/src/parser.c").exists());
+    // The same again changes nothing; without it there is no such language.
+    let before = l.generation();
+    l.add(vec![added.clone()]);
+    assert_eq!((l.generation(), mylangs(&l)), (before, vec![State::Ready]));
+    l.add(vec![]);
+    assert!(!colored(&l, "mylang") && l.name("ml1").is_none());
+    // The next start has it, and other names for what it names need no compiler.
+    let next = p.languages("language = []");
+    next.add(vec![Added { aliases: vec![("number".into(), "constant.mine".into())], ..added.clone() }]);
+    assert_eq!(mylangs(&next), [State::Ready]);
+    assert!(next.highlight("1", "mylang").unwrap().iter().any(|s| &*s.name == "constant.mine"));
+    // `:TSUpdate` takes what the folder has now.
+    std::fs::write(grammar.join("one/queries/highlights.scm"), "(number) @number.new").unwrap();
+    let said = Mutex::new(Vec::new());
+    next.update(&[], &|_, state| said.lock().unwrap().push(state));
+    assert_eq!(said.into_inner().unwrap(), [State::Compiling, State::Ready]);
+    assert_eq!(next.highlight("1", "mylang").unwrap().len(), 1);
+    // Another folder is another grammar.
+    next.add(vec![mylang(From::Folder(p.0.join("no-such")), "")]);
+    assert!(matches!(&mylangs(&next)[..], [State::Failed { why, before: false }] if why.contains("there is no folder")));
+    next.add(vec![mylang(From::Folder(grammar), "")]);
+    assert!(matches!(&mylangs(&next)[..], [State::Failed { why, before: false }] if why.contains("no src/parser.c")));
+}
+
+#[test]
+fn a_language_is_added_with_a_grammar_from_a_repository() {
+    let p = Place::new("git");
+    let repository = p.0.join("repository");
+    copy(&json_source().join("src"), &repository.join("src"));
+    let git = |args: &[&str]| {
+        let out = Command::new("git").arg("-C").arg(&repository).args(["-c", "user.name=a", "-c", "user.email=a@example.org", "-c", "commit.gpgsign=false"]).args(args).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "no query"]);
+    let without = git(&["rev-parse", "HEAD"]);
+    copy(&json_source().join("queries"), &repository.join("queries/json"));
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "a query"]);
+    let with = git(&["rev-parse", "HEAD"]);
+    git(&["commit", "--quiet", "--allow-empty", "-m", "more"]);
+    let url = format!("file://{}", repository.display());
+    let at = |revision: &str| vec![mylang(From::Git { url: url.clone(), revision: revision.into() }, "")];
+    let l = p.languages("language = []");
+    // The first digits of a commit, as the web shows them.
+    l.add(at(&with[..7]));
+    assert_eq!(mylangs(&l), [State::Downloading, State::Compiling, State::Ready]);
+    assert!(colored(&l, "mylang"));
+    // Another commit in `init.lua` is installed, and one that fails leaves what is there.
+    l.add(at(&without));
+    let said = mylangs(&l);
+    assert!(matches!(&said[..], [State::Downloading, State::Failed { why, .. }] if why.contains("no queries/highlights.scm")), "{said:?}");
+    l.add(at(&with));
+    assert_eq!(mylangs(&l), [State::Downloading, State::Compiling, State::Ready]);
+    l.add(at("abcdef1"));
+    let said = mylangs(&l);
+    assert!(matches!(&said[..], [State::Downloading, State::Failed { why, .. }] if why.contains("has no commit abcdef1")), "{said:?}");
+    let said = mylangs(&l);
+    assert!(matches!(&said[..], [State::Failed { before: true, .. }]), "{said:?}");
+    l.add(at("--upload-pack=x"));
+    assert!(matches!(&mylangs(&l)[..], [State::Downloading, State::Failed { .. }]));
+}
+
+#[test]
+fn what_init_lua_says_of_a_language_there_is() {
+    let p = Place::new("facts");
+    let l = p.languages(&p.publish("1.0.0"));
+    assert_eq!((l.indent("rust"), l.comment("rust").as_deref()), (Some(Indent::Spaces(4)), Some("//")));
+    let of = |name: &str| Added { name: name.into(), ..Added::default() };
+    l.add(vec![
+        Added { indent: Some(Indent::Tab), extensions: vec![".rst".into()], ..of("rs") },
+        Added { comment: Some("//!".into()), ..of("rust") },
+        Added { indent: Some(Indent::Spaces(3)), extensions: vec!["Notesfile".into()], ..of("nt") },
+        Added { extensions: vec!["plain".into()], ..of("plain") },
+        of("../bad"),
+    ]);
+    assert_eq!((l.indent("rust"), l.comment("rust").as_deref(), l.of_file("a.rst", "").as_deref()), (Some(Indent::Tab), Some("//!"), Some("rust")));
+    assert_eq!((l.indent("notes"), l.of_file("x/Notesfile", "").as_deref()), (Some(Indent::Spaces(3)), Some("notes")));
+    assert!(l.highlight("fn f() {}", "rust").is_some() && l.name("../bad").is_none());
+    // The listed one is still installed from where it is published.
+    assert_eq!(states(&l, false).last(), Some(&State::Ready));
+    let said = want(&l, &["plain"], false);
+    assert!(matches!(&said[..], [(_, State::Failed { why, .. })] if why.contains("without a grammar")), "{said:?}");
 }
 
 /// Every listed language, from crates.io: `cargo test -p ed-syntax --test install -- --ignored --nocapture`

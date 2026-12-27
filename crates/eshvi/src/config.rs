@@ -102,6 +102,15 @@ pub const NEW_INIT: &str = r##"-- How Eshvi edits. (Its looks are in config.toml
 
 -- Languages to have colors for, beside those that come with Eshvi.
 -- treesitter.install({ "cpp", "bash", "markdown" })
+
+-- A language of your own, or something else for one there is.
+-- language.add("mylang", {
+--   extensions = { "ml1" },
+--   comment = "#",
+--   indent = 2,                 -- or "tab"
+--   grammar = { url = "https://github.com/me/tree-sitter-mylang", revision = "4f2a9c1" },
+-- })
+-- language.add("rust", { indent = 2 })
 "##;
 
 impl Config {

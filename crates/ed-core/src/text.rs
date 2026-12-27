@@ -111,6 +111,9 @@ impl Text {
         self.0.to_string()
     }
 
+    pub fn rope(&self) -> &Rope {
+        &self.0
+    }
 }
 
 /// The text as vimlet sees it: when its last line is empty, with a line feed after that too.
