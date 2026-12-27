@@ -405,3 +405,52 @@ fn what_git_has_otherwise_is_marked() {
     app.settle();
     assert_eq!(changes(&app), [None]);
 }
+
+#[test]
+fn changes_are_staged_and_undone_one_by_one() {
+    use Change::*;
+    let folder = Folder::new();
+    // (In a folder of the repository's, and with a name git would quote.)
+    std::fs::create_dir(folder.0.join("work/sub")).unwrap();
+    let path = folder.file("sub/a \"ä\".txt", "one\ntwo\nthree\nfour\nfive\n");
+    let out = folder.file("b.txt", "b\n");
+    git(&folder, &["init", "-q"]);
+    git(&folder, &["add", "."]);
+    git(&folder, &["commit", "-qm", "first"]);
+    let mut app = App::new(&folder);
+    app.engine.send(Command::ViewSize { view: ViewId(1), rows: 20, columns: 40 });
+    app.open(&path);
+    app.keys("xjjdGoend<Esc>gg");
+    app.until("the changes are marked", |a| changes(a) == [Some(Modified), None, Some(Modified)]);
+    let line = |app: &App| app.view().cursors[0].pos.line;
+    app.keys("]c");
+    assert_eq!(line(&app), 2);
+    app.keys("]c");
+    assert_eq!(line(&app), 0, "after the last comes the first");
+    app.keys("[c");
+    assert_eq!(line(&app), 2);
+    // Staged without being saved, and the other one isn't.
+    app.keys("<Space>hs");
+    app.until("it is staged", |a| changes(a) == [Some(Modified), None, None]);
+    let staged = |folder: &Folder| {
+        let show = std::process::Command::new("git").arg("-C").arg(folder.0.join("work/sub")).args(["cat-file", "blob", ":./a \"ä\".txt"]).output().unwrap();
+        String::from_utf8(show.stdout).unwrap()
+    };
+    assert_eq!(staged(&folder), "one\ntwo\nend\n");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\ntwo\nthree\nfour\nfive\n");
+    // Nothing is left of the other, and that can be undone.
+    app.keys("gg<Space>hr");
+    app.until("nothing is different", |a| changes(a) == [None; 3]);
+    assert_eq!(app.view().lines[0].text.as_ref(), "one");
+    app.keys("u");
+    app.until("it is different again", |a| changes(a)[0] == Some(Modified));
+    app.keys("jx:UndoChange<CR>");
+    app.until("the second line is as it was", |a| changes(a) == [Some(Modified), None, None]);
+    // Without a change there is nothing to do.
+    app.keys(":StageChange<CR>");
+    app.until("that is said", |a| a.news.iter().any(|e| matches!(e, Event::Message { text, .. } if text.contains("no change here"))));
+    app.open(&out);
+    app.keys("]c");
+    app.settle();
+    assert_eq!(line(&app), 0);
+}

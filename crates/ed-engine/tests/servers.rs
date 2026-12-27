@@ -155,8 +155,16 @@ fn problems() {
     assert_eq!((app.view().lines[1].problem, app.view().lines[2].problem), (None, Some(Severity::Error)));
     let of = |app: &App| last(app, |e| if let Event::Problems(p) = e { Some(p.iter().map(|p| (p.path.file_name().unwrap().to_str().unwrap().to_owned(), p.errors, p.warnings)).collect::<Vec<_>>()) } else { None });
     app.until("they are counted", |a| of(a) == Some(vec![("a.fake".into(), 2, 1)]));
+    // All of them are only said to who wants to know, from when that is.
+    let list = |app: &App| last(app, |e| if let Event::ProblemList(l) = e { Some(l.iter().flat_map(|(_, of)| of).map(|d| (d.start.line, d.message.clone())).collect::<Vec<_>>()) } else { None });
+    assert_eq!(list(&app), None);
+    app.send(Command::ListProblems(true));
+    let (odd, wrong) = ("odd is odd".to_owned(), "wrong is wrong".to_owned());
+    app.until("they are listed", |a| list(a) == Some(vec![(0, odd.clone()), (0, wrong.clone()), (2, wrong.clone())]));
     // They stay with their text.
     app.keys("Oabove<Esc>");
+    app.until("they are listed there", |a| list(a) == Some(vec![(1, odd.clone()), (1, wrong.clone()), (3, wrong.clone())]));
+    app.send(Command::ListProblems(false));
     assert_eq!(app.view().lines[1].problem, Some(Severity::Error));
     app.keys("]d");
     let found = |app: &App| popup(app).map(|p| match p.about {

@@ -1,6 +1,7 @@
 //! The title bar and the status bar.
 
 use super::*;
+use ui::title_bar::{show_toggles, LayoutToggle};
 
 impl VimApp {
     pub(super) fn paint_statuslines(&mut self, painter: &egui::Painter, cell_pos: &dyn Fn(i64, i64) -> Pos2, screen: Rect) {
@@ -192,15 +193,7 @@ impl VimApp {
     /// of the agents: waiting (the warning color), running (pulsing), or one idle and unseen.
     fn agent_dot(&self, ctx: &egui::Context, chrome: &Chrome) -> Option<egui::Color32> {
         let signal = (!self.agent_shown()).then(|| self.agents.signal()).flatten()?;
-        let accent = chrome.accent;
-        Some(match signal {
-            super::agent::Signal::Waiting => crate::decorations::DecoColors::from_editor(&self.editor).warning,
-            super::agent::Signal::Running => {
-                ctx.request_repaint_after(Duration::from_millis(50));
-                accent.gamma_multiply(0.55 + 0.45 * (ctx.input(|i| i.time) as f32 * 4.0).sin())
-            }
-            super::agent::Signal::Unseen => accent,
-        })
+        Some(signal.color(ctx, chrome.accent, crate::decorations::DecoColors::from_editor(&self.editor).warning))
     }
 
     /// Full screen hides the title bar and its toggles: while an agent's dot would show on
@@ -213,24 +206,7 @@ impl VimApp {
         }
         let chrome = Chrome::from_editor(&self.editor);
         let Some(dot) = self.agent_dot(ctx, &chrome) else { return };
-        let height = self.tab_height();
-        let size = Vec2::new((height * 0.85).round(), style::button_size(height));
-        let r = Rect::from_min_size(Pos2::new(self.grid_area.max.x - size.x - 6.0, self.grid_area.min.y + 4.0), size);
-        let clicked = egui::Area::new(egui::Id::unique("eshvi-fullscreen-agent"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(r.min)
-            .show(ctx, |ui| {
-                let (r, resp) = ui.allocate_exact_size(size, egui::Sense::CLICK);
-                let resp = resp.on_hover_text(LayoutToggle::Agent.tooltip());
-                let p = ui.painter();
-                p.rect_filled(r, style::RADIUS, chrome.panel);
-                style::paint_button_fill(p, r, &chrome, chrome.panel, resp.hovered(), false);
-                let s = (height * 0.5).round();
-                paint_layout_toggle(p, LayoutToggle::Agent, r.center(), s, false, chrome.text(resp.hovered()));
-                paint_agent_dot(p, r.center(), s, chrome.panel, dot);
-                resp.clicked()
-            })
-            .inner;
+        let clicked = ui::title_bar::agent_toggle_over(ctx, self.grid_area.right_top(), self.tab_height(), dot, &chrome);
         if clicked {
             self.bridge.send(UiCommand::Command("EshviAgent toggle".into()));
         }
@@ -320,23 +296,7 @@ impl VimApp {
                         icons = pill_icons;
                     }
                 }
-                let mut x = rect.max.x - 8.0;
-                for &(toggle, on) in toggles.iter().rev() {
-                    let r = Rect::from_center_size(Pos2::new(x - size.x / 2.0, middle), size);
-                    x -= size.x + 2.0;
-                    let resp = ui
-                        .interact(r, ui.scope_id().with(("toggle", toggle as u8)), egui::Sense::CLICK)
-                        .on_hover_text(toggle.tooltip());
-                    style::paint_button_fill(ui.painter(), r, &chrome, panel, resp.hovered(), false);
-                    let color = chrome.text(on || resp.hovered());
-                    paint_layout_toggle(ui.painter(), toggle, r.center(), (height * 0.5).round(), on, color);
-                    if let (LayoutToggle::Agent, Some(dot)) = (toggle, agent_dot) {
-                        paint_agent_dot(ui.painter(), r.center(), (height * 0.5).round(), panel, dot);
-                    }
-                    if resp.clicked() {
-                        clicked = Some(toggle);
-                    }
-                }
+                clicked = show_toggles(ui, rect, middle, &toggles, agent_dot, &chrome);
             });
         match clicked {
             Some(LayoutToggle::Explorer) => self.explorer_command("toggle"),
@@ -471,58 +431,6 @@ fn title_tabs(
         command = Some("tabnew".into());
     }
     (command, icons)
-}
-
-/// The title bar's layout toggles.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LayoutToggle {
-    Explorer,
-    Panel,
-    Agent,
-}
-
-impl LayoutToggle {
-    fn tooltip(self) -> &'static str {
-        match self {
-            Self::Explorer => "Toggle Side Bar (⌘B)",
-            Self::Panel => "Toggle Panel (⌘J)",
-            Self::Agent => "Toggle Agent (⌥⌘B)",
-        }
-    }
-}
-
-/// A layout toggle's icon, `s` points tall, around `c`: the window with its
-/// sidebar, bottom panel or right panel, filled while shown (VS Code's
-/// layout icons).
-/// The agents' dot on the agent toggle's icon (`s` its size, centred on `c`): at its top
-/// right corner, ringed in `ring` (what it's drawn on) to stand off it.
-fn paint_agent_dot(p: &egui::Painter, c: Pos2, s: f32, ring: egui::Color32, dot: egui::Color32) {
-    let at = c + Vec2::new(s * 0.575, -s * 0.5);
-    p.circle_filled(at, 4.0, ring);
-    p.circle_filled(at, 3.0, dot);
-}
-
-pub(super) fn paint_layout_toggle(p: &egui::Painter, toggle: LayoutToggle, c: Pos2, s: f32, on: bool, color: egui::Color32) {
-    let stroke = egui::Stroke::new(style::STROKE, color);
-    let frame = Rect::from_center_size(c, Vec2::new(s * 1.15, s)).shrink(0.5);
-    p.rect_stroke(frame, style::BAR_RADIUS, stroke, egui::StrokeKind::Inside);
-    let part = match toggle {
-        LayoutToggle::Explorer => Rect::from_min_max(frame.min, Pos2::new(frame.min.x + frame.width() * 0.36, frame.max.y)),
-        LayoutToggle::Panel => Rect::from_min_max(Pos2::new(frame.min.x, frame.min.y + frame.height() * 0.5), frame.max),
-        LayoutToggle::Agent => Rect::from_min_max(Pos2::new(frame.max.x - frame.width() * 0.36, frame.min.y), frame.max),
-    };
-    if on {
-        p.rect_filled(part, style::BAR_RADIUS, color);
-    } else {
-        // The divider ends inside the frame's stroke: drawn to the frame's
-        // outer edge, its anti-aliased ends stuck out past the rounded frame.
-        let inner = frame.shrink(style::STROKE);
-        match toggle {
-            LayoutToggle::Explorer => p.vline(part.max.x, inner.y_range(), stroke),
-            LayoutToggle::Panel => p.hline(inner.x_range(), part.min.y, stroke),
-            LayoutToggle::Agent => p.vline(part.min.x, inner.y_range(), stroke),
-        };
-    }
 }
 
 #[cfg(test)]

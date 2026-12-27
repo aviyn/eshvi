@@ -1,6 +1,6 @@
 //! Where a diff's two sides come from, and the thread that reads them: `git
 //! show <ref>:<path>`, the index (`git show :<path>`), the file on disk, or
-//! nothing (a new file's left side). No round trip through Neovim. Reading,
+//! nothing (a new file's left side). Nothing is asked of the editor. Reading,
 //! diffing and syntax coloring a file run on worker threads, those the view
 //! wants now first; a long file's colors follow its diff in a message of
 //! their own.
@@ -12,11 +12,10 @@ use std::process::Command;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 
 use egui::Color32;
-use ui::code::CodeColors;
+use crate::code::CodeColors;
 
 use super::model::{self, Body, Content, Shown};
 use crate::git::Commit;
-use crate::syntect_colors::Theme;
 
 /// Where one side of a file is read from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,7 +96,7 @@ pub fn compared(left: &Side, right: &Side) -> String {
 /// What a view can do to the changes it shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
-    /// Nothing: a commit's diff, or one from Neovim's own history.
+    /// Nothing: a commit's diff, or one of a file's history.
     #[default]
     ReadOnly,
     /// The agents' changes: revert a change or a file, accept a file.
@@ -163,7 +162,7 @@ pub fn read_sides(top: &Path, spec: &FileSpec) -> (Content, Content) {
 }
 
 /// A colored stretch of a line.
-pub type Span = ui::code::Span;
+pub type Span = crate::code::Span;
 
 /// The syntax colors of both sides' lines: of those shown, `None` for those not colored
 /// (hidden in a fold when the colors were made).
@@ -220,14 +219,14 @@ pub struct Loaded {
     pub status: Status,
 }
 
-/// What syntax coloring needs: the colorscheme's theme and the plain text color.
+/// What syntax coloring needs: what colors code, and the plain text color.
 #[derive(Clone)]
 pub struct Coloring {
-    pub theme: Arc<Theme>,
+    pub theme: Arc<dyn CodeColors>,
     pub fg: Color32,
 }
 
-pub use ui::code::language;
+pub use crate::code::language;
 
 /// A file with more lines than this (on its longer side) is sent as its diff
 /// first and its colors after: coloring takes far longer than diffing (half a
@@ -589,7 +588,7 @@ mod tests {
     }
 
     fn coloring() -> Coloring {
-        let theme = Arc::new(Theme(syntect::highlighting::ThemeSet::load_defaults().themes["base16-ocean.dark"].clone()));
+        let theme = Arc::new(crate::syntect_colors::Theme(syntect::highlighting::ThemeSet::load_defaults().themes["base16-ocean.dark"].clone()));
         Coloring { theme, fg: Color32::WHITE }
     }
 
@@ -647,7 +646,7 @@ mod tests {
     fn a_loaded_file_has_syntax_colors_when_there_is_a_theme() {
         let repo = Repo::new("colors");
         repo.write("a.rs", "fn main() {\n    let x = 1;\n}\n");
-        let theme = Arc::new(Theme(syntect::highlighting::ThemeSet::load_defaults().themes["base16-ocean.dark"].clone()));
+        let theme = Arc::new(crate::syntect_colors::Theme(syntect::highlighting::ThemeSet::load_defaults().themes["base16-ocean.dark"].clone()));
         let coloring = Coloring { theme, fg: Color32::WHITE };
         let mut s = spec(Side::Missing, Side::Disk);
         s.path = "a.rs".into();

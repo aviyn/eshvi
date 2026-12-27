@@ -8,6 +8,7 @@ pub struct Folders {
     config: PathBuf,
     data: PathBuf,
     state: PathBuf,
+    cache: PathBuf,
 }
 
 /// Eshvi-n's things in Eshvi's folders.
@@ -23,14 +24,14 @@ impl Folders {
     pub fn from_env() -> Option<Self> {
         let home = std::env::var_os("HOME").map(PathBuf::from)?;
         let xdg = |var: &str, default: &str| std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(default)).join("eshvi");
-        Some(Self { config: xdg("XDG_CONFIG_HOME", ".config"), data: xdg("XDG_DATA_HOME", ".local/share"), state: xdg("XDG_STATE_HOME", ".local/state"), home })
+        Some(Self { config: xdg("XDG_CONFIG_HOME", ".config"), data: xdg("XDG_DATA_HOME", ".local/share"), state: xdg("XDG_STATE_HOME", ".local/state"), cache: xdg("XDG_CACHE_HOME", ".cache"), home })
     }
 
     /// In a home folder where nothing says otherwise.
     #[cfg(test)]
     pub fn under(home: &Path) -> Self {
         let at = |p: &str| home.join(p).join("eshvi");
-        Self { home: home.to_owned(), config: at(".config"), data: at(".local/share"), state: at(".local/state") }
+        Self { home: home.to_owned(), config: at(".config"), data: at(".local/share"), state: at(".local/state"), cache: at(".cache") }
     }
 
     /// Whether they hold what Eshvi-n left. The same rule as its `--move-old-folders`
@@ -79,6 +80,11 @@ impl Folders {
 
     pub fn bookmarks(&self) -> PathBuf {
         self.state.join("bookmarks.json")
+    }
+
+    /// Where Claude Code's hooks say what it does.
+    pub fn agents(&self) -> PathBuf {
+        self.cache.join("agent")
     }
 
     pub fn home(&self) -> &Path {

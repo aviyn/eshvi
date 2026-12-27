@@ -369,7 +369,7 @@ impl VimApp {
             || self.picker.is_open()
             || self.term_debug_has_selection()
             || self.focused_terminal().is_some_and(|v| v.terminal().has_selection())
-            || ctx.memory(|m| m.has_focus(problems_filter_id()));
+            || ctx.memory(|m| m.has_focus(ui::bottom_panel::filter_id()));
         // The Markdown previews: for a Markdown file (or its preview).
         let cur_win = self.editor.windows.get(&self.editor.cursor.grid).map(|w| w.win);
         let cur_preview = cur_win.and_then(|w| self.preview.win(w));

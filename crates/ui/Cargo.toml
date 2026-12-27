@@ -10,6 +10,8 @@ publish = false
 [dependencies]
 grid.workspace = true
 lists.workspace = true
+# The terminals (`terminal_view.rs`).
+term.workspace = true
 log.workspace = true
 egui.workspace = true
 png.workspace = true
@@ -31,6 +33,9 @@ grep-searcher.workspace = true
 grep-regex.workspace = true
 grep-matcher.workspace = true
 arboard.workspace = true
+# Source Control: when git ran, how long ago a commit was, and the diff view's diffs.
+chrono.workspace = true
+similar.workspace = true
 # Open and save dialogs.
 rfd.workspace = true
 # (eframe's and rfd's version.)

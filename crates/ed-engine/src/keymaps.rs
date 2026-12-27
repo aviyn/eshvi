@@ -3,7 +3,21 @@
 use ed_proto::{keys, Key, Keymap, Mode};
 
 /// Those that are there unless `init.lua` has others for the same keys.
-const OWN: [(&str, &str); 3] = [("<Space>ss", ":PickSymbols"), ("<Space>sS", ":PickProjectSymbols"), ("<Space>sd", ":PickProblems")];
+const OWN: [(&str, &str, &str); 12] = [
+    ("n", "<Space>ss", ":PickSymbols"),
+    ("n", "<Space>sS", ":PickProjectSymbols"),
+    ("n", "<Space>sd", ":PickProblems"),
+    ("n", "<Space>sg", ":PickGrep"),
+    ("nv", "<Space>sw", ":PickGrepWord"),
+    ("n", "<Space>sB", ":PickGrepOpen"),
+    ("n", "<Space>hs", ":StageChange"),
+    ("n", "<Space>hr", ":UndoChange"),
+    // (As between the panels.)
+    ("n", "<C-h>", "<C-w>h"),
+    ("n", "<C-j>", "<C-w>j"),
+    ("n", "<C-k>", "<C-w>k"),
+    ("n", "<C-l>", "<C-w>l"),
+];
 
 pub struct Keymaps {
     maps: Vec<Map>,
@@ -28,7 +42,7 @@ impl Default for Keymaps {
 impl Keymaps {
     pub fn set(&mut self, maps: Vec<Keymap>) {
         self.typed.clear();
-        let own = OWN.map(|(keys, to)| Keymap { modes: "n".into(), keys: keys.into(), to: to.into() });
+        let own = OWN.map(|(modes, keys, to)| Keymap { modes: modes.into(), keys: keys.into(), to: to.into() });
         // (Of two for the same keys, the last one counts.)
         self.maps = own.into_iter().chain(maps).map(|m| Map { modes: m.modes, keys: keys(&m.keys), to: target(&m.to) }).collect();
     }

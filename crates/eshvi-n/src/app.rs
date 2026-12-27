@@ -16,6 +16,7 @@ use crate::debug::Screenshotter;
 use crate::explorer_view::{self, ExplorerColors, ExplorerView};
 use crate::decorations::{DecoColors, Decorations, Problems};
 use crate::git::{GitOpsWorker, GitStatusWorker};
+use crate::neovim_diff;
 use crate::scm_view::{self, ScmView};
 use crate::icons::{IconTextures, IconTheme};
 use crate::fonts::{self, FontSpec, GridFonts};
@@ -29,7 +30,6 @@ use crate::side_bar::{self, SideView};
 use crate::renderer::{rgb, EguiGridRenderer, GridRenderer, LayerStyle, StatusLook};
 
 mod actions;
-mod agent;
 mod agent_panel;
 mod bottom_panel;
 mod chrome;
@@ -52,10 +52,8 @@ mod windows;
 
 use ui::status_bar::mode_color;
 use crate::style::{self, panel_bg, Chrome, Glyph};
-use tabs::problems_filter_id;
-use ui::style::digits_middle;
 use ui::tab_strip::{cut_title, paint_tab, show_strip_tooltip, tab_width, TabLook};
-use diff::Include;
+use crate::changes::Include;
 
 pub const DEFAULT_FONT_SIZE: f32 = 13.0;
 
@@ -326,7 +324,9 @@ pub struct VimApp {
     /// The bottom panel: Problems and terminals (`[terminal]`).
     bottom: bottom_panel::BottomPanel,
     /// The agent panel (`[agent]`).
-    agents: agent_panel::NativeAgents,
+    agents: ui::agent_panel::AgentPanel,
+    /// The shown agent's process and folder as `ide.lua` was last told.
+    agent_told: Option<Option<(u32, String)>>,
     /// Its place among the open windows. (Last: given up once the rest is gone.)
     seat: crate::open_windows::Seat,
 }
@@ -668,7 +668,8 @@ impl VimApp {
             term_debug: None,
             focus: Focus::Editor,
             bottom: bottom_panel::BottomPanel::new(),
-            agents: agent_panel::NativeAgents::new(agent_panel::tools(&config.agent.command, &config.agent.commands)),
+            agents: ui::agent_panel::AgentPanel::new(ui::agent_panel::tools(&config.agent.command, &config.agent.commands)),
+            agent_told: None,
             blink: Blink::new(config.cursor_blink.unwrap_or(true)),
             config,
         };
@@ -742,8 +743,8 @@ impl VimApp {
     }
 
     /// What would end with this window.
-    fn busy(&self) -> crate::open_windows::Busy {
-        let agents = self.agents.data.values().filter(|t| !t.exited).map(|t| (t.shown_title().to_owned(), t.activity.state)).collect();
+    fn busy(&self) -> crate::quit_confirm::Busy {
+        let agents = self.agents.busy();
         let terminals = self
             .bottom
             .tabs
@@ -751,9 +752,9 @@ impl VimApp {
             .iter()
             .filter(|t| !t.exited)
             .filter_map(|t| t.foreground.clone())
-            .map(|name| crate::open_windows::Program { name, folder: None })
+            .map(|name| crate::quit_confirm::Program { name, folder: None })
             .collect();
-        crate::open_windows::Busy { agents, terminals }
+        crate::quit_confirm::Busy { agents, terminals }
     }
 
     /// To full screen, as the window was the last time; again if macOS didn't.
@@ -973,7 +974,7 @@ impl VimApp {
     /// changed or a git period has passed (it is two small file reads).
     fn read_file_head(&mut self) {
         let path = std::path::Path::new(&self.status.path);
-        let fresh = self.file_head.as_ref().is_some_and(|h| h.file == path && h.read.elapsed() < scm::GIT_PERIOD);
+        let fresh = self.file_head.as_ref().is_some_and(|h| h.file == path && h.read.elapsed() < crate::git::GIT_PERIOD);
         if fresh {
             return;
         }
@@ -1006,7 +1007,7 @@ impl VimApp {
             self.changes.refresh();
         }
         let Some(root) = self.git_dir() else { return };
-        const PERIOD: std::time::Duration = scm::GIT_PERIOD;
+        const PERIOD: std::time::Duration = crate::git::GIT_PERIOD;
         // (`self.focused` is brought up to date after this: a window that has
         // just gained focus still reads as unfocused here.)
         let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
@@ -1029,7 +1030,7 @@ impl VimApp {
         // early, or after a forced read not due yet, and put it off a whole
         // period more).
         if focused {
-            ctx.request_repaint_after(scm::wait_for_git(self.git.since_last()));
+            ctx.request_repaint_after(crate::git::wait_for_git(self.git.since_last()));
         }
     }
 
@@ -1564,13 +1565,13 @@ impl VimApp {
                         Some(crate::changes_popup::Action::ReviewAll) => {
                             // (Offered only when every section is in one place.)
                             let top = self.changes.sections(current).first().map(|s| s.top.clone());
-                            if let Some(req) = top.and_then(|top| self.changes_request(&top, Include::All)) {
+                            if let Some(req) = top.and_then(|top| self.changes.request(&top, Include::All)) {
                                 self.open_diff(&ctx, req);
                             }
                             self.changes.popup = false;
                         }
                         Some(crate::changes_popup::Action::ReviewSection(top, paths)) => {
-                            if let Some(req) = self.changes_request(&top, Include::Files(&paths)) {
+                            if let Some(req) = self.changes.request(&top, Include::Files(&paths)) {
                                 self.open_diff(&ctx, req);
                             }
                             self.changes.popup = false;
@@ -1583,7 +1584,7 @@ impl VimApp {
                         }
                         Some(crate::changes_popup::Action::Diff(top, path)) if self.config.agent.diff == crate::config::DiffView::Native => {
                             // That file alone ("Review All" shows them all).
-                            if let Some(req) = self.changes_request(&top, Include::File(&path)) {
+                            if let Some(req) = self.changes.request(&top, Include::File(&path)) {
                                 self.open_diff(&ctx, req);
                             }
                             self.changes.popup = false;
@@ -1592,7 +1593,7 @@ impl VimApp {
                             let deleted = self.changes.sections(current).iter().any(|s| s.top == top && s.files.iter().any(|f| f.path == path && f.status == 'D'));
                             if let Some(place) = self.changes.place(&top) {
                                 let spec = scm_view::DiffSpec { top: top.clone(), base: place.base.clone(), path, deleted, ..Default::default() };
-                                self.bridge.send(spec.lua(self.config.agent.diff.name()));
+                                self.bridge.send(neovim_diff::diff_lua(&spec, self.config.agent.diff.name()));
                             }
                             self.changes.popup = false;
                         }

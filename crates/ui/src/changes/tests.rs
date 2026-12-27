@@ -1237,3 +1237,17 @@ fn a_commit_is_taken_in_when_gits_status_is_read() {
     settle(&mut c, |c| c.is_empty());
     let _ = std::fs::remove_dir_all(repo);
 }
+
+#[test]
+fn the_comparison_names_where_it_starts() {
+    assert_eq!(compared_text(false), "before the agents → now");
+    assert_eq!(compared_text(true), "where it branched off → now");
+}
+
+#[test]
+fn include_takes_what_it_names() {
+    let two = vec!["a".to_owned(), "b".to_owned()];
+    assert!(Include::File("a").takes("a") && !Include::File("a").takes("b"));
+    assert!(Include::Files(&two).takes("b") && !Include::Files(&two).takes("c"));
+    assert!(Include::All.takes("anything"));
+}

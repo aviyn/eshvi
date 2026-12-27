@@ -13,8 +13,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ed_core::{Ask, Core, Indent, Macro, Options, Out};
-use ed_proto::{keys, Command, CommandLine, Do, Event, FileId, Frame, Key, Listed, Mode, PickerItem, Pos, Side, Tab, Unsaved};
+use ed_core::{Ask, Core, Indent, Macro, OnChange, Options, Out};
+use ed_proto::{keys, Command, CommandLine, Do, Event, FileId, Frame, Grep, Key, Listed, Mode, PickerItem, Pos, Side, Tab, Unsaved};
 
 use ed_syntax::Languages;
 
@@ -208,7 +208,12 @@ impl State {
         }
         self.show_help();
         self.colors.look(&mut self.core);
-        self.changes.look(&self.core);
+        for staged in self.changes.look(&self.core) {
+            match staged {
+                Ok(path) => self.events.push(Event::Staged(path)),
+                Err(why) => self.message(true, why),
+            }
+        }
         let frame = frame::frame(&self.core, &self.colors, &self.changes, &self.help);
         if self.frame.as_ref() != Some(&frame) {
             self.frame = Some(frame.clone());
@@ -323,6 +328,7 @@ impl State {
             Command::MoveSplit { view, target, to } => self.core.move_view(view, target, to),
             Command::PathRenamed { from, to } => self.renamed(&from, &to),
             Command::PathDeleted(_) | Command::CheckFiles => self.check_files(),
+            Command::ListProblems(wanted) => self.want_problems(wanted),
             Command::Recover { file, restore } => self.recover(file, restore),
             Command::Workspace(folders) if folders.is_empty() => {}
             Command::Workspace(folders) => self.folders = folders,
@@ -453,8 +459,19 @@ impl State {
             Do::References => self.asked(Ask::References, view, file, self.cursor()),
             Do::NextProblem => self.asked(Ask::NextDiagnostic, view, file, self.cursor()),
             Do::PreviousProblem => self.asked(Ask::PreviousDiagnostic, view, file, self.cursor()),
+            Do::NextChange | Do::PreviousChange | Do::StageChange | Do::UndoChange => {
+                let what = match what {
+                    Do::NextChange => OnChange::Next,
+                    Do::PreviousChange => OnChange::Previous,
+                    Do::StageChange => OnChange::Stage,
+                    _ => OnChange::Undo,
+                };
+                self.on_change(what, file, self.cursor().line as usize);
+            }
             Do::Symbols => self.asked(Ask::Symbols, view, file, self.cursor()),
             Do::ProjectSymbols => self.asked(Ask::ProjectSymbols, view, file, self.cursor()),
+            Do::Grep if selecting => self.core.keys(":PickGrepWord<CR>"),
+            Do::Grep => self.events.push(Event::Grep(Grep::Pattern(String::new()))),
             Do::Problems => self.asked(Ask::Problems, view, file, self.cursor()),
         }
     }
@@ -472,6 +489,21 @@ impl State {
 
     fn file(&self) -> FileId {
         self.core.file_of(self.core.active()).expect("a split shows a file")
+    }
+
+    /// Do something with what is different from what git has.
+    fn on_change(&mut self, what: OnChange, file: FileId, line: usize) {
+        match what {
+            OnChange::Next | OnChange::Previous => match self.changes.next(&self.core, file, line, what == OnChange::Previous) {
+                Some(line) => self.jump(file, Pos::new(line as u32, 0)),
+                None => self.message(false, "Nothing is different from what git has"),
+            },
+            OnChange::Stage => self.changes.stage(&self.core, file, line),
+            OnChange::Undo => match self.changes.undone(&self.core, file, line) {
+                Some(change) => self.change(file, vec![change]),
+                None => self.message(false, "There is no change here to undo"),
+            },
+        }
     }
 
     /// Do what the core asks for.
@@ -507,8 +539,12 @@ impl State {
                         self.note(Ok(did));
                     }
                     Out::Ask { what, view, file, pos } => self.asked(what, view, file, pos),
+                    Out::Change { what, file, pos } => self.on_change(what, file, pos.line as usize),
                     Out::Languages { what, names } => self.events.push(Event::Languages { what, names }),
                     Out::PickFiles => self.events.push(Event::PickFiles),
+                    Out::Grep(what) => self.events.push(Event::Grep(what)),
+                    Out::Panel(panel) => self.events.push(Event::Panel(panel)),
+                    Out::Leave(side) => self.events.push(Event::Leave(side)),
                     Out::Macro(what) => self.macros(what),
                     Out::ConfigReload => self.events.push(Event::ConfigReload),
                     Out::Closed { file } => {

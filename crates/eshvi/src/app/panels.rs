@@ -1,17 +1,19 @@
 //! What is around the text: the explorer, the tabs, the status bar and the file picker.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use ed_proto::{Command, Do, FileId, Mode, Pos, Side, Tab, Unsaved};
+use ed_proto::{Command, Do, FileId, Grep, Mode, Pos, Side, Tab, Unsaved};
 use egui::{Pos2, Rect, Sense, Vec2};
 use lists::{PickerItem, PickerOpen};
 use ui::decorations::DecoColors;
 use ui::explorer_view::{self, ExplorerColors, ExplorerView};
 use ui::file_dialog::Purpose;
+use ui::focus::Focus;
 use ui::icons::IconTheme;
 use ui::picker::{self, CodeTheme, Look, Subject};
 use ui::popup::PopupTheme;
 use ui::renderer::CellMetrics;
+use ui::scm_view::ScmView;
 use ui::side_bar::{self, SideView};
 use ui::status_bar::{self, Palette};
 use ui::style::{self, Chrome, Glyph};
@@ -65,6 +67,13 @@ impl Window {
         let colors = ExplorerColors::from_chrome(&chrome);
         let theme = PopupTheme::from_editor(&self.editor);
         let mut visible = self.explorer.visible;
+        let (side, count) = (self.side, self.scm.view.change_count());
+        self.scm.view.font_size = self.explorer.font_size;
+        self.scm.view.set_root(self.explorer.active());
+        self.scm.view.set_folders(self.explorer.folders(), self.explorer.active().map(Path::to_path_buf));
+        if !visible || side != SideView::Git {
+            self.scm.view.close_dialogs();
+        }
         let shown = egui::Panel::left("eshvi-explorer")
             .resizable(true)
             .default_size(self.config.explorer.width)
@@ -73,14 +82,35 @@ impl Window {
             .frame(egui::Frame::new().fill(colors.bg))
             .show_collapsible(ui, &mut visible, |ui| {
                 let font = self.panel_font(false);
-                let row = side_bar::row_height(self.explorer.font_size);
-                let (reserved, height) = (ExplorerView::header_reserved(row), self.strip_height());
-                let (header, _) = side_bar::header(ui, SideView::Explorer, None, reserved, row, height, &font, &colors, &[], self.explorer.icons());
-                self.explorer.show(ui, header, &colors, &theme, &self.fonts, &self.decos, &DecoColors::from_editor(&self.editor))
+                let deco = DecoColors::from_editor(&self.editor);
+                let (row, height) = (side_bar::row_height(self.explorer.font_size), self.strip_height());
+                let reserved = if side == SideView::Git { ScmView::header_reserved(row) } else { ExplorerView::header_reserved(row) };
+                let (header, picked) = side_bar::header(ui, side, Some(count), reserved, row, height, &font, &colors, &[], self.explorer.icons());
+                let (mut files, mut git) = (Vec::new(), Vec::new());
+                if side == SideView::Git {
+                    git = self.scm.view.show(ui, header, &colors, &theme, &self.fonts, &deco, self.focus == Focus::Side);
+                } else {
+                    files = self.explorer.show(ui, header, &colors, &theme, &self.fonts, &self.decos, &deco);
+                }
+                (files, git, picked)
             });
         self.explorer.visible = visible;
-        for action in shown.map(|s| s.inner).unwrap_or_default() {
+        // (A click in it gave it the keyboard.)
+        if self.explorer.focused && self.focus != Focus::Side {
+            self.set_focus(Focus::Side);
+        }
+        let Some((files, git, picked)) = shown.map(|s| s.inner) else { return };
+        self.side = picked.unwrap_or(self.side);
+        for action in files {
             self.explorer_action(&ctx, action);
+        }
+        self.diff_opened = false;
+        for action in git {
+            self.scm_action(&ctx, action);
+        }
+        // (The click that opened it is one in the side bar too.)
+        if std::mem::take(&mut self.diff_opened) && self.diff.is_some() {
+            self.set_focus(Focus::Diff);
         }
     }
 
@@ -88,14 +118,12 @@ impl Window {
         use explorer_view::Action;
         match action {
             Action::Open(path) => {
-                self.send(Command::Open { path, at: None, beside: None });
-                self.explorer.focused = false;
+                self.open_file(path, None);
             }
             Action::OpenSplit(path) => {
                 self.open_beside(path, Side::Right);
-                self.explorer.focused = false;
             }
-            Action::FocusEditor => self.explorer.focused = false,
+            Action::FocusEditor => self.set_focus(Focus::Editor),
             Action::OpenFolder(path) | Action::ParentFolder(path) => self.show_folder(ctx, path),
             Action::PickFolder => self.wanted = Some(Purpose::OpenFolder),
             Action::PickAddFolder => self.wanted = Some(Purpose::AddFolder),
@@ -112,8 +140,10 @@ impl Window {
             Action::Reveal(path) => ui::platform::reveal_in_file_manager(&path),
             Action::Error(message) => self.complain(&message),
             Action::Note(message) => self.editor.push_message("wmsg", &message),
+            Action::SendToAgent(path) => self.send_to_agent(&[path], None),
+            Action::Terminal(dir) => self.terminal_in(ctx, dir, false),
             // (What the explorer doesn't offer here.)
-            Action::OpenInNewTab(_) | Action::PickTabRoot | Action::Terminal(_) | Action::SendToAgent(_) | Action::Tree { .. } | Action::OutlineFollow(_) => {}
+            Action::OpenInNewTab(_) | Action::PickTabRoot | Action::Tree { .. } | Action::OutlineFollow(_) => {}
         }
     }
 
@@ -137,7 +167,7 @@ impl Window {
         let font = self.panel_font(false);
         let height = self.strip_height();
         let current = self.active().map(|v| v.file);
-        let focused = self.focused && !self.explorer.focused;
+        let focused = self.focused && self.focus == Focus::Editor;
         let tabs: Vec<(FileId, bool, String, Option<String>)> =
             self.tabs.iter().zip(labels(&self.tabs)).map(|(t, l)| (t.file, t.modified, l, t.path.as_deref().map(|p| self.folders.show(p)))).collect();
         let mut command = None;
@@ -194,7 +224,7 @@ impl Window {
             self.drag = Some(Drag::Tab { file, from, moving: false });
         }
         if let Some(command) = command {
-            self.explorer.focused = false;
+            self.go_to_text();
             self.send(command);
         }
     }
@@ -224,7 +254,7 @@ impl Window {
         let bar = status_bar::Bar {
             mode,
             mode_color: Some(status_bar::mode_color(kind)),
-            branch: None,
+            branch: self.scm.branch(tab.as_ref().and_then(|t| t.path.as_deref())),
             file: status_bar::file_label(name.as_deref().unwrap_or(NO_NAME), tab.is_some_and(|t| t.modified), false),
             problems: self.help.counts.then(|| self.decos.totals()).map(|p| (p.errors, p.warnings)),
             problem_colors: [deco.error, deco.warning],
@@ -235,10 +265,22 @@ impl Window {
         };
         let hits = status_bar::paint(&painter, rect, &bar, &Palette::of(chrome), &font, &mut self.icons);
         self.held.1 = hits.held;
+        // (Its buttons are over this.)
+        self.drags_panel(ui, rect, "status");
+        if let Some(branch) = hits.branch {
+            let resp = ui.interact(branch, egui::Id::unique("eshvi-branch"), Sense::CLICK);
+            if resp.clicked() {
+                (self.explorer.visible, self.side) = (true, SideView::Git);
+                self.set_focus(Focus::Side);
+            }
+            if resp.hovered() {
+                show_strip_tooltip(ui.ctx(), branch, "Source Control (⌃⇧G)");
+            }
+        }
         if let Some(counts) = hits.counts {
             let resp = ui.interact(counts, egui::Id::unique("eshvi-problems"), Sense::CLICK);
             if resp.clicked() {
-                self.send(Command::Do(Do::Problems));
+                self.toggle_panel(ui.ctx(), ed_proto::Panel::Problems);
             }
             if resp.hovered() {
                 show_strip_tooltip(ui.ctx(), counts, "Problems (⇧⌘M)");
@@ -252,15 +294,12 @@ impl Window {
         }
     }
 
-    // The file picker.
+    // The pickers of files, and of what is in them.
 
     pub(super) fn pick_files(&mut self, ctx: &egui::Context) {
+        let Some(cwd) = self.folder_to_search() else { return };
         self.pickers += 1;
         self.help.unsaved.clear();
-        let cwd = self.folder.clone().or_else(|| self.explorer.active().map(Path::to_path_buf));
-        let Some(cwd) = cwd else {
-            return self.editor.push_message("wmsg", "There is no folder to look for files in. File › Open Folder… opens one.");
-        };
         let folders = self.explorer.folders();
         // The open files come first, but not the one that shows.
         let current = self.active_tab().and_then(|t| t.path.clone());
@@ -282,6 +321,51 @@ impl Window {
             multi: true,
             exclude: current.map(|p| p.to_string_lossy().into_owned()),
             preview: true,
+            ..PickerOpen::default()
+        };
+        self.picker.open_gated(ctx, open, &|_| true);
+    }
+
+    /// The folder that the pickers look in; without one, that is said.
+    fn folder_to_search(&mut self) -> Option<PathBuf> {
+        let cwd = self.folder.clone().or_else(|| self.explorer.active().map(Path::to_path_buf));
+        if cwd.is_none() {
+            self.editor.push_message("wmsg", "There is no folder to look for files in. File › Open Folder… opens one.");
+        }
+        cwd
+    }
+
+    /// Search in files. (What is unsaved in them isn't searched.)
+    pub(super) fn grep(&mut self, ctx: &egui::Context, what: Grep) {
+        let (title, query, literal, open_only) = match what {
+            Grep::Pattern(pattern) => ("Grep", pattern, false, false),
+            Grep::Text(text) => ("Grep word", text, true, false),
+            Grep::OpenFiles => ("Grep open files", String::new(), false, true),
+        };
+        let only: Option<Vec<String>> = open_only.then(|| self.tabs.iter().filter_map(|t| t.path.as_ref()).map(|p| p.to_string_lossy().into_owned()).collect());
+        let cwd = match &only {
+            Some(files) if files.is_empty() => return self.editor.push_message("wmsg", "No open file has a name yet"),
+            // (They are known without a folder.)
+            Some(_) => self.folder.clone().unwrap_or_else(|| self.folders.home().to_owned()),
+            None => match self.folder_to_search() {
+                Some(cwd) => cwd,
+                None => return,
+            },
+        };
+        self.pickers += 1;
+        self.help.unsaved.clear();
+        self.offered.clear();
+        let open = PickerOpen {
+            id: self.pickers,
+            title: title.into(),
+            source: "grep".into(),
+            folders: self.explorer.folders().into_iter().filter(|(_, f)| *f != cwd).collect(),
+            cwd: cwd.to_string_lossy().into_owned(),
+            multi: true,
+            preview: true,
+            query,
+            literal,
+            grep_files: only,
             ..PickerOpen::default()
         };
         self.picker.open_gated(ctx, open, &|_| true);
@@ -324,7 +408,7 @@ impl Window {
             Action::Cancel(_) => self.picker.close(),
             Action::Accept { id, chosen, how } if self.picker.id() == Some(id) => {
                 self.picker.close();
-                self.explorer.focused = false;
+                self.go_to_text();
                 // (Several, "quickfix", are opened: there is no such list yet.)
                 for file in chosen {
                     let own = file.idx.and_then(|i| self.offered.get(i.checked_sub(1)?).cloned());

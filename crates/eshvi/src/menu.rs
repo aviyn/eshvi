@@ -22,8 +22,21 @@ pub enum Act {
     Find,
     FindNext,
     FindPrevious,
+    FindInFiles,
     SideBar,
     Explorer,
+    SourceControl,
+    Panel,
+    Problems,
+    GitOutput,
+    Terminal,
+    NewTerminal,
+    NextTerminal,
+    PreviousTerminal,
+    CloseTerminal,
+    Agent,
+    MaximizeAgent,
+    SendToAgent,
     ZoomIn,
     ZoomOut,
     ActualSize,
@@ -32,9 +45,13 @@ pub enum Act {
     References,
     Symbols,
     ProjectSymbols,
-    Problems,
+    GoToProblem,
     NextProblem,
     PreviousProblem,
+    NextChange,
+    PreviousChange,
+    StageChange,
+    UndoChange,
     NextTab,
     PreviousTab,
     Fold,
@@ -73,7 +90,7 @@ pub enum Item {
 
 /// The menus, as in Eshvi-n where they do the same. (The app's own menu, with Settings and
 /// Quit, is apart.)
-pub const MENUS: [(&str, &[Item]); 5] = [
+pub const MENUS: [(&str, &[Item]); 6] = [
     (
         "File",
         &[
@@ -103,6 +120,10 @@ pub const MENUS: [(&str, &[Item]); 5] = [
             Of("Find", "⌘F", Act::Find),
             Of("Find Next", "⌘G", Act::FindNext),
             Of("Find Previous", "⇧⌘G", Act::FindPrevious),
+            Of("Find in Files…", "⇧⌘F", Act::FindInFiles),
+            Line,
+            Of("Stage Change", "", Act::StageChange),
+            Of("Undo Change", "", Act::UndoChange),
         ],
     ),
     (
@@ -110,6 +131,16 @@ pub const MENUS: [(&str, &[Item]); 5] = [
         &[
             Of("Side Bar", "⌘B", Act::SideBar),
             Of("Explorer", "⇧⌘E", Act::Explorer),
+            Of("Source Control", "⌃⇧G", Act::SourceControl),
+            Line,
+            Of("Panel", "⌘J", Act::Panel),
+            Of("Problems", "⇧⌘M", Act::Problems),
+            Of("Git Output", "⇧⌘U", Act::GitOutput),
+            Of("Terminal", "⌃`", Act::Terminal),
+            Line,
+            Of("Agent", "⌥⌘B", Act::Agent),
+            Of("Maximize Agent Panel", "⇧⌥⌘B", Act::MaximizeAgent),
+            Of("Send to Agent", "⌥⌘K", Act::SendToAgent),
             Line,
             Of("Fold", "⌥⌘[", Act::Fold),
             Of("Unfold", "⌥⌘]", Act::Unfold),
@@ -130,12 +161,26 @@ pub const MENUS: [(&str, &[Item]); 5] = [
             Of("Go to Symbol in File…", "⇧⌘O", Act::Symbols),
             Of("Go to Symbol in Project…", "", Act::ProjectSymbols),
             Line,
-            Of("Problems…", "⇧⌘M", Act::Problems),
+            Of("Go to Problem…", "", Act::GoToProblem),
             Of("Next Problem", "F8", Act::NextProblem),
             Of("Previous Problem", "⇧F8", Act::PreviousProblem),
             Line,
+            Of("Next Change", "⌥F5", Act::NextChange),
+            Of("Previous Change", "⇧⌥F5", Act::PreviousChange),
+            Line,
             Of("Next Tab", "⇧⌘]", Act::NextTab),
             Of("Previous Tab", "⇧⌘[", Act::PreviousTab),
+        ],
+    ),
+    (
+        "Terminal",
+        &[
+            Of("New Terminal", "⌃⇧`", Act::NewTerminal),
+            Line,
+            Of("Next Terminal", "", Act::NextTerminal),
+            Of("Previous Terminal", "", Act::PreviousTerminal),
+            Line,
+            Of("Close Terminal", "", Act::CloseTerminal),
         ],
     ),
     (
@@ -160,7 +205,8 @@ pub fn of_key(key: egui::Key, m: egui::Modifiers) -> Option<Act> {
     let function = Some(key.name()).filter(|n| n.len() > 1 && n.starts_with('F') && n[1..].chars().all(|c| c.is_ascii_digit()));
     let name = match function {
         Some(name) => name.to_owned(),
-        None if m.mac_cmd => ui::input::key_char(key, false)?.to_ascii_uppercase().to_string(),
+        // (⌃ and a letter are Vim's own, but not with ⇧.)
+        None if m.mac_cmd || (m.ctrl && (m.shift || key == egui::Key::Backtick)) => ui::input::key_char(key, false)?.to_ascii_uppercase().to_string(),
         None => return None,
     };
     let pressed = ui::shortcut::Shortcut { cmd: m.mac_cmd, shift: m.shift, alt: m.alt, ctrl: m.ctrl, key: name };
@@ -179,7 +225,7 @@ pub struct ItemState {
 
 /// The panels' items, which have a mark while it is shown.
 pub fn is_toggle(act: Act) -> bool {
-    act == Act::SideBar
+    matches!(act, Act::SideBar | Act::Explorer | Act::SourceControl | Act::Panel | Act::Problems | Act::GitOutput | Act::Terminal | Act::Agent | Act::MaximizeAgent)
 }
 
 #[cfg(target_os = "macos")]
@@ -310,7 +356,14 @@ mod native {
 
         /// What was chosen since the last time.
         pub fn poll(&mut self) -> Vec<Act> {
-            self.chosen.try_iter().filter_map(|e| self.acts.get(&e.id.0).copied()).collect()
+            let chosen: Vec<Act> = self.chosen.try_iter().filter_map(|e| self.acts.get(&e.id.0).copied()).collect();
+            // (An item with a mark turned it itself, whatever comes of it.)
+            for (act, _, last) in &mut self.items {
+                if chosen.contains(act) {
+                    *last = None;
+                }
+            }
+            chosen
         }
     }
 }
@@ -345,6 +398,9 @@ mod tests {
         assert_eq!(of_key(Key::Comma, cmd), Some(Act::Settings));
         assert_eq!(of_key(Key::Equals, cmd), Some(Act::ZoomIn));
         assert_eq!(of_key(Key::K, cmd), None);
+        assert_eq!(of_key(Key::G, Modifiers { ctrl: true, shift: true, ..Default::default() }), Some(Act::SourceControl));
+        assert_eq!(of_key(Key::Backtick, Modifiers::CTRL), Some(Act::Terminal));
+        assert_eq!(of_key(Key::Backtick, Modifiers { ctrl: true, shift: true, ..Default::default() }), Some(Act::NewTerminal));
         // Vim's own.
         assert_eq!(of_key(Key::W, Modifiers::CTRL), None);
     }

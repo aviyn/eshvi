@@ -41,6 +41,11 @@ impl Opening {
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    // (Claude Code's hook, whatever else is there. It says nothing, and never fails.)
+    if args.first().is_some_and(|a| a == "--agent-hook") {
+        ui::agent_edits::hook_main();
+        return Ok(());
+    }
     match args.first().and_then(|a| a.to_str()) {
         Some("--version") => {
             println!("eshvi {}", env!("CARGO_PKG_VERSION"));

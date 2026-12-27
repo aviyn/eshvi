@@ -7,6 +7,7 @@ use ed_proto::{About, Command, Completion, Listed, Pos, Progress, Severity, Sign
 use egui::{Pos2, Rect, Vec2};
 use grid::{PmItem, PopupMenu};
 use lists::{Diagnostic, Parameter, PickerItem, PickerLine, PickerOpen, Signature, SignatureHelp};
+use ui::focus::Focus;
 use ui::lsp_popups::{LspPopups, PopupCtx};
 use ui::popupmenu::{Action, PopupMenuView};
 use ui::renderer::GridRenderer;
@@ -116,7 +117,7 @@ impl Window {
     /// The popups at the text. The menu goes on top.
     pub(super) fn show_help(&mut self, ctx: &egui::Context) {
         // (What has the keyboard is something else.)
-        if self.picker.is_open() || self.explorer.focused || !self.questions.is_empty() || self.dialog.is_some() {
+        if self.picker.is_open() || self.focus != Focus::Editor || !self.questions.is_empty() || self.dialog.is_some() {
             return;
         }
         let colors = self.colors();

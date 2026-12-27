@@ -12,7 +12,7 @@ use nvim_bridge::gui::Status;
 
 use super::*;
 use crate::config::StatusColors;
-use crate::git::Repo;
+use crate::git::{branch_label, branch_of};
 use crate::icons::IconTheme;
 use ui::status_bar::{file_label, mode_color, paint, progress_text, Bar, Palette};
 
@@ -62,22 +62,6 @@ pub(super) fn mode_kind(mode: &str) -> &'static str {
 pub(super) fn position_text(line: i64, viewport_col: i64, status: &nvim_bridge::gui::Status) -> String {
     let col = if status.col > 0 && status.buftype != "terminal" { status.col } else { viewport_col };
     format!("{line}:{col}")
-}
-
-/// The branch for a file whose repository is at `top` with HEAD `label` on
-/// disk: Source Control's own reading if it is that repository.
-pub(super) fn branch_of(scm: Option<&Repo>, top: Option<&std::path::Path>, label: Option<&str>) -> Option<String> {
-    match (scm, top) {
-        (Some(repo), Some(top)) if repo.top == top => branch_label(repo),
-        (_, Some(_)) => label.map(str::to_owned),
-        _ => None,
-    }
-}
-
-/// What the bar calls a repository's HEAD: the branch, else the short hash
-/// when detached; `None` with neither.
-pub(super) fn branch_label(repo: &Repo) -> Option<String> {
-    repo.branch.clone().or_else(|| repo.head.as_ref().map(|h| h.chars().take(7).collect()))
 }
 
 /// The bar's colors: the statusline's, else the panels'.
@@ -189,6 +173,7 @@ impl VimApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git::Repo;
 
     #[test]
     fn the_branch_is_the_files_own_repositorys() {

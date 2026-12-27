@@ -239,6 +239,14 @@ fn arrow_head(p: &Painter, tip: Pos2, dir: Vec2, len: f32, stroke: Stroke) {
     p.add(egui::Shape::line(vec![arm(0.8), tip, arm(-0.8)], stroke));
 }
 
+/// A box halved, `s` points tall, centered at `c`: something beside what is there.
+pub fn paint_halves(p: &Painter, c: Pos2, s: f32, color: Color32) {
+    let stroke = Stroke::new(STROKE, color);
+    let b = Rect::from_center_size(c, Vec2::new(s * 1.1, s * 0.85));
+    p.rect_stroke(b, BAR_RADIUS, stroke, egui::StrokeKind::Inside);
+    p.vline(b.center().x, b.y_range(), stroke);
+}
+
 /// A page with its corner folded, `s` points tall, centered at `c`: the
 /// current file (the Problems toggle, "open file").
 pub fn paint_page(p: &Painter, c: Pos2, s: f32, color: Color32) {

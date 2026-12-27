@@ -88,6 +88,15 @@ fn typing_is_told_as_it_happens() {
 }
 
 #[test]
+fn asking_for_what_git_has() {
+    use ed_core::OnChange::*;
+    let (mut core, file) = with("one\ntwo\n");
+    core.keys("jl]c[c:StageChange<CR>:UndoChange<CR>:NextChange<CR>:PreviousChange<CR>");
+    let asked: Vec<_> = core.take().into_iter().filter_map(|o| if let Out::Change { what, file, pos } = o { Some((what, file, pos)) } else { None }).collect();
+    assert_eq!(asked, [Next, Previous, Stage, Undo, Next, Previous].map(|what| (what, file, Pos::new(1, 1))));
+}
+
+#[test]
 fn asking_for_what_a_language_server_knows() {
     let (mut core, file) = with("one two\n");
     let view = core.active();
@@ -111,6 +120,40 @@ fn asking_for_what_a_language_server_knows() {
     // What a completion menu would take does nothing without one.
     core.keys("i<C-Space><C-n><C-p><Esc>");
     assert_eq!((core.take(), core.text(file).as_str()), (vec![], "one two"));
+}
+
+#[test]
+fn searching_in_files() {
+    use ed_core::Grep::*;
+    let asked = |keys: &str| {
+        let (mut core, _) = with("  let föö = a.b(\"x\");\nfoo(bar)\n)) one\n");
+        core.keys(keys);
+        core.take()
+    };
+    let grep = |what| vec![Out::Grep(what)];
+    assert_eq!(asked(":PickGrep<CR>"), grep(Pattern("".into())));
+    assert_eq!(asked(":PickGrep fn \\w+<CR>"), grep(Pattern("fn \\w+".into())));
+    assert_eq!(asked(":PickGrepOpen<CR>"), grep(OpenFiles));
+    assert_eq!(asked(":Explorer<CR>:SourceControl<CR>"), [Out::Panel(ed_core::Panel::Explorer), Out::Panel(ed_core::Panel::SourceControl)]);
+    use ed_core::Panel::{Agent, MaximizeAgent, NewAgent, SendToAgent};
+    assert_eq!(asked(":Agent<CR>:AgentNew<CR>:AgentMaximize<CR>"), [Agent, NewAgent, MaximizeAgent].map(Out::Panel));
+    assert_eq!(asked(":AgentSend<CR>:2AgentSend<CR>:1,2AgentSend<CR>"), [None, Some((1, 1)), Some((0, 1))].map(|l| Out::Panel(SendToAgent(l))));
+    // Out of the text, where there is no split that way.
+    assert_eq!(asked("<C-w>h<C-w>j"), [Out::Leave(ed_proto::Side::Left), Out::Leave(ed_proto::Side::Down)]);
+    assert_eq!(asked("<C-w>v<C-w>l"), []);
+    assert_eq!(asked("<C-w>v<C-w>l<C-w>l"), [Out::Leave(ed_proto::Side::Right)]);
+    // The word that the cursor is on, or the next one.
+    assert_eq!(asked("fö:PickGrepWord<CR>"), grep(Text("föö".into())));
+    assert_eq!(asked("G:PickGrepWord<CR>"), grep(Text("one".into())));
+    assert_eq!(asked("Go<Esc>:PickGrepWord<CR>").len(), 2, "the edit, and that there is none");
+    // What is selected, of its first line.
+    assert_eq!(asked("fafav4l:PickGrepWord<CR>"), grep(Text("a.b(\"".into())), "just the text");
+    assert_eq!(asked("j$vhh:PickGrepWord<CR>"), grep(Text("ar)".into())));
+    assert_eq!(asked("jfbvj:PickGrepWord<CR>"), grep(Text("bar)".into())));
+    assert_eq!(asked("Vj:PickGrepWord<CR>"), grep(Text("let föö = a.b(\"x\");".into())));
+    assert_eq!(asked("jl<C-v>jl:PickGrepWord<CR>"), grep(Text("oo".into())));
+    // Not for other lines.
+    assert!(matches!(&asked("Vj<Esc>:3PickGrepWord<CR>")[..], [Out::Message { error: true, .. }]));
 }
 
 fn on(line: u32, from: u32, to: u32) -> std::ops::Range<Pos> {

@@ -9,7 +9,7 @@ use crate::ex::{self, Address, Base};
 use crate::registers::Name;
 use crate::scripts::Call;
 use ed_proto::Side;
-use crate::{Ask, Core, Languages, Macro, Out};
+use crate::{search, Ask, Core, Grep, Languages, Macro, OnChange, Out, Panel};
 
 /// The names, and the shortest way to write each.
 const NAMES: &[(&str, &str)] = &[
@@ -37,9 +37,27 @@ const NAMES: &[(&str, &str)] = &[
     ("nohlsearch", "noh"),
     ("set", "se"),
     ("PickFiles", "PickFiles"),
+    ("PickGrep", "PickGrep"),
+    ("PickGrepWord", "PickGrepWord"),
+    ("PickGrepOpen", "PickGrepOpen"),
     ("PickSymbols", "PickSymbols"),
     ("PickProjectSymbols", "PickProjectSymbols"),
     ("PickProblems", "PickProblems"),
+    ("Explorer", "Explorer"),
+    ("SourceControl", "SourceControl"),
+    ("Panel", "Panel"),
+    ("Terminal", "Terminal"),
+    ("TerminalNew", "TerminalNew"),
+    ("Problems", "Problems"),
+    ("GitOutput", "GitOutput"),
+    ("Agent", "Agent"),
+    ("AgentNew", "AgentNew"),
+    ("AgentMaximize", "AgentMaximize"),
+    ("AgentSend", "AgentSend"),
+    ("NextChange", "NextChange"),
+    ("PreviousChange", "PreviousChange"),
+    ("StageChange", "StageChange"),
+    ("UndoChange", "UndoChange"),
     ("Rename", "Rename"),
     ("Format", "Format"),
     ("LspInfo", "LspInfo"),
@@ -107,7 +125,7 @@ impl Core {
             Some((from, to)) => from.saturating_sub(1)..to.max(1),
             None => here..here + 1,
         };
-        if lines.is_some() && !matches!(*name, "substitute" | "delete" | "move" | "copy" | "t" | "sort" | "normal") {
+        if lines.is_some() && !matches!(*name, "substitute" | "delete" | "move" | "copy" | "t" | "sort" | "normal" | "PickGrepWord" | "AgentSend") {
             return Err(format!(":{name} takes no lines"));
         }
         // (A closed fold is all of its lines.)
@@ -177,9 +195,37 @@ impl Core {
             "nohlsearch" => self.unlit = true,
             "set" => return self.set(words),
             "PickFiles" => self.out.push(Out::PickFiles),
+            "PickGrep" => self.out.push(Out::Grep(Grep::Pattern(words.to_owned()))),
+            "PickGrepWord" => {
+                let text = match lines {
+                    Some(lines) => self.text_of_selection(lines)?,
+                    None => search::word_under(&self.file().text, self.view().cursor).map(|(word, _)| word),
+                };
+                let text = text.filter(|t| !t.is_empty()).ok_or("There is no word here to look for")?;
+                self.out.push(Out::Grep(Grep::Text(text)));
+            }
+            "PickGrepOpen" => self.out.push(Out::Grep(Grep::OpenFiles)),
             "PickSymbols" => drop(self.ask(Ask::Symbols)),
             "PickProjectSymbols" => drop(self.ask(Ask::ProjectSymbols)),
             "PickProblems" => drop(self.ask(Ask::Problems)),
+            "Explorer" => self.out.push(Out::Panel(Panel::Explorer)),
+            "SourceControl" => self.out.push(Out::Panel(Panel::SourceControl)),
+            "Panel" => self.out.push(Out::Panel(Panel::Bottom)),
+            "Terminal" => self.out.push(Out::Panel(Panel::Terminal)),
+            "TerminalNew" => self.out.push(Out::Panel(Panel::NewTerminal)),
+            "Problems" => self.out.push(Out::Panel(Panel::Problems)),
+            "GitOutput" => self.out.push(Out::Panel(Panel::GitOutput)),
+            "Agent" => self.out.push(Out::Panel(Panel::Agent)),
+            "AgentNew" => self.out.push(Out::Panel(Panel::NewAgent)),
+            "AgentMaximize" => self.out.push(Out::Panel(Panel::MaximizeAgent)),
+            "AgentSend" => {
+                let lines = lines.map(|_| (within.start as u32, within.end as u32 - 1));
+                self.out.push(Out::Panel(Panel::SendToAgent(lines)));
+            }
+            "NextChange" => drop(self.on_change(OnChange::Next)),
+            "PreviousChange" => drop(self.on_change(OnChange::Previous)),
+            "StageChange" => drop(self.on_change(OnChange::Stage)),
+            "UndoChange" => drop(self.on_change(OnChange::Undo)),
             "Rename" if words.is_empty() => return Err("It needs the new name (:Rename name)".into()),
             "Rename" => drop(self.ask(Ask::Rename(words.to_owned()))),
             "Format" => drop(self.ask(Ask::Format)),
@@ -299,6 +345,31 @@ impl Core {
             return Err("The first line is after the last".into());
         }
         Ok(Some((from, to)))
+    }
+
+    /// The first line of what was selected last, which `lines` are the lines of (`:'<,'>`).
+    fn text_of_selection(&self, lines: (usize, usize)) -> Result<Option<String>, String> {
+        let selected = self.file().selected.filter(|s| {
+            let (a, b) = (s.anchor.line.min(s.cursor.line), s.anchor.line.max(s.cursor.line));
+            lines == (a as usize + 1, b as usize + 1)
+        });
+        let Some(s) = selected else { return Err("It takes the lines of a selection only".into()) };
+        let text = &self.file().text;
+        let (from, to) = (text.at(s.anchor.min(s.cursor)), text.at(s.anchor.max(s.cursor)));
+        let line = text.line_of(from);
+        let (start, end) = (text.start(line), text.end(line));
+        let past = |at: usize| vimlet::TextSource::next_grapheme(text, at).min(end);
+        let range = match s.shape {
+            vimlet::Shape::Line => return Ok(Some(text.line(line).trim().to_owned())),
+            vimlet::Shape::Character => from..past(to.min(end)),
+            // (The columns of its two corners.)
+            vimlet::Shape::Block { .. } => {
+                let column = |byte: u32| text.at(Pos::new(line as u32, byte)).min(end);
+                let (a, b) = (column(s.anchor.byte), column(s.cursor.byte));
+                a.min(b)..past(a.max(b))
+            }
+        };
+        Ok(Some(text.line(line)[range.start - start..range.end - start].to_owned()))
     }
 
     /// The line that `:m` and `:t` put lines after: how many are before that place.

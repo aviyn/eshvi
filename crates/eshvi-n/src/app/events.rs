@@ -162,7 +162,7 @@ impl VimApp {
             egui_popup: egui::Popup::is_any_open(ctx),
             menu_bar: self.menu_bar.is_some(),
             explorer_enabled: self.explorer_enabled,
-            side_wants_keyboard: self.side_wants_keyboard(ctx) || ctx.memory(|m| m.has_focus(problems_filter_id())),
+            side_wants_keyboard: self.side_wants_keyboard(ctx) || ctx.memory(|m| m.has_focus(ui::bottom_panel::filter_id())),
             focus_side: self.focus == Focus::Side,
             explorer_focused: self.explorer.focused,
             side_is_explorer: self.side == SideView::Explorer,

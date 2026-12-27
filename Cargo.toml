@@ -75,6 +75,7 @@ ropey = { version = "1.6", default-features = false, features = ["simd"] }
 regex = "1.13"
 # What changed between two texts.
 similar = "3.2.1"
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 unicode-segmentation = "1.13"
 unicode-width = "0.2"
 # Eshvi's `init.lua`.

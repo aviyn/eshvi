@@ -1,24 +1,18 @@
 //! The agent panel's tab strip: drawn by `paint_strip` (pure, with snapshot tests) from what
 //! `agent_panel.rs` holds, and the Changes chip it shows.
 
-use egui::{Color32, FontId};
+use egui::{Color32, FontId, Pos2, Rect, Vec2};
 
-use super::*;
 use crate::agent_status::AgentState;
-
-impl VimApp {
-    /// What the agents changed, as the chip at the strip's right end shows it.
-    pub(super) fn changes_chip(&self) -> Option<ChangesChip> {
-        (!self.changes.is_empty()).then(|| {
-            let (added, removed) = self.changes.totals();
-            let deco = crate::decorations::DecoColors::from_editor(&self.editor);
-            ChangesChip { added, removed, unseen: self.changes.unseen, open: self.changes.popup, colors: (deco.added, deco.deleted) }
-        })
-    }
-}
+use crate::changes::Changes;
+use crate::decorations::DecoColors;
+use crate::icons::IconTextures;
+use crate::popup::mix;
+use crate::style::{self, Chrome, Glyph};
+use crate::tab_strip;
 
 /// A tab of the strip.
-pub(super) struct StripTab {
+pub struct StripTab {
     /// The tab's id, what the buttons name.
     pub id: i64,
     pub title: String,
@@ -33,7 +27,7 @@ pub(super) struct StripTab {
 /// The most urgent thing the agents have to say, for the dot on the title bar's agent toggle
 /// while the panel is hidden.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Signal {
+pub enum Signal {
     /// One waits for the user.
     Waiting,
     /// One works.
@@ -42,9 +36,23 @@ pub(super) enum Signal {
     Unseen,
 }
 
+impl Signal {
+    /// The color of its dot. (One that runs pulses.)
+    pub fn color(self, ctx: &egui::Context, accent: Color32, warning: Color32) -> Color32 {
+        match self {
+            Signal::Waiting => warning,
+            Signal::Running => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                accent.gamma_multiply(0.55 + 0.45 * (ctx.input(|i| i.time) as f32 * 4.0).sin())
+            }
+            Signal::Unseen => accent,
+        }
+    }
+}
+
 /// The most urgent of the agents' states (`unseen` is each one's flag): waiting, then running,
 /// then unseen idle; none when there is nothing to report.
-pub(super) fn most_urgent(agents: impl IntoIterator<Item = (AgentState, bool)>) -> Option<Signal> {
+pub fn most_urgent(agents: impl IntoIterator<Item = (AgentState, bool)>) -> Option<Signal> {
     agents
         .into_iter()
         .filter_map(|(state, unseen)| match state {
@@ -57,7 +65,7 @@ pub(super) fn most_urgent(agents: impl IntoIterator<Item = (AgentState, bool)>) 
 
 /// What the agents changed, for the chip.
 #[derive(Clone)]
-pub(super) struct ChangesChip {
+pub struct ChangesChip {
     pub added: usize,
     pub removed: usize,
     /// The numbers changed since the popup was last open: a dot.
@@ -67,8 +75,18 @@ pub(super) struct ChangesChip {
     pub colors: (Color32, Color32),
 }
 
+impl ChangesChip {
+    /// The chip at the strip's right end; none while nothing is changed.
+    pub fn of(changes: &Changes, deco: &DecoColors) -> Option<Self> {
+        (!changes.is_empty()).then(|| {
+            let (added, removed) = changes.totals();
+            Self { added, removed, unseen: changes.unseen, open: changes.popup, colors: (deco.added, deco.deleted) }
+        })
+    }
+}
+
 /// What the strip draws.
-pub(super) struct Strip<'a> {
+pub struct Strip<'a> {
     pub tabs: &'a [StripTab],
     /// The panel has the keyboard.
     pub focused: bool,
@@ -85,7 +103,7 @@ pub(super) struct Strip<'a> {
 
 /// Where the strip's buttons were drawn, and whether something pulses.
 #[derive(Default)]
-pub(super) struct StripOut {
+pub struct StripOut {
     pub buttons: Vec<(Rect, AgentButton)>,
     pub animating: bool,
 }
@@ -95,7 +113,7 @@ pub(super) struct StripOut {
 /// dimmed once it exited, "×" on hover, and its state as the tooltip), the
 /// history button when asked, "+" for a new agent, the Changes chip and "×" at the end to
 /// hide the panel.
-pub(super) fn paint_strip(painter: &egui::Painter, strip: Rect, model: &Strip, chrome: &Chrome, font: &FontId, icons: &mut IconTextures) -> StripOut {
+pub fn paint_strip(painter: &egui::Painter, strip: Rect, model: &Strip, chrome: &Chrome, font: &FontId, icons: &mut IconTextures) -> StripOut {
     let (fg, panel, accent) = (chrome.fg, chrome.panel, chrome.accent);
     let focused = model.focused;
     let content_bg = model.content_bg;
@@ -128,19 +146,19 @@ pub(super) fn paint_strip(painter: &egui::Painter, strip: Rect, model: &Strip, c
     // share are cut with "…".
     let buttons = if model.resume { 2.0 } else { 1.0 };
     let tabs_end = chip.as_ref().map_or(maximize.min.x, |c| c.0.min.x) - 4.0 - buttons * (strip.height() + 2.0);
-    let fixed = ui::tab_strip::tab_width(icon_w, 0.0, dot_w);
+    let fixed = tab_strip::tab_width(icon_w, 0.0, dot_w);
     let share = (tabs_end - strip.min.x) / model.tabs.len().max(1) as f32;
     let title_max = (share - fixed).max(font.size * 1.5);
     let time = ctx.input(|i| i.time);
     let mut x = strip.min.x;
-    let look = ui::tab_strip::TabLook { chrome, content_bg, focused, height: strip.height() };
+    let look = tab_strip::TabLook { chrome, content_bg, focused, height: strip.height() };
     for tab in model.tabs {
         let mut color = chrome.text(tab.current && focused);
         if tab.exited {
             color = chrome.dim(color);
         }
-        let title = ui::tab_strip::cut_title(&painter, &tab.title, font, color, title_max);
-        let rect = Rect::from_min_size(Pos2::new(x, strip.min.y), Vec2::new(ui::tab_strip::tab_width(icon_w, title.size().x, dot_w), strip.height()));
+        let title = tab_strip::cut_title(&painter, &tab.title, font, color, title_max);
+        let rect = Rect::from_min_size(Pos2::new(x, strip.min.y), Vec2::new(tab_strip::tab_width(icon_w, title.size().x, dot_w), strip.height()));
         x = rect.max.x;
         // Status in the "×" slot: a pulsing dot while it works, a solid warning one while it
         // waits for the user, an accent one when it went idle unseen.
@@ -154,7 +172,7 @@ pub(super) fn paint_strip(painter: &egui::Painter, strip: Rect, model: &Strip, c
         };
         // Like the editor's file tabs: the current one in the panel's color, joined to it,
         // with an accent on top while focused (`paint_tab`).
-        let hit = ui::tab_strip::paint_tab(&painter, &look, rect, tab.current, title, color, icon_w, hover, dot, &mut |p, icon, color| {
+        let hit = tab_strip::paint_tab(&painter, &look, rect, tab.current, title, color, icon_w, hover, dot, &mut |p, icon, color| {
             // An asterisk, the agent's mark.
             let c = Pos2::new(icon.min.x + icon_w * 0.4, icon.center().y);
             let r = icon_w * 0.32;
@@ -167,7 +185,7 @@ pub(super) fn paint_strip(painter: &egui::Painter, strip: Rect, model: &Strip, c
         });
         if hit.hovered {
             out.buttons.push((hit.slot, AgentButton::CloseTab(tab.id)));
-            ui::tab_strip::show_strip_tooltip(&ctx, rect, if tab.exited { "Exited" } else { tab.state.label() });
+            tab_strip::show_strip_tooltip(&ctx, rect, if tab.exited { "Exited" } else { tab.state.label() });
         }
         out.buttons.push((rect, AgentButton::Tab(tab.id)));
     }
@@ -181,7 +199,7 @@ pub(super) fn paint_strip(painter: &egui::Painter, strip: Rect, model: &Strip, c
         icons.paint_codicon(&painter, "history", resume.center(), style::icon_size(h), chrome.text(on));
         out.buttons.push((resume, AgentButton::Resume));
         if on {
-            ui::tab_strip::show_strip_tooltip(&ctx, resume, "Resume Conversation");
+            tab_strip::show_strip_tooltip(&ctx, resume, "Resume Conversation");
         }
         x = resume.max.x;
     }
@@ -194,7 +212,7 @@ pub(super) fn paint_strip(painter: &egui::Painter, strip: Rect, model: &Strip, c
         icons.paint_codicon(&painter, if model.maximized { "screen-normal" } else { "screen-full" }, maximize.center(), style::icon_size(h), chrome.text(on));
         out.buttons.push((maximize, AgentButton::Maximize));
         if on {
-            ui::tab_strip::show_strip_tooltip(&ctx, maximize, maximize_label(model.maximized));
+            tab_strip::show_strip_tooltip(&ctx, maximize, maximize_label(model.maximized));
         }
     }
     if close.min.x > plus.max.x {
@@ -223,7 +241,7 @@ pub(super) fn paint_strip(painter: &egui::Painter, strip: Rect, model: &Strip, c
 
 /// A click target in the agent panel's tab strip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum AgentButton {
+pub enum AgentButton {
     /// A tab, by id: shows that agent.
     Tab(i64),
     /// A tab's "×": ends that agent.
@@ -239,7 +257,7 @@ pub(super) enum AgentButton {
 }
 
 /// The maximize button's tooltip (and the menu item's name when it is on).
-pub(super) fn maximize_label(maximized: bool) -> &'static str {
+pub fn maximize_label(maximized: bool) -> &'static str {
     if maximized {
         "Restore Agent Panel"
     } else {

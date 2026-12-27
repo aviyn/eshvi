@@ -11,10 +11,8 @@ use std::sync::Arc;
 use egui::text::{LayoutJob, TextFormat, TextWrapping};
 use egui::{Align2, Color32, FontId, Id, Key, Margin, Modifiers, Pos2, Rect, RectAlign, Sense, Stroke, Vec2};
 
-use nvim_bridge::{RpcValue, UiCommand};
-
 use crate::decorations::{DecoColors, GitStatus};
-use crate::diff_view::{compared, side_name, FileSpec, Files, Mode, Request, Side, Status};
+use crate::diff_view::{compared, FileSpec, Files, Mode, Request, Side, Status};
 use crate::explorer_view::{paint_chevron, ExplorerColors, ICON_PER_PT, INDENT_PER_PT};
 use crate::fonts::GridFonts;
 use crate::git::{After, Commit, CommitStats, Details, Entry, Op, Operation, Repo};
@@ -42,11 +40,11 @@ pub enum Action {
     CommitDiff(Commit),
     /// Show all the changes of a list (Staged, or Changes) in the GUI's diff view.
     DiffAll(crate::diff_view::Request),
-    /// Open a file in Neovim.
+    /// Open a file in the editor.
     Open(PathBuf),
     /// The side bar has the keyboard.
     Focus,
-    /// Give keyboard focus back to Neovim.
+    /// Give keyboard focus back to the editor.
     FocusEditor,
     /// Read the repository again now.
     Refresh,
@@ -64,7 +62,7 @@ pub enum Action {
     ChooseFolder(PathBuf),
 }
 
-/// A file's diff as `Eshvi.changes_diff` takes it.
+/// A file's diff: its two sides, and what they are called.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DiffSpec {
     pub top: PathBuf,
@@ -78,35 +76,6 @@ pub struct DiffSpec {
     pub right: Option<String>,
     pub left_label: Option<String>,
     pub right_label: Option<String>,
-}
-
-impl DiffSpec {
-    /// The call that opens it; `how` is `[agent] diff`. Paths go as
-    /// arguments: a file name can hold anything, `]==]` and quotes included.
-    pub fn lua(&self, how: &str) -> UiCommand {
-        let mut opts = Vec::new();
-        for (key, value) in [
-            ("left_path", &self.left_path),
-            ("right", &self.right),
-            ("left_label", &self.left_label),
-            ("right_label", &self.right_label),
-        ] {
-            if let Some(v) = value {
-                opts.push((RpcValue::from(key), RpcValue::from(v.as_str())));
-            }
-        }
-        let mut args = vec![
-            RpcValue::from(self.top.to_string_lossy().as_ref()),
-            RpcValue::from(self.base.as_str()),
-            RpcValue::from(self.path.as_str()),
-            RpcValue::from(self.deleted),
-            RpcValue::from(how),
-        ];
-        if !opts.is_empty() {
-            args.push(RpcValue::Map(opts));
-        }
-        UiCommand::Lua { code: "return Eshvi.changes_diff(...)".into(), args }
-    }
 }
 
 impl DiffSpec {
@@ -131,30 +100,6 @@ impl DiffSpec {
     pub fn request(&self) -> Request {
         let file = self.file_spec();
         Request { top: self.top.clone(), compared: compared(&file.left, &file.right), focus: Some(self.path.clone()), mode: Mode::of(&file.left, &file.right), files: Files::List(vec![file]) }
-    }
-}
-
-/// A file of the view as Neovim's diff takes it (a file too large to show in
-/// the view: `Eshvi.changes_diff` with "tab").
-pub fn neovim_spec(top: &Path, f: &FileSpec) -> DiffSpec {
-    let base = match &f.left {
-        Side::Ref(r) => r.clone(),
-        _ => String::new(),
-    };
-    let right = match &f.right {
-        Side::Disk | Side::Missing => None,
-        Side::Index => Some(String::new()),
-        Side::Ref(r) => Some(r.clone()),
-    };
-    DiffSpec {
-        top: top.to_path_buf(),
-        base,
-        path: f.path.clone(),
-        deleted: f.status == Status::Deleted,
-        left_path: f.old_path.clone(),
-        left_label: Some(side_name(&f.left)),
-        right_label: Some(side_name(&f.right)),
-        right,
     }
 }
 
@@ -287,13 +232,6 @@ pub fn file_at_commit(top: &Path, oid: &str, parent: Option<&str>, path: &str, l
         left_label: Some(parent.map_or_else(|| "Empty".to_owned(), short)),
         right_label: Some(short(oid)),
     }
-}
-
-/// The call that opens all of a commit's changes (in a buffer, whatever
-/// `[git] diff` says: they have no two sides to show).
-pub fn commit_lua(top: &Path, commit: &Commit) -> UiCommand {
-    let args = vec![RpcValue::from(top.to_string_lossy().as_ref()), RpcValue::from(commit.oid.as_str())];
-    UiCommand::Lua { code: "return Eshvi.commit_diff(...)".into(), args }
 }
 
 /// What a click on a row does: its diff, or the file itself.
@@ -902,6 +840,11 @@ impl ScmView {
         self.repo.as_deref()
     }
 
+    /// How many commits the graph has, as far as they were read.
+    pub fn commit_count(&self) -> usize {
+        self.details.commits.len()
+    }
+
     pub fn change_count(&self) -> usize {
         self.repo.as_ref().map_or(0, |r| r.change_count())
     }
@@ -1497,6 +1440,7 @@ impl ScmView {
                                 .lock_focus(true)
                                 .frame(egui::Frame::NONE);
                             let field = ui.add(edit);
+                            ui.ctx().accesskit_node_builder(id, |node| node.set_label("Commit message"));
                             // The hint is cut short, not wrapped (a narrow
                             // panel would double the box).
                             if self.message.is_empty() {
@@ -1515,7 +1459,7 @@ impl ScmView {
             resp.request_focus();
         }
         if resp.gained_focus() {
-            // Focus by a click only: Tab is Neovim's (completion), but egui
+            // Focus by a click only: Tab is the editor's (completion), but egui
             // gives it to the first field when none has focus.
             if ui.input(|i| i.key_pressed(Key::Tab)) {
                 resp.surrender_focus();

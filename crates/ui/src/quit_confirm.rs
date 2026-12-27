@@ -4,12 +4,33 @@
 //! them. `warning` decides whether to ask and what to say; the dialog is `VimApp::show_quit_confirm`.
 
 use crate::agent_status::AgentState;
-use crate::open_windows::{Busy, Program};
+
+/// What would end with a window: each agent (its tab's name and state) and the program each
+/// terminal runs besides its shell.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Busy {
+    pub agents: Vec<(String, AgentState)>,
+    pub terminals: Vec<Program>,
+}
+
+/// A program a terminal runs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Program {
+    /// Empty: not known.
+    pub name: String,
+    /// The folder of its window, if that is another one.
+    pub folder: Option<String>,
+}
 
 /// The question to ask before quitting, or `None` when nothing counts. `agent` and `terminal` are
 /// `[agent] confirm_quit` and `[terminal] confirm_quit`; `verb`: "Quit" or "Close". (An empty name:
 /// a program that isn't known.)
 pub fn warning(busy: &Busy, agent: bool, terminal: bool, verb: &str) -> Option<String> {
+    what_ends(busy, agent, terminal).map(|what| format!("{what}. {verb} anyway?"))
+}
+
+/// What counts of what would end, in words.
+pub fn what_ends(busy: &Busy, agent: bool, terminal: bool) -> Option<String> {
     let agents: Vec<&(String, AgentState)> = busy.agents.iter().filter(|(_, s)| *s != AgentState::Idle).collect();
     let agents = if agent { &agents[..] } else { &[] };
     let terminals = if terminal { &busy.terminals[..] } else { &[] };
@@ -33,7 +54,7 @@ pub fn warning(busy: &Busy, agent: bool, terminal: bool, verb: &str) -> Option<S
             parts.push(format!("{} terminals are running {} and {last}", many.len(), rest.join(", ")));
         }
     }
-    (!parts.is_empty()).then(|| format!("{}. {verb} anyway?", parts.join(" and ")))
+    (!parts.is_empty()).then(|| parts.join(" and "))
 }
 
 #[cfg(test)]

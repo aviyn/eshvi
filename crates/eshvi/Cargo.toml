@@ -13,6 +13,7 @@ ed-proto.workspace = true
 ed-syntax.workspace = true
 grid.workspace = true
 lists.workspace = true
+term.workspace = true
 ui.workspace = true
 anyhow.workspace = true
 arboard.workspace = true

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use ed_proto::{Command, Do, FileId, Frame, Place, Pos, Press, Scope, Tab, ViewFrame, ViewId};
 use egui::{CursorIcon, Modifiers, Pos2, Rect, Sense, Vec2};
 use grid::{Cursor, Scrolled};
+use ui::focus::Focus;
 use ui::icons::IconTheme;
 use ui::input::{wheel_step, WHEEL_NOTCH_ROWS};
 use ui::renderer::{rgb, GridRenderer, LayerStyle};
@@ -27,7 +28,6 @@ pub enum Drag {
     Header { view: ViewId, from: Pos2, moving: bool },
     /// A file by its tab, to a split or beside one.
     Tab { file: FileId, from: Pos2, moving: bool },
-    Bar,
 }
 
 /// How far a header or a tab is moved before it is a drag.
@@ -118,7 +118,7 @@ impl Window {
             ctx.request_repaint_after(next);
         }
         let active = self.frame.as_ref().map(|f| f.active);
-        let typing_here = self.focused && !self.explorer.focused && !self.picker.is_open();
+        let typing_here = self.focused && self.focus == Focus::Editor && !self.picker.is_open();
         for placed in self.splits.placed.clone() {
             let clip = painter.with_clip_rect(placed.text.intersect(painter.clip_rect()));
             let shade = self.shown.get(&placed.view).map_or(0, |s| text::shade(s.shown.gutter));
@@ -132,7 +132,6 @@ impl Window {
             self.paint_header(&painter, &placed, over.as_ref());
         }
         self.paint_lines(&painter, over.as_ref());
-        self.paint_bars(&ctx, &painter);
         self.paint_landing(&ctx, &painter);
         let grids = &self.editor.grids;
         self.renderer.retain_grids(&|id| grids.contains_key(&id));
@@ -267,7 +266,9 @@ impl Window {
             Some(Over::Header(p) | Over::Button(p)) if mouse.middle && !self.is_active(p.view) => self.send(Command::CloseView(p.view)),
             _ => {}
         }
-        if let (true, Some(over)) = (mouse.pressed, over) {
+        if self.scrollbars.dragging() {
+            // (It has the mouse.)
+        } else if let (true, Some(over)) = (mouse.pressed, over) {
             self.press(pos, mouse.modifiers, over);
         } else if mouse.down {
             self.drag_to(ctx, pos);
@@ -290,15 +291,11 @@ impl Window {
     }
 
     fn press(&mut self, pos: Pos2, Modifiers { shift, alt, .. }: Modifiers, over: &Over) {
-        self.explorer.focused = false;
+        self.set_focus(Focus::Editor);
         let times = self.clicks.press(Instant::now(), pos);
         match over {
             Over::Text(placed) => {
-                let (taken, moved) = self.scrollbars.press(pos);
-                if taken {
-                    self.drag = Some(Drag::Bar);
-                    self.scroll_bar_to(moved);
-                } else if let Some((view, line)) = self.fold_at(Some(over), pos) {
+                if let Some((view, line)) = self.fold_at(Some(over), pos) {
                     self.send(Command::FocusView(view));
                     self.send(Command::ToggleFold { view, line });
                 } else if let Some(at) = self.pos_in(placed.view, pos) {
@@ -368,24 +365,44 @@ impl Window {
             }
             Some(Drag::Header { from, moving, .. }) => *moving |= from.distance(pos) > SLACK && self.splits.placed.len() > 1,
             Some(Drag::Tab { from, moving, .. }) => *moving |= from.distance(pos) > SLACK,
-            Some(Drag::Bar) => {
-                let moved = self.scrollbars.drag_to(pos);
-                self.scroll_bar_to(moved);
-            }
             None => {}
         }
         command.into_iter().for_each(|c| self.send(c));
     }
 
-    fn scroll_bar_to(&mut self, moved: Option<(Bar, i64)>) {
-        if let Some((Bar::Win(view), line)) = moved {
-            self.scrolled = Some(Instant::now());
-            self.send(Command::ScrollTo { view: ViewId(view as u32), line: line.max(0) as u32 });
+    /// The scroll bars of the last frame, of the text and of the panels: they have the mouse
+    /// before what they are on.
+    pub(super) fn follow_bars(&mut self, ctx: &egui::Context) {
+        let (pos, pressed, down) = ctx.input(|i| (i.pointer.latest_pos(), i.pointer.primary_pressed(), i.pointer.primary_down()));
+        let Some(pos) = pos else { return };
+        let moved = if pressed && !super::popup_at(ctx, pos) {
+            self.scrollbars.press(pos).1
+        } else if down {
+            self.scrollbars.drag_to(pos)
+        } else {
+            self.scrollbars.release();
+            None
+        };
+        match moved {
+            Some((Bar::Win(view), line)) => {
+                self.scrolled = Some(Instant::now());
+                self.send(Command::ScrollTo { view: ViewId(view as u32), line: line.max(0) as u32 });
+            }
+            Some((Bar::Diff, y)) => {
+                if let Some(diff) = &mut self.diff {
+                    diff.view.scroll_to(y as f32);
+                }
+            }
+            Some((Bar::Terminal(id), line)) => {
+                if let Some(view) = self.bottom.panel.views.get(&id).or_else(|| self.agents.panel.views.get(&id)) {
+                    view.scroll_to_line(line);
+                }
+            }
+            None => {}
         }
     }
 
     fn release(&mut self, pos: Pos2) {
-        self.scrollbars.release();
         match self.drag.take() {
             Some(Drag::Header { view, moving: true, .. }) => {
                 if let Some((target, to, _)) = self.splits.drop_at(Some(view), pos) {
@@ -398,7 +415,7 @@ impl Window {
                         Place::Beside(side) => Some(side),
                         Place::Swap => None,
                     };
-                    self.explorer.focused = false;
+                    self.set_focus(Focus::Editor);
                     self.send(Command::ShowFile { file, view, beside });
                 }
             }
@@ -552,16 +569,19 @@ impl Window {
         }
     }
 
-    fn paint_bars(&mut self, ctx: &egui::Context, painter: &egui::Painter) {
-        let Some(frame) = &self.frame else { return };
+    /// The scroll bars of all that is on the screen.
+    pub(super) fn paint_bars(&mut self, ui: &egui::Ui) {
+        let under = self.agent_maximized();
+        let views = self.frame.as_ref().map_or(&[][..], |f| &f.views).iter().filter(|_| self.diff.is_none() && !under);
         let (fg, bg) = (rgb(self.theme.foreground), rgb(self.theme.background));
-        let targets = frame.views.iter().filter_map(|v| {
+        let texts = views.filter_map(|v| {
             let area = self.splits.get(v.view)?.text;
             let last = v.lines.last().map_or(v.top_line, |l| l.number);
             Some(Target { bar: Bar::Win(v.view.0.into()), area, top: v.top_line.into(), bottom: i64::from(last) + 1, lines: v.line_count.into(), fg, bg })
         });
-        let targets = targets.collect();
-        self.scrollbars.paint(ctx, painter, targets);
+        let diff = self.diff.as_ref().filter(|_| !under).and_then(|d| d.view.scrollbar_target(fg, bg));
+        let targets = texts.chain(diff).chain(std::mem::take(&mut self.bottom.bars)).chain(std::mem::take(&mut self.agents.bars)).collect();
+        self.scrollbars.paint(ui.ctx(), ui.painter(), targets);
     }
 
     /// Where the split or the file that is dragged would go.

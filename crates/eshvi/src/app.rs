@@ -1,11 +1,15 @@
 //! The window: what the engine says is on it, and what the user does goes to the engine.
 
+mod agent_panel;
+mod bottom_panel;
 mod dialogs;
+mod diff;
 mod editing;
 mod help;
 mod input;
 mod notice;
 mod panels;
+mod source_control;
 pub mod title;
 #[cfg(test)]
 mod tests;
@@ -16,14 +20,16 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ed_engine::{Cells, Clipboard, Engine, Start, System};
-use ed_proto::{Command, Do, Event, FileId, Frame, Keymap, Mode, Tab, Unsaved, ViewFrame, ViewId};
+use ed_proto::{Command, Do, Event, FileId, Frame, Keymap, Mode, Panel, Pos, Tab, Unsaved, ViewFrame, ViewId};
 use ed_syntax::Languages;
 use egui::{Rect, Vec2};
 use grid::{ChunkStyle, Cmdline, Editor, StyledChunk};
 use ui::blink::Blink;
-use ui::decorations::{Decorations, Problems};
+use ui::bottom_panel::View;
+use ui::decorations::{DecoColors, Decorations, Problems};
 use ui::explorer_view::ExplorerView;
 use ui::file_dialog::{FileDialog, Purpose};
+use ui::focus::Focus;
 use ui::fonts::{self, GridFonts};
 use ui::icons::IconTextures;
 use ui::input::KeyTranslator;
@@ -32,7 +38,9 @@ use ui::picker::PickerView;
 use ui::popup::PopupTheme;
 use ui::renderer::{rgb, EguiGridRenderer, GridRenderer};
 use ui::scrollbar::Scrollbars;
+use ui::side_bar::SideView;
 use ui::style::{self, Chrome};
+use ui::title_bar::LayoutToggle;
 
 use crate::config::Config;
 use crate::folders::Folders;
@@ -129,11 +137,25 @@ pub struct Window {
     keys: KeyTranslator,
     /// The window has the keyboard.
     focused: bool,
+    /// And what in it.
+    focus: Focus,
 
     // What is around the text.
     messages: MessageView,
     explorer: ExplorerView,
-    /// The files with problems, in the explorer.
+    /// What the side bar shows: the explorer, or Source Control.
+    side: SideView,
+    scm: source_control::SourceControl,
+    diff: Option<diff::Diff>,
+    /// How the next one is laid out, and what of its width the left side has.
+    diff_layout: ui::diff_view::Layout,
+    diff_split: f32,
+    diff_colors: Option<Arc<Colors>>,
+    /// It was opened by the click that is being done.
+    diff_opened: bool,
+    bottom: bottom_panel::Bottom,
+    agents: agent_panel::Agents,
+    /// The files with problems and changes, in the explorer.
     decos: Decorations,
     help: help::Help,
     icons: IconTextures,
@@ -168,8 +190,13 @@ fn grid_of(view: ViewId) -> u64 {
     u64::from(view.0) + 2
 }
 
+/// Something is over the panels and the text at `pos`.
+fn popup_at(ctx: &egui::Context, pos: egui::Pos2) -> bool {
+    ctx.layer_id_at(pos).is_some_and(|l| l.order != egui::Order::Background)
+}
+
 /// Draws the window again, from any thread.
-fn repaint(ctx: &egui::Context) -> impl Fn() + Send + Sync + 'static {
+fn repaint(ctx: &egui::Context) -> impl Fn() + Clone + Send + Sync + 'static {
     let ctx = ctx.clone();
     move || ctx.request_repaint()
 }
@@ -234,8 +261,18 @@ impl Window {
             wheel: None,
             keys: KeyTranslator::default(),
             focused: true,
+            focus: Focus::Editor,
             messages: MessageView::default(),
             explorer,
+            side: SideView::Explorer,
+            scm: source_control::SourceControl::new(repaint(ctx)),
+            diff: None,
+            diff_layout: config.diff.layout,
+            diff_split: ui::diff_view::Options::default().split,
+            diff_colors: None,
+            diff_opened: false,
+            bottom: bottom_panel::Bottom::new(),
+            agents: agent_panel::Agents::new(&config.agent, repaint(ctx)),
             decos: Decorations::default(),
             help: help::Help::default(),
             icons: IconTextures::default(),
@@ -258,6 +295,7 @@ impl Window {
         window.keys.alt_is_meta = window.config.alt_is_meta;
         window.apply_theme();
         window.size_panels();
+        window.offer_agents();
         [wrong, no_theme, note].into_iter().flatten().for_each(|w| window.complain(&w));
         if let Some(folder) = opening.folder {
             window.show_folder(ctx, folder);
@@ -292,6 +330,13 @@ impl Window {
         let factor = (base + self.zoom).max(1.0) / base;
         let size = fonts::explorer_base_size(self.config.explorer.font_size, self.config.ui_font().as_ref());
         self.explorer.font_size = (size * factor).clamp(6.0, 40.0);
+    }
+
+    /// What agents there are, by the config, and whether files can be sent to one.
+    fn offer_agents(&mut self) {
+        let config = &self.config.agent;
+        self.agents.panel.tools = ui::agent_panel::tools(&config.command, &config.commands);
+        (self.explorer.agent, self.scm.view.agent) = (config.enabled, config.enabled);
     }
 
     fn set_zoom(&mut self, ctx: &egui::Context, zoom: f32) {
@@ -330,8 +375,15 @@ impl Window {
         self.keys.alt_is_meta = self.config.alt_is_meta;
         self.blink.enabled = self.config.cursor_blink;
         self.scrollbars.mode = self.config.scrollbar;
+        if old.diff != self.config.diff {
+            self.diff_layout = self.config.diff.layout;
+        }
         self.explorer.set_filters(self.config.explorer.show_ignored, self.config.explorer.nesting);
-        if (&old.font, &old.ui_font) != (&self.config.font, &self.config.ui_font) {
+        if old.agent != self.config.agent {
+            self.offer_agents();
+        }
+        let fonts = |c: &Config| [&c.font, &c.ui_font, &c.terminal.font, &c.agent.font].map(Clone::clone);
+        if fonts(&old) != fonts(&self.config) {
             self.pending_fonts = Some(install_fonts(ctx, &self.config, self.zoom));
         }
         self.size_panels();
@@ -339,7 +391,7 @@ impl Window {
 
     fn open_settings(&mut self) {
         match self.folders.make_settings() {
-            Ok(()) => self.send(Command::Open { path: self.folders.config_toml(), at: None, beside: None }),
+            Ok(()) => self.open_file(self.folders.config_toml(), None),
             Err(e) => self.complain(&format!("The settings can't be made: {e}")),
         }
     }
@@ -357,7 +409,10 @@ impl Window {
                     self.send(Command::Plugins { disabled });
                     self.send(Command::Servers(servers));
                 }
-                News::Languages => self.send(Command::LanguagesChanged),
+                News::Languages => {
+                    self.send(Command::LanguagesChanged);
+                    self.diff_colors = None;
+                }
                 News::Wrong(what) => self.complain(&what),
                 News::Note(what) => self.editor.push_message("echo", &what),
             }
@@ -366,7 +421,18 @@ impl Window {
         for answer in self.previews.answers() {
             self.picker.set_preview(answer);
         }
-        self.explorer.poll(ctx);
+        let changed = self.explorer.poll(ctx) | std::mem::take(&mut self.scm.saved);
+        if let Some(diff) = self.diff.as_mut().filter(|_| changed) {
+            diff.view.on_disk_changed(Instant::now());
+        }
+        // (An agent or a program in a terminal can have changed what is open.)
+        if changed {
+            self.send(Command::CheckFiles);
+        }
+        self.follow_diff();
+        self.follow_terminals(ctx);
+        self.follow_agents(ctx, changed);
+        self.follow_git(ctx, changed);
     }
 
     fn configure(&self, set: Vec<String>, keymaps: Vec<Keymap>) {
@@ -376,8 +442,13 @@ impl Window {
     fn event(&mut self, ctx: &egui::Context, event: Event) {
         match event {
             Event::Frame(frame) => {
+                let before = self.active().map(|v| v.file);
                 self.frame = Some(frame);
                 self.stale = true;
+                // (`:e` in a file, and whatever else shows another one.)
+                if before.is_some_and(|file| self.active().is_some_and(|v| v.file != file)) {
+                    self.reveal_text();
+                }
             }
             Event::Tabs(tabs) => self.tabs = tabs,
             Event::CommandLine(line) => {
@@ -409,10 +480,15 @@ impl Window {
                 self.editor.push_message(kind, &text);
             }
             Event::Saved(path) => self.saved(ctx, &path),
+            Event::Staged(_) => self.scm.again = true,
             Event::Unsaved { files, closing } => self.ask(dialogs::Question::Unsaved { files, closing }),
             Event::RecoveryFound { file, name, time, changed } => self.ask(dialogs::Question::Recover { file, name, time, changed }),
             Event::Languages { what, names } => self.setup.languages(what, names),
             Event::PickFiles => self.pick_files(ctx),
+            Event::Grep(what) => self.grep(ctx, what),
+            Event::Panel(panel) => self.toggle_panel(ctx, panel),
+            Event::Leave(side) => self.leave_text(side),
+            Event::ProblemList(files) => self.set_problems(&files),
             Event::ConfigReload => {
                 self.editor.push_message("echo", "The settings and plugins were read again");
                 self.setup.run();
@@ -437,6 +513,8 @@ impl Window {
     }
 
     fn saved(&mut self, ctx: &egui::Context, path: &Path) {
+        self.scm.saved = true;
+        self.agents.changes.saved(path);
         let is = |p: PathBuf| p == path || p.canonicalize().is_ok_and(|p| path.canonicalize().is_ok_and(|q| p == q));
         if is(self.folders.init_lua()) || path.starts_with(self.folders.plugins()) {
             self.setup.run();
@@ -490,6 +568,9 @@ impl Window {
     fn act(&mut self, ctx: &egui::Context, act: Act) {
         // (As any key does.)
         self.messages.on_input(&mut self.editor);
+        if self.act_in_diff(ctx, act) || self.act_in_panel(act) {
+            return;
+        }
         let doing = |what| Command::Do(what);
         match act {
             Act::New => self.send(doing(Do::New)),
@@ -515,11 +596,26 @@ impl Window {
             Act::Find => self.send(doing(Do::Find)),
             Act::FindNext => self.send(doing(Do::FindNext)),
             Act::FindPrevious => self.send(doing(Do::FindPrevious)),
+            Act::FindInFiles => self.send(doing(Do::Grep)),
             Act::SideBar => {
                 self.explorer.visible = !self.explorer.visible;
-                self.explorer.focused &= self.explorer.visible;
+                if self.focus == Focus::Side && !self.explorer.visible {
+                    self.set_focus(Focus::Editor);
+                }
             }
-            Act::Explorer => (self.explorer.visible, self.explorer.focused) = (true, true),
+            Act::Explorer => self.toggle_side(SideView::Explorer),
+            Act::SourceControl => self.toggle_side(SideView::Git),
+            Act::Panel => self.toggle_panel(ctx, Panel::Bottom),
+            Act::Problems => self.toggle_panel(ctx, Panel::Problems),
+            Act::GitOutput => self.toggle_panel(ctx, Panel::GitOutput),
+            Act::Terminal => self.toggle_panel(ctx, Panel::Terminal),
+            Act::NewTerminal => self.toggle_panel(ctx, Panel::NewTerminal),
+            Act::NextTerminal => self.step_terminal(1),
+            Act::PreviousTerminal => self.step_terminal(-1),
+            Act::CloseTerminal => self.close_current_terminal(),
+            Act::Agent => self.toggle_panel(ctx, Panel::Agent),
+            Act::MaximizeAgent => self.toggle_panel(ctx, Panel::MaximizeAgent),
+            Act::SendToAgent => self.toggle_panel(ctx, Panel::SendToAgent(None)),
             Act::ZoomIn => self.set_zoom(ctx, self.zoom + 1.0),
             Act::ZoomOut => self.set_zoom(ctx, self.zoom - 1.0),
             Act::ActualSize => self.set_zoom(ctx, 0.0),
@@ -528,9 +624,13 @@ impl Window {
             Act::References => self.send(doing(Do::References)),
             Act::Symbols => self.send(doing(Do::Symbols)),
             Act::ProjectSymbols => self.send(doing(Do::ProjectSymbols)),
-            Act::Problems => self.send(doing(Do::Problems)),
+            Act::GoToProblem => self.send(doing(Do::Problems)),
             Act::NextProblem => self.send(doing(Do::NextProblem)),
             Act::PreviousProblem => self.send(doing(Do::PreviousProblem)),
+            Act::NextChange => self.send(doing(Do::NextChange)),
+            Act::PreviousChange => self.send(doing(Do::PreviousChange)),
+            Act::StageChange => self.send(doing(Do::StageChange)),
+            Act::UndoChange => self.send(doing(Do::UndoChange)),
             Act::NextTab => self.send(doing(Do::NextTab)),
             Act::PreviousTab => self.send(doing(Do::PreviousTab)),
             Act::Fold => self.send(doing(Do::Fold)),
@@ -545,7 +645,7 @@ impl Window {
                 frame.views.iter().filter(|v| v.view != frame.active).for_each(|v| self.send(Command::CloseView(v.view)));
             }
             Act::Settings => self.open_settings(),
-            Act::Quit => self.send(Command::Quit(Unsaved::Ask)),
+            Act::Quit => self.quit(),
         }
     }
 
@@ -554,12 +654,30 @@ impl Window {
         let selecting = matches!(self.mode(), Mode::Visual | Mode::VisualLine | Mode::VisualBlock);
         let enabled = match act {
             Act::Copy if self.copies_message(ctx) => true,
-            Act::Cut | Act::Copy => selecting || self.explorer.focused || self.field_has_keyboard(ctx),
+            Act::Copy if self.focus == Focus::Diff || self.focus.in_terminal() => true,
+            Act::Cut | Act::Copy => selecting || self.focus == Focus::Side || self.field_has_keyboard(ctx),
             Act::EqualSplits | Act::CloseOtherSplits => self.frame.as_ref().is_some_and(|f| f.views.len() > 1),
             Act::NextTab | Act::PreviousTab => self.tabs.len() > 1,
+            Act::NextTerminal | Act::PreviousTerminal => self.bottom.panel.tabs.tabs.len() > 1,
+            Act::CloseTerminal => !self.bottom.panel.tabs.tabs.is_empty(),
+            Act::Agent | Act::MaximizeAgent | Act::SendToAgent => self.config.agent.enabled,
             _ => true,
         };
-        ItemState { enabled, checked: (act == Act::SideBar).then_some(self.explorer.visible) }
+        let shows = |side| Some(self.explorer.visible && self.side == side);
+        let panel = |view| Some(self.bottom.panel.shown && self.bottom.panel.view == view);
+        let checked = match act {
+            Act::SideBar => Some(self.explorer.visible),
+            Act::Explorer => shows(SideView::Explorer),
+            Act::SourceControl => shows(SideView::Git),
+            Act::Panel => Some(self.bottom.panel.shown),
+            Act::Problems => panel(View::Problems),
+            Act::GitOutput => panel(View::Git),
+            Act::Terminal => panel(View::Terminals),
+            Act::Agent => Some(self.config.agent.enabled && self.agents.panel.shown),
+            Act::MaximizeAgent => Some(self.agent_maximized()),
+            _ => None,
+        };
+        ItemState { enabled, checked }
     }
 
     fn run_menu(&mut self, ctx: &egui::Context) {
@@ -581,16 +699,24 @@ impl Window {
         };
         if self.dialog.is_some() {
             ui::file_dialog::edit(edit);
-        } else if self.field_has_keyboard(ctx) || (act == Act::Copy && (self.explorer.focused || self.copies_message(ctx))) {
+        } else if self.field_has_keyboard(ctx) || self.focus.in_terminal() || (act == Act::Copy && ((self.focus == Focus::Side && self.side == SideView::Explorer) || self.copies_message(ctx))) {
             // The field gets it as it would the keys.
             let key = |key, shift| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers { mac_cmd: true, command: true, shift, ..Default::default() } };
             let event = match act {
                 Act::Copy => egui::Event::Copy,
                 Act::Cut => egui::Event::Cut,
-                Act::Paste => match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
-                    Ok(text) => egui::Event::Paste(text),
-                    Err(_) => return,
-                },
+                Act::Paste => {
+                    let Ok(mut clipboard) = arboard::Clipboard::new() else { return };
+                    // (A terminal gets the names of copied files. An image is an empty paste, which
+                    // tells the program in it to look for itself.)
+                    let files = self.focus.in_terminal().then(ui::file_clipboard::pasted_paths).flatten();
+                    match (files, clipboard.get_text()) {
+                        (Some(names), _) => egui::Event::Paste(names),
+                        (_, Ok(text)) if !text.is_empty() => egui::Event::Paste(text),
+                        _ if self.focus.in_terminal() && clipboard.get_image().is_ok() => egui::Event::Paste(String::new()),
+                        _ => return,
+                    }
+                }
                 Act::SelectAll => key(egui::Key::A, false),
                 Act::Undo => key(egui::Key::Z, false),
                 _ => key(egui::Key::Z, true),
@@ -599,6 +725,39 @@ impl Window {
         } else {
             self.act(ctx, act);
         }
+    }
+
+    // Who has the keyboard.
+
+    fn set_focus(&mut self, focus: Focus) {
+        // (The view of changes is in the text's place.)
+        self.focus = if focus == Focus::Editor && self.diff.is_some() { Focus::Diff } else { focus };
+        self.explorer.focused = self.focus == Focus::Side;
+    }
+
+    /// Show this in the side bar, with the keyboard; hide the bar if it has that already.
+    fn toggle_side(&mut self, side: SideView) {
+        let away = self.explorer.visible && self.side == side && self.focus == Focus::Side;
+        self.explorer.visible = !away;
+        self.side = side;
+        self.set_focus(if away { Focus::Editor } else { Focus::Side });
+        if side == SideView::Git && !away {
+            self.scm.view.focus_message();
+        }
+    }
+
+    /// The text shows and has the keyboard, as when a file opens: no diff or large agent panel
+    /// is over it.
+    fn go_to_text(&mut self) {
+        self.close_diff();
+        self.reveal_text();
+        self.set_focus(Focus::Editor);
+    }
+
+    /// Open a file in the active split, with the keyboard.
+    fn open_file(&mut self, path: PathBuf, at: Option<Pos>) {
+        self.go_to_text();
+        self.send(Command::Open { path, at, beside: None });
     }
 
     /// Close a split; the only one, with its file.
@@ -620,7 +779,10 @@ impl Window {
     pub fn show(&mut self, ui: &mut egui::Ui, os: Option<&eframe::Frame>) {
         let ctx = ui.ctx().clone();
         self.hear(&ctx);
+        self.sync_focus(&ctx);
         self.keep_focus(&ctx);
+        self.follow_panel_edge(&ctx);
+        self.follow_bars(&ctx);
         self.follow_focus(&ctx);
         self.follow_close(&ctx);
         self.poll_dialog(&ctx);
@@ -644,18 +806,70 @@ impl Window {
             return;
         }
         self.follow_drops(&ctx, os);
-        title::show(ui, os, &Chrome::from_editor(&self.editor), self.panel_font(false).family, &self.title);
+        self.show_title(ui, os);
         self.show_explorer(ui);
+        self.show_agent_panel(ui);
+        if self.agent_maximized() {
+            // (The text, the tabs and the panel below them are as they were when it is small again.)
+            self.room = self.agents.panel.rect.unwrap_or(self.room);
+            self.bottom.bars.clear();
+            self.paint_bars(ui);
+            self.show_popups(&ctx, self.room.max.y);
+            return self.finish(&ctx, os);
+        }
         self.show_tabs(ui);
         let area = ui.available_rect_before_wrap();
-        let status = Rect::from_min_max(egui::Pos2::new(area.min.x, area.max.y - self.strip_height() * 0.8), area.max);
+        let bar = self.strip_height() * 0.8;
+        let foot = area.max.y - self.bottom_height(area.height() - bar);
+        let status = Rect::from_min_max(egui::Pos2::new(area.min.x, foot - bar), egui::Pos2::new(area.max.x, foot));
         self.room = Rect::from_min_max(area.min, egui::Pos2::new(area.max.x, status.min.y));
-        self.show_splits(ui);
+        match self.diff {
+            Some(_) => self.show_diff(ui),
+            None => self.show_splits(ui),
+        }
         self.show_status(ui, status);
+        self.show_bottom_panel(ui, Rect::from_min_max(status.left_bottom(), area.max));
+        self.paint_bars(ui);
         self.show_popups(&ctx, status.min.y);
-        self.show_question(&ctx);
-        self.show_dialog(&ctx, os);
-        self.name_window(&ctx);
+        self.finish(&ctx, os);
+    }
+
+    /// What is over everything.
+    fn finish(&mut self, ctx: &egui::Context, os: Option<&eframe::Frame>) {
+        // (Without a title bar the agents' dot is at the end of the tabs. The splits have buttons
+        // of their own below them.)
+        let full = ctx.input(|i| i.viewport().fullscreen).unwrap_or(false);
+        let chrome = Chrome::from_editor(&self.editor);
+        if let Some(dot) = self.agent_dot(ctx, &chrome).filter(|_| full) {
+            if ui::title_bar::agent_toggle_over(ctx, self.room.right_top() - Vec2::new(0.0, self.strip_height()), self.strip_height(), dot, &chrome) {
+                self.toggle_agents(ctx);
+            }
+        }
+        self.show_changes(ctx);
+        self.show_question(ctx);
+        self.show_dialog(ctx, os);
+        self.name_window(ctx);
+    }
+
+    /// The dot that says how the agents of a hidden panel are.
+    fn agent_dot(&self, ctx: &egui::Context, chrome: &Chrome) -> Option<egui::Color32> {
+        let signal = self.agents.panel.signal().filter(|_| self.config.agent.enabled && !self.agents.panel.shown)?;
+        Some(signal.color(ctx, chrome.accent, DecoColors::from_editor(&self.editor).warning))
+    }
+
+    /// The bar with the window's name and what shows and hides the panels.
+    fn show_title(&mut self, ui: &mut egui::Ui, os: Option<&eframe::Frame>) {
+        let chrome = Chrome::from_editor(&self.editor);
+        let agents = self.config.agent.enabled.then_some((LayoutToggle::Agent, self.agents.panel.shown));
+        let toggles: Vec<(LayoutToggle, bool)> = [(LayoutToggle::Explorer, self.explorer.visible), (LayoutToggle::Panel, self.bottom.panel.shown)].into_iter().chain(agents).collect();
+        let dot = self.agent_dot(ui.ctx(), &chrome);
+        let clicked = title::show(ui, os, &chrome, self.panel_font(false).family, &self.title, &toggles, dot);
+        match clicked {
+            Some(LayoutToggle::Explorer) => self.act(&ui.ctx().clone(), Act::SideBar),
+            Some(LayoutToggle::Panel) => self.toggle_panel(ui.ctx(), Panel::Bottom),
+            Some(LayoutToggle::Agent) => self.toggle_agents(ui.ctx()),
+            None => {}
+        }
     }
 
     /// What is over the text: the command line, the picker and messages.
@@ -664,7 +878,9 @@ impl Window {
         self.editor.showmode = chunk(self.frame.as_ref().and_then(|f| f.recording).map(|r| format!("recording @{r}")));
         self.editor.ruler = chunk(self.setup.busy());
         let m = self.renderer.metrics();
-        self.show_help(ctx);
+        if !self.agent_maximized() {
+            self.show_help(ctx);
+        }
         let line = ui::cmdline::show(ctx, &self.editor, &self.fonts, m, self.room, self.focused, Default::default(), Some(bottom));
         self.show_picker(ctx, m);
         self.messages.show(ctx, &mut self.editor, &self.fonts, m, self.room, line.map(|l| l.rect));
@@ -699,7 +915,7 @@ fn load_theme(folders: &Folders, config: &Config) -> (Theme, Option<String>) {
 
 fn install_fonts(ctx: &egui::Context, config: &Config, zoom: f32) -> GridFonts {
     let font = config.font();
-    let fonts = fonts::install(ctx, &font, config.ui_font().as_ref(), None, None, None);
+    let fonts = fonts::install(ctx, &font, config.ui_font().as_ref(), None, config.agent_font().as_ref(), config.terminal_font().as_ref());
     if zoom == 0.0 { fonts } else { fonts.with_size((font.size + zoom).clamp(6.0, 72.0)) }
 }
 

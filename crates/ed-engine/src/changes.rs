@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::io::Write;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -14,7 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use ed_core::Core;
-use ed_proto::{Change, Edit, FileId};
+use ed_proto::{Change, Edit, FileId, Pos};
 use ed_syntax::Rope;
 use similar::{capture_diff_slices_deadline, Algorithm, DiffTag};
 
@@ -29,15 +30,31 @@ type Marks = Vec<(Range<usize>, Change)>;
 
 enum Job {
     Compare { file: FileId, path: PathBuf, version: u64, text: Rope },
+    /// Stage the change on this line of `text`, which is as it would be saved.
+    Stage { path: PathBuf, text: String, line: usize },
     /// Something may have been staged or committed.
     Check,
     Forget(FileId),
 }
 
-struct Answer {
-    file: FileId,
-    version: u64,
-    marks: Marks,
+enum Answer {
+    Marks { file: FileId, version: u64, staged: Option<Arc<str>>, marks: Marks },
+    /// It was staged, or why not.
+    Staged(Result<PathBuf, String>),
+}
+
+/// Lines of git's text, and those that are there instead.
+#[derive(Clone, Debug, PartialEq)]
+struct Hunk {
+    was: Range<usize>,
+    is: Range<usize>,
+}
+
+impl Hunk {
+    /// The lines it is marked at: where lines were removed, the one before.
+    fn at(&self) -> Range<usize> {
+        if self.is.is_empty() { self.is.start.saturating_sub(1)..self.is.start.max(1) } else { self.is.clone() }
+    }
 }
 
 #[derive(Default)]
@@ -45,6 +62,7 @@ struct File {
     path: Option<PathBuf>,
     /// The version that was asked about last.
     asked: Option<u64>,
+    staged: Option<Arc<str>>,
     marks: Marks,
 }
 
@@ -73,12 +91,21 @@ impl Changes {
         let _ = self.jobs.send(job);
     }
 
-    /// Take the answers, and ask about what is on the screen and different from before.
-    pub fn look(&mut self, core: &Core) {
+    /// Take the answers, and ask about what is on the screen and different from before. The
+    /// files where something was staged, or why it wasn't.
+    pub fn look(&mut self, core: &Core) -> Vec<Result<PathBuf, String>> {
+        let mut said = Vec::new();
         for answer in std::mem::take(&mut *self.answers.lock().unwrap_or_else(PoisonError::into_inner)) {
-            // (To an older version there will be another answer.)
-            if let Some(file) = self.files.get_mut(&answer.file).filter(|f| f.asked == Some(answer.version)) {
-                file.marks = answer.marks;
+            match answer {
+                Answer::Marks { file, version, staged, marks } => {
+                    let Some(file) = self.files.get_mut(&file) else { continue };
+                    file.staged = staged;
+                    // (To an older version there will be another answer.)
+                    if file.asked == Some(version) {
+                        file.marks = marks;
+                    }
+                }
+                Answer::Staged(result) => said.push(result),
             }
         }
         let shown: Vec<FileId> = core.areas().iter().filter_map(|(view, _)| core.file_of(*view)).collect();
@@ -92,6 +119,7 @@ impl Changes {
             }
             if file.path != path {
                 file.marks.clear();
+                file.staged = None;
             }
             (file.path, file.asked) = (path, Some(version));
             let text = core.rope(id);
@@ -101,6 +129,36 @@ impl Changes {
                 }
                 _ => file.marks.clear(),
             }
+        }
+        said
+    }
+
+    /// Where to go for the change after `line`, or the one before it. After the last comes the
+    /// first.
+    pub fn next(&self, core: &Core, id: FileId, line: usize, back: bool) -> Option<usize> {
+        let old = self.files.get(&id)?.staged.as_deref()?;
+        let starts: Vec<usize> = hunks(old, &core.rope(id).to_string()).iter().map(|h| h.at().start).collect();
+        let found = if back { starts.iter().rev().find(|s| **s < line).or(starts.last()) } else { starts.iter().find(|s| **s > line).or(starts.first()) };
+        found.copied()
+    }
+
+    /// What to put instead of the whole text so that the change on `line` is undone.
+    pub fn undone(&self, core: &Core, id: FileId, line: usize) -> Option<(Range<Pos>, String)> {
+        let old = self.files.get(&id)?.staged.as_deref()?;
+        let text = core.rope(id).to_string();
+        let hunk = hunk_on(old, &text, line)?;
+        let (was, is): (Vec<&str>, Vec<&str>) = (old.lines().collect(), text.lines().collect());
+        let mut new = [&is[..hunk.is.start], &was[hunk.was], &is[hunk.is.end..]].concat().join("\n");
+        if text.ends_with('\n') {
+            new.push('\n');
+        }
+        Some((Pos::new(0, 0)..Pos::new(u32::MAX, u32::MAX), new))
+    }
+
+    /// Stage the change on `line`. `look` gives the answer.
+    pub fn stage(&self, core: &Core, id: FileId, line: usize) {
+        if let Some(path) = core.path(id) {
+            self.send(Job::Stage { path: path.into(), text: core.contents(id), line });
         }
     }
 
@@ -146,7 +204,7 @@ struct Known {
     /// The index (what is staged) when it was read; `None`: the file is in no repository.
     index: Option<Index>,
     /// `None`: git doesn't have the file.
-    staged: Option<String>,
+    staged: Option<Arc<str>>,
     version: u64,
     text: Rope,
 }
@@ -172,6 +230,10 @@ fn compare(inbox: Receiver<Job>, answer: impl Fn(Answer)) {
                         todo.push(file);
                     }
                 }
+                Job::Stage { path, text, line } => {
+                    answer(Answer::Staged(stage(&path, &text, line).map(|()| path)));
+                    check = true;
+                }
                 Job::Check => check = true,
                 Job::Forget(file) => drop(files.remove(&file)),
             }
@@ -191,7 +253,7 @@ fn compare(inbox: Receiver<Job>, answer: impl Fn(Answer)) {
         for file in todo {
             let Some(known) = files.get(&file) else { continue };
             let marks = known.staged.as_deref().map_or(Vec::new(), |old| marks(old, &known.text.to_string()));
-            answer(Answer { file, version: known.version, marks });
+            answer(Answer::Marks { file, version: known.version, staged: known.staged.clone(), marks });
         }
     }
 }
@@ -220,37 +282,100 @@ impl Index {
     }
 }
 
-/// The text of `path` in the index.
-fn staged(path: &Path) -> Option<String> {
-    // (Of a link, git has only where it leads.)
-    let path = path.canonicalize().ok()?;
-    let mut object = OsString::from(":./");
-    object.push(path.file_name()?);
+/// Git, in the folder of `path`.
+fn git(path: &Path) -> Option<Command> {
     let mut git = Command::new("git");
-    git.arg("-C").arg(path.parent()?).args(["cat-file", "blob"]).arg(object).stdin(Stdio::null());
+    git.arg("-C").arg(path.parent()?).stdin(Stdio::null());
     // (Eshvi can be started where these are of another repository.)
     for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
         git.env_remove(name);
     }
-    let out = git.output().ok().filter(|o| o.status.success() && o.stdout.len() <= LARGEST)?;
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    Some(git)
 }
 
-fn marks(old: &str, new: &str) -> Marks {
+/// What `path` has in the index.
+fn blob(path: &Path) -> Option<Vec<u8>> {
+    // (Of a link, git has only where it leads.)
+    let path = path.canonicalize().ok()?;
+    let mut object = OsString::from(":./");
+    object.push(path.file_name()?);
+    let out = git(&path)?.args(["cat-file", "blob"]).arg(object).output().ok()?;
+    (out.status.success() && out.stdout.len() <= LARGEST).then_some(out.stdout)
+}
+
+fn staged(path: &Path) -> Option<Arc<str>> {
+    blob(path).map(|b| String::from_utf8_lossy(&b).into())
+}
+
+/// Stage the change on this line of `text`, and nothing else that is different.
+fn stage(path: &Path, text: &str, line: usize) -> Result<(), String> {
+    const NONE: &str = "There is no change here to stage";
+    // (Without a repository no git is run, as in `Index::of`.)
+    Index::of(path).ok_or(NONE)?;
+    let old = String::from_utf8(blob(path).ok_or(NONE)?).map_err(|_| "What git has of this file isn't UTF-8")?;
+    let new = with_hunk(&old, text, &hunk_on(&old, text, line).ok_or(NONE)?);
+    let path = path.canonicalize().map_err(|e| e.to_string())?;
+    let run = |args: &[&str], name: Option<&std::ffi::OsStr>, input: &str| -> Result<String, String> {
+        let failed = |e: std::io::Error| format!("git can't be run: {e}");
+        let mut git = git(&path).ok_or(NONE)?;
+        let mut child = git.args(args).args(name).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(failed)?;
+        // (It reads all of it before it says anything.)
+        child.stdin.take().expect("a pipe").write_all(input.as_bytes()).map_err(failed)?;
+        let out = child.wait_with_output().map_err(failed)?;
+        if !out.status.success() {
+            return Err(format!("It couldn't be staged: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        String::from_utf8(out.stdout).map_err(|_| "The file's name isn't UTF-8".into())
+    };
+    // `100644 <object> 0<Tab>name from the top`
+    let entry = run(&["ls-files", "-s", "-z", "--full-name", "--"], path.file_name(), "")?;
+    let (mode, name) = entry.trim_end_matches('\0').split_once('\t').and_then(|(is, name)| Some((is.split(' ').next()?, name))).ok_or(NONE)?;
+    let object = run(&["hash-object", "-w", "--stdin"], None, &new)?;
+    run(&["update-index", "-z", "--index-info"], None, &format!("{mode} {} 0\t{name}\0", object.trim())).map(drop)
+}
+
+/// `old` with this one of the changes that make it `new`.
+fn with_hunk(old: &str, new: &str, hunk: &Hunk) -> String {
+    let was: Vec<&str> = old.split_inclusive('\n').collect();
+    // (Git's text keeps its line breaks, whichever the file has.)
+    let end = if old.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out = was[..hunk.was.start].concat();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(end);
+    }
+    for line in new.lines().skip(hunk.is.start).take(hunk.is.len()) {
+        out.push_str(line);
+        out.push_str(end);
+    }
+    let rest = was[hunk.was.end..].concat();
+    if rest.is_empty() && !new.ends_with('\n') && out.ends_with('\n') {
+        out.truncate(out.len() - if out.ends_with("\r\n") { 2 } else { 1 });
+    }
+    out + &rest
+}
+
+fn hunk_on(old: &str, new: &str, line: usize) -> Option<Hunk> {
+    hunks(old, new).into_iter().find(|h| h.at().contains(&line))
+}
+
+fn hunks(old: &str, new: &str) -> Vec<Hunk> {
     if old == new {
         return Vec::new();
     }
     // (Which line breaks there are makes no difference.)
     let (old, new): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let ops = capture_diff_slices_deadline(Algorithm::Myers, &old, &new, Some(Instant::now() + LONGEST));
+    ops.iter().filter(|op| op.tag() != DiffTag::Equal).map(|op| Hunk { was: op.old_range(), is: op.new_range() }).collect()
+}
+
+fn marks(old: &str, new: &str) -> Marks {
     let mut marks = Vec::new();
-    for op in capture_diff_slices_deadline(Algorithm::Myers, &old, &new, Some(Instant::now() + LONGEST)) {
-        let (tag, was, is) = op.as_tag_tuple();
-        match tag {
-            DiffTag::Equal => {}
-            DiffTag::Insert => marks.push((is, Change::Added)),
-            DiffTag::Delete if is.start == 0 => marks.push((0..1, Change::RemovedAbove)),
-            DiffTag::Delete => marks.push((is.start - 1..is.start, Change::RemovedBelow)),
-            DiffTag::Replace => {
+    for hunk in hunks(old, new) {
+        let (at, Hunk { was, is }) = (hunk.at(), hunk);
+        match (was.is_empty(), is.is_empty()) {
+            (_, true) => marks.push((at, if is.start == 0 { Change::RemovedAbove } else { Change::RemovedBelow })),
+            (true, _) => marks.push((is, Change::Added)),
+            _ => {
                 let same = is.start + was.len().min(is.len());
                 marks.push((is.start..same, Change::Modified));
                 if same < is.end {
@@ -283,6 +408,26 @@ mod tests {
         assert_eq!(marks(old, "a\nb\n"), [(1..2, RemovedBelow)]);
         assert_eq!(marks(old, ""), [(0..1, RemovedAbove)]);
         assert_eq!(marks("", "a\nb\n"), [(0..2, Added)]);
+    }
+
+    #[test]
+    fn one_change_of_several() {
+        let with = |old: &str, new: &str, line: usize| hunk_on(old, new, line).map(|h| with_hunk(old, new, &h));
+        let (old, new) = ("a\nb\nc\nd\n", "A\nb\nd\ne\nf\n");
+        assert_eq!(with(old, new, 0).unwrap(), "A\nb\nc\nd\n");
+        assert_eq!(with(old, new, 1).unwrap(), "a\nb\nd\n", "the line after which one is gone");
+        assert_eq!(with(old, new, 2), None);
+        assert_eq!(with(old, new, 4).unwrap(), "a\nb\nc\nd\ne\nf\n");
+        // Git's line breaks stay.
+        assert_eq!(with("a\r\nb\r\n", "a\nB\n", 1).unwrap(), "a\r\nB\r\n");
+        assert_eq!(with("a\nb\n", "a\r\nB\r\n", 1).unwrap(), "a\nB\n");
+        // The last line's is as in the file, once that line is staged.
+        assert_eq!(with("a\nb", "a\nb\nc\n", 2).unwrap(), "a\nb\nc\n");
+        assert_eq!(with("a\nb\n", "A\nB", 0).unwrap(), "A\nB");
+        assert_eq!(with("a\nb\nc\n", "A\nb\nC", 0).unwrap(), "A\nb\nc\n");
+        assert_eq!(with("a\nb\nc", "a\nb\n", 1).unwrap(), "a\nb\n");
+        assert_eq!(with("a\n", "", 0).unwrap(), "");
+        assert_eq!(with("", "a\n", 0).unwrap(), "a\n");
     }
 
     #[test]

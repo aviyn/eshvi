@@ -1,7 +1,7 @@
 //! The diff view: the changes of one or many files, drawn by the GUI over
 //! the editor area until it's closed. Read-only: the lines come from git (or
 //! the disk, or the agents' snapshot) and are diffed here, in Rust, off the
-//! UI thread; Neovim isn't asked for anything. Files are sections of one
+//! UI thread; the editor isn't asked for anything. Files are sections of one
 //! scrolling view, each with a header that sticks to the top while you are in
 //! it; a file's diff is computed when it scrolls near, so a change of 200
 //! files opens at once.
@@ -27,7 +27,7 @@ mod testing;
 #[cfg(test)]
 mod tests;
 
-pub use edit::{Do, Edit};
+pub use edit::{reverted, Do, Edit};
 pub use find::{field_id as find_id, Find};
 pub use paint::{DiffColors, Look};
 use model::{Body, Kind, Row, SplitRow};
@@ -79,12 +79,12 @@ pub enum Action {
     Close,
     /// Open the file in the editor at this line (1-based), and close the view.
     Open { path: PathBuf, line: usize },
-    /// A file too large to show here: Neovim's diff of it, in a tab.
-    Neovim(FileSpec),
+    /// The button on a file too large to show here (`Look::too_large`).
+    TooLarge(FileSpec),
     /// Change the files: a change or a file reverted, accepted, staged,
     /// unstaged or discarded. The app does it.
     Edit(Edit),
-    /// `:` was pressed: Neovim's command line.
+    /// `:` was pressed: the editor's command line.
     Command,
 }
 

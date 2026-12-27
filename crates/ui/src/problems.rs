@@ -1,4 +1,4 @@
-//! The Problems list's data: the diagnostics Neovim reported (`gui_problems`),
+//! The Problems list's data: the diagnostics the language servers reported,
 //! which of them the view shows (scope, severities, the filter text), and
 //! the rows as tree nodes. No drawing: `tree_view` draws the nodes and the
 //! bottom panel's strip has the controls.
@@ -6,9 +6,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use nvim_bridge::gui::{Problem, TreeNode};
+use lists::TreeNode;
 
-/// Errors, warnings and infos (hints are left out by Neovim's side).
+/// Errors, warnings and infos (hints are left out).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
     Error,
@@ -21,14 +21,6 @@ impl Severity {
 
     pub fn index(self) -> usize {
         self as usize
-    }
-
-    fn from_number(n: u8) -> Self {
-        match n {
-            2 => Self::Warn,
-            3 => Self::Info,
-            _ => Self::Error,
-        }
     }
 
     /// The letter the strip's toggles and `:EshviProblems severity` know it by.
@@ -50,7 +42,7 @@ pub enum Scope {
     File,
 }
 
-/// One diagnostic.
+/// One diagnostic. Lines and columns are counted from 1.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
     pub file: PathBuf,
@@ -63,18 +55,6 @@ pub struct Item {
 }
 
 impl Item {
-    fn new(p: &Problem) -> Self {
-        Self {
-            file: PathBuf::from(&p.file),
-            lnum: p.lnum.max(1),
-            col: p.col.max(1),
-            severity: Severity::from_number(p.severity),
-            message: one_line(&p.message),
-            source: p.source.clone(),
-            code: p.code.clone(),
-        }
-    }
-
     /// `source(code)`, whichever of them there is.
     fn origin(&self) -> String {
         match (self.source.is_empty(), self.code.is_empty()) {
@@ -138,9 +118,10 @@ impl Model {
         Self { shown: [true; 3], ..Default::default() }
     }
 
-    /// What Neovim reported: replaces everything, kept in file and position order.
-    pub fn set(&mut self, problems: &[Problem]) {
-        self.items = problems.iter().map(Item::new).collect();
+    /// What was reported: replaces everything, kept in file and position order.
+    pub fn set(&mut self, items: Vec<Item>) {
+        self.items = items;
+        self.items.iter_mut().for_each(|i| i.message = one_line(&i.message));
         self.items.sort_by(|a, b| (&a.file, a.lnum, a.col).cmp(&(&b.file, b.lnum, b.col)));
     }
 
@@ -295,29 +276,19 @@ fn home_relative(dir: &Path) -> String {
 mod tests {
     use super::*;
 
-    fn problem(file: &str, lnum: usize, col: usize, severity: u8, message: &str, source: &str, code: &str) -> Problem {
-        Problem {
-            file: file.into(),
-            lnum,
-            col,
-            end_lnum: lnum,
-            end_col: col + 1,
-            severity,
-            message: message.into(),
-            source: source.into(),
-            code: code.into(),
-        }
+    fn problem(file: &str, lnum: usize, col: usize, severity: Severity, message: &str, source: &str, code: &str) -> Item {
+        Item { file: file.into(), lnum, col, severity, message: message.into(), source: source.into(), code: code.into() }
     }
 
     fn sample() -> Model {
         let mut m = Model::new();
         m.root = Some("/p".into());
-        m.set(&[
-            problem("/p/src/b.rs", 9, 1, 2, "unused variable", "rustc", "unused"),
-            problem("/p/src/a.rs", 3, 5, 1, "mismatched types\n  expected `u8`", "rust-analyzer", "E0308"),
-            problem("/p/a.lua", 1, 1, 3, "global x", "", ""),
-            problem("/p/src/a.rs", 1, 2, 1, "cannot find value", "rust-analyzer", ""),
-            problem("/q/other.rs", 2, 2, 2, "far away", "", ""),
+        m.set(vec![
+            problem("/p/src/b.rs", 9, 1, Severity::Warn, "unused variable", "rustc", "unused"),
+            problem("/p/src/a.rs", 3, 5, Severity::Error, "mismatched types\n  expected `u8`", "rust-analyzer", "E0308"),
+            problem("/p/a.lua", 1, 1, Severity::Info, "global x", "", ""),
+            problem("/p/src/a.rs", 1, 2, Severity::Error, "cannot find value", "rust-analyzer", ""),
+            problem("/q/other.rs", 2, 2, Severity::Warn, "far away", "", ""),
         ]);
         m.current = Some("/p/src/a.rs".into());
         m
@@ -411,7 +382,7 @@ mod tests {
         assert_eq!(m.badge(), (2, 2));
         m.toggle(Severity::Error);
         assert_eq!(m.badge(), (2, 2));
-        m.set(&[]);
+        m.set(vec![]);
         assert_eq!(m.badge(), (0, 0));
         assert_eq!(m.empty_note(), Some("No problems in this file."));
         m.scope = Scope::Workspace;
@@ -421,7 +392,7 @@ mod tests {
     #[test]
     fn problems_alike_at_one_place_keep_their_own_rows() {
         let mut m = Model::new();
-        m.set(&[problem("/p/a.rs", 1, 1, 1, "same", "", ""), problem("/p/a.rs", 1, 1, 1, "same", "", "")]);
+        m.set(vec![problem("/p/a.rs", 1, 1, Severity::Error, "same", "", ""), problem("/p/a.rs", 1, 1, Severity::Error, "same", "", "")]);
         let rows = m.rows([0; 3]);
         assert_eq!(rows.problems.len(), 2);
         assert_eq!(rows.nodes[0].children.len(), 2);

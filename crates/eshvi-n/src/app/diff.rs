@@ -3,7 +3,7 @@
 //! its own keys and pointer while it has the keyboard (`Focus::Diff`).
 
 use super::*;
-use crate::diff_view::{self, Action, Coloring, DiffColors, DiffView, Edit, FileSpec, Files, Look, Mode, Options, Request, Side, Status};
+use crate::diff_view::{self, Action, Coloring, DiffColors, DiffView, Edit, Look, Mode, Options, Request};
 
 impl VimApp {
     /// Open the view with `req` over the editor, with the keyboard.
@@ -33,39 +33,6 @@ impl VimApp {
         if self.focus == Focus::Diff {
             self.set_focus(Focus::Editor);
         }
-    }
-
-    /// The agents' changes in the place at `top` as a view's files: each against the place's
-    /// snapshot, as it is now. `include`: which of them, each once.
-    pub(super) fn changes_request(&self, top: &std::path::Path, include: Include) -> Option<Request> {
-        let place = self.changes.place(top)?;
-        let mut seen = std::collections::HashSet::new();
-        let files: Vec<FileSpec> = self
-            .changes
-            .sections(self.agents.tabs.current)
-            .iter()
-            .filter(|s| s.top == top)
-            .flat_map(|s| s.files.iter())
-            .filter(|f| include.takes(&f.path) && seen.insert(f.path.clone()))
-            .map(|f| FileSpec {
-                path: f.path.clone(),
-                old_path: None,
-                status: match f.status {
-                    'A' => Status::Added,
-                    'D' => Status::Deleted,
-                    _ => Status::Modified,
-                },
-                left: Side::Ref(place.base.clone()),
-                right: Side::Disk,
-            })
-            .collect();
-        (!files.is_empty()).then(|| Request {
-            top: place.top.clone(),
-            compared: compared_text(place.from_branch_point).into(),
-            focus: None,
-            files: Files::List(files),
-            mode: Mode::Agents,
-        })
     }
 
     /// Whether `pos` is over the view.
@@ -176,9 +143,9 @@ impl VimApp {
                 self.bridge.send(UiCommand::Input(":".into()));
             }
             Action::Edit(edit) => self.diff_edit(edit),
-            Action::Neovim(spec) => {
+            Action::TooLarge(spec) => {
                 if let Some(top) = self.diff.as_ref().map(|d| d.top.clone()) {
-                    self.bridge.send(scm_view::neovim_spec(&top, &spec).lua("tab"));
+                    self.bridge.send(neovim_diff::diff_lua(&neovim_diff::neovim_spec(&top, &spec), "tab"));
                 }
                 self.close_diff();
                 self.set_focus(Focus::Editor);
@@ -311,7 +278,7 @@ impl VimApp {
         ui_font.size = self.explorer.font_size;
         let fonts = &self.grid_fonts;
         let code = |bold: bool, italic: bool| fonts.font_id(bold, italic);
-        let look = Look { chrome, colors: DiffColors::from_editor(&self.editor), ui: ui_font, code: &code, row_h: m.height, char_w: m.width, bar_h: self.tab_height() };
+        let look = Look { chrome, colors: DiffColors::from_editor(&self.editor), ui: ui_font, code: &code, row_h: m.height, char_w: m.width, bar_h: self.tab_height(), too_large: "Open in Neovim's diff" };
         view.bar_drag = self.scrollbars.dragging();
         view.busy = self.dragging_edge(ctx);
         // The panels' resize handles reach into the view: a press there resizes.
@@ -322,37 +289,6 @@ impl VimApp {
         for action in actions {
             self.diff_action(action);
         }
-    }
-}
-
-/// Which of a place's changed files the diff view shows.
-#[derive(Clone, Copy)]
-pub(super) enum Include<'a> {
-    /// That file alone.
-    File(&'a str),
-    /// These files (one section's).
-    Files(&'a [String]),
-    /// All of the place's.
-    All,
-}
-
-impl Include<'_> {
-    fn takes(&self, path: &str) -> bool {
-        match self {
-            Include::File(p) => *p == path,
-            Include::Files(ps) => ps.iter().any(|p| p == path),
-            Include::All => true,
-        }
-    }
-}
-
-/// What the view says the files are compared with: a place that starts at its branch point
-/// says so.
-fn compared_text(from_branch_point: bool) -> &'static str {
-    if from_branch_point {
-        "where it branched off → now"
-    } else {
-        "before the agents → now"
     }
 }
 
@@ -374,20 +310,6 @@ mod tests {
 
     fn discard(path: &str) -> Edit {
         Edit::Patch { path: path.into(), patch: String::new(), cached: false, reverse: true }
-    }
-
-    #[test]
-    fn the_comparison_names_where_it_starts() {
-        assert_eq!(compared_text(false), "before the agents → now");
-        assert_eq!(compared_text(true), "where it branched off → now");
-    }
-
-    #[test]
-    fn include_takes_what_it_names() {
-        let two = vec!["a".to_owned(), "b".to_owned()];
-        assert!(Include::File("a").takes("a") && !Include::File("a").takes("b"));
-        assert!(Include::Files(&two).takes("b") && !Include::Files(&two).takes("c"));
-        assert!(Include::All.takes("anything"));
     }
 
     #[test]

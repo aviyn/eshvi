@@ -122,8 +122,8 @@ impl VimApp {
     /// it last settled (a `cd` just typed).
     pub(super) fn flush_session(&mut self, ctx: &egui::Context) {
         if self.explorer_enabled {
-            self.read_terminal_dirs();
-            self.read_terminal_texts(ctx, true);
+            self.bottom.read_dirs();
+            self.bottom.read_texts(ctx, self.config.terminal.restore_scrollback, true);
             self.send_session(&self.gui_session());
         }
     }

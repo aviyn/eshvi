@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use crate::{Area, Completion, Cursor, Divider, FileId, Mode, Picker, PickerItem, Popup, Pos, Problems, Progress, Scope, Server, Severity, Side, Signatures, ViewId};
+use crate::{Area, Completion, Cursor, Diagnostic, Divider, FileId, Mode, Picker, PickerItem, Popup, Pos, Problems, Progress, Scope, Server, Severity, Side, Signatures, ViewId};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -65,6 +65,8 @@ pub enum Command {
     Complete(usize),
     /// Something else is typed in a picker that is `live`. The answer has the same number.
     PickerQuery { id: u64, text: String },
+    /// From now on say what all problems are (`ProblemList`), or don't any more.
+    ListProblems(bool),
     /// Look whether files were changed on disk (the window has the keyboard again).
     CheckFiles,
     Quit(Unsaved),
@@ -97,10 +99,17 @@ pub enum Do {
     References,
     NextProblem,
     PreviousProblem,
+    /// Go to what is different from what git has, and stage or undo that.
+    NextChange,
+    PreviousChange,
+    StageChange,
+    UndoChange,
     /// Pickers for the names in the file or the project, and for what is wrong.
     Symbols,
     ProjectSymbols,
     Problems,
+    /// Search the files of the project, for what is selected if something is.
+    Grep,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,6 +160,8 @@ pub enum Event {
     /// An empty one takes the last away.
     Message { error: bool, text: String },
     Saved(PathBuf),
+    /// A change in this file was staged.
+    Staged(PathBuf),
     /// There are changes in these files that would be lost by closing `closing`, or by quitting.
     /// The answer is that command again, with `Save` or `Discard`.
     Unsaved { files: Vec<Tab>, closing: Option<FileId> },
@@ -161,6 +172,12 @@ pub enum Event {
     Languages { what: Languages, names: Vec<String> },
     /// `:PickFiles`
     PickFiles,
+    /// `:PickGrep` and its like: the picker that searches in files.
+    Grep(Grep),
+    /// `:Explorer` and its like: show it, with the keyboard, or hide it if it has that.
+    Panel(Panel),
+    /// `Ctrl-w` with `h`, `j`, `k` or `l` where there is no split that way: to what is there.
+    Leave(Side),
     /// `:ConfigReload`: run `init.lua` again, and read `config.toml`.
     ConfigReload,
     /// `:macro save to`, where there is a macro of that name.
@@ -176,10 +193,46 @@ pub enum Event {
     Completion(Option<Completion>),
     /// The files that have problems, open or not.
     Problems(Vec<Problems>),
+    /// All of them, by file, while `ListProblems` has it so.
+    ProblemList(Vec<(PathBuf, Vec<Diagnostic>)>),
     /// What the language servers work on.
     Progress(Vec<Progress>),
     /// The engine is through: close the window.
     Exited,
+}
+
+/// What is around the text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Panel {
+    Explorer,
+    SourceControl,
+    /// The one at the bottom, with the terminals.
+    Bottom,
+    Terminal,
+    /// (This one never hides anything.)
+    NewTerminal,
+    Problems,
+    GitOutput,
+    /// Claude Code or another coding agent, at the right.
+    Agent,
+    /// (This one never hides anything.)
+    NewAgent,
+    /// The agent's in the place of the text, or back at its side.
+    MaximizeAgent,
+    /// The active file for the agent to look at, or these lines of it (from 0, the last one with
+    /// them).
+    SendToAgent(Option<(u32, u32)>),
+}
+
+/// What a search in files starts with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Grep {
+    /// This pattern, in the project.
+    Pattern(String),
+    /// Just this text, in the project.
+    Text(String),
+    /// Nothing yet, in the open files only.
+    OpenFiles,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -248,10 +248,7 @@ fn a_commits_menu_opens_its_changes() {
         h.step();
     }
     let acts = std::mem::take(&mut h.state_mut().actions);
-    assert!(acts.contains(&Action::CommitDiff(second.clone())), "{acts:?}");
-    let (code, args) = lua_call(commit_lua(Path::new("/r"), &second));
-    assert_eq!(code, "return Eshvi.commit_diff(...)");
-    assert_eq!(args, vec![RpcValue::from("/r"), RpcValue::from(second.oid.as_str())]);
+    assert!(acts.contains(&Action::CommitDiff(second)), "{acts:?}");
 }
 
 /// A click on a commit makes it the selection, in the lists' place, and opens
@@ -599,48 +596,6 @@ fn the_graph_is_unfolded_for_git_graph() {
     view.graph_open = false;
     view.show_graph();
     assert!(view.graph_open);
-}
-
-fn lua_call(cmd: UiCommand) -> (String, Vec<RpcValue>) {
-    let UiCommand::Lua { code, args } = cmd else { panic!("not a Lua call: {cmd:?}") };
-    (code, args)
-}
-
-#[test]
-fn the_lua_call_is_the_same_without_options() {
-    let plain = DiffSpec { top: "/r".into(), base: "HEAD".into(), path: "a.txt".into(), deleted: true, ..Default::default() };
-    let s = RpcValue::from;
-    let (code, args) = lua_call(plain.lua("float"));
-    assert_eq!(code, "return Eshvi.changes_diff(...)");
-    assert_eq!(args, vec![s("/r"), s("HEAD"), s("a.txt"), RpcValue::from(true), s("float")]);
-    let spec = DiffSpec {
-        left_path: Some("old.txt".into()),
-        right: Some(String::new()),
-        left_label: Some("HEAD".into()),
-        right_label: Some("Index".into()),
-        ..plain
-    };
-    let (_, args) = lua_call(spec.lua("tab"));
-    let opts = RpcValue::Map(vec![
-        (s("left_path"), s("old.txt")),
-        (s("right"), s("")),
-        (s("left_label"), s("HEAD")),
-        (s("right_label"), s("Index")),
-    ]);
-    assert_eq!(args, vec![s("/r"), s("HEAD"), s("a.txt"), RpcValue::from(true), s("tab"), opts]);
-}
-
-/// A file name can hold `]==]`, quotes and a newline: they travel as
-/// arguments, never as part of the code.
-#[test]
-fn a_hostile_file_name_stays_an_argument() {
-    let name = "x]==]);os.execute('boom');--[==[\n\"q\"";
-    let spec = DiffSpec { top: "/r]==]".into(), base: "HEAD".into(), path: name.into(), left_path: Some(name.into()), ..Default::default() };
-    let (code, args) = lua_call(spec.lua("tab"));
-    assert!(!code.contains(name) && !code.contains("]==]"), "{code}");
-    assert_eq!(args[2], RpcValue::from(name));
-    let RpcValue::Map(opts) = &args[5] else { panic!("no options") };
-    assert_eq!(opts[0].1, RpcValue::from(name));
 }
 
 #[test]

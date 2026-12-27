@@ -67,7 +67,12 @@ pub struct Theme {
     pub foreground: u32,
     ui: HashMap<String, Style>,
     syntax: HashMap<String, Style>,
+    /// The terminals' colors 0 to 15.
+    terminal: [Option<u32>; 16],
 }
+
+/// What `[terminal]` calls its colors.
+const TERMINAL: [&str; 8] = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"];
 
 /// The names in `[ui]` whose color alone is the one behind the text.
 const BEHIND: [&str; 5] = ["selection", "search", "popup.selection", "background", "gutter"];
@@ -82,6 +87,8 @@ struct File {
     ui: HashMap<String, Value>,
     #[serde(default)]
     syntax: HashMap<String, Value>,
+    #[serde(default)]
+    terminal: HashMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -149,7 +156,13 @@ impl Theme {
         let (ui, syntax) = (styles(file.ui, &BEHIND)?, styles(file.syntax, &[])?);
         let background = ui.get("background").and_then(|s| s.bg).ok_or("[ui] needs a background, such as \"#192330\"")?;
         let foreground = ui.get("foreground").and_then(|s| s.fg).ok_or("[ui] needs a foreground, such as \"#cdcecf\"")?;
-        Ok(Theme { background, foreground, ui, syntax })
+        let mut terminal = [None; 16];
+        for (name, value) in &file.terminal {
+            let (plain, bright) = name.strip_prefix("bright_").map_or((name.as_str(), 0), |n| (n, 8));
+            let at = TERMINAL.iter().position(|n| *n == plain).ok_or_else(|| format!("[terminal] has no color {name}"))?;
+            terminal[at + bright] = Some(color(value).map_err(|e| format!("{name}: {e}"))?);
+        }
+        Ok(Theme { background, foreground, ui, syntax, terminal })
     }
 
     /// The theme of this name: a file in `folder`, else one of Eshvi's own.
@@ -241,6 +254,7 @@ impl Theme {
             ("DiagnosticHint", "hint"),
             (ui::popup::ACCENT, "accent"),
         ];
+        editor.term_colors = self.terminal;
         editor.hl_groups.clear();
         for (id, (group, name)) in (1..).zip(groups) {
             let Some(style) = find(&self.ui, name) else { continue };
@@ -333,6 +347,7 @@ mod tests {
         };
         let all: Vec<Theme> = OWN.iter().map(|(_, text)| Theme::parse(text).unwrap()).collect();
         assert_eq!(names(&all[0]), names(&all[1]));
+        assert!(all.iter().all(|t| t.terminal.iter().all(Option::is_some)));
     }
 
     #[test]

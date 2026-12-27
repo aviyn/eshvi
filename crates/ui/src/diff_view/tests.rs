@@ -611,18 +611,9 @@ fn colors_are_made_again_when_the_theme_changes() {
 }
 
 #[test]
-fn the_neovim_spec_of_a_file_names_its_sides() {
-    use crate::scm_view::{neovim_spec, DiffSpec};
-    let top = std::path::Path::new("/r");
-    let staged = FileSpec { left: Side::Ref("HEAD".into()), right: Side::Index, ..spec(1) };
-    let d = neovim_spec(top, &staged);
-    assert_eq!((d.base.as_str(), d.right.as_deref(), d.deleted), ("HEAD", Some(""), false));
-    assert_eq!((d.left_label.as_deref(), d.right_label.as_deref()), (Some("HEAD"), Some("index")));
-    let work = FileSpec { left: Side::Index, right: Side::Disk, ..spec(1) };
-    let d = neovim_spec(top, &work);
-    assert_eq!((d.base.as_str(), d.right.clone()), ("", None));
-    // And a Source Control spec makes the same file for the view.
-    let spec = DiffSpec { top: top.into(), base: String::new(), path: "a.rs".into(), ..Default::default() };
+fn a_source_control_spec_makes_the_file_for_the_view() {
+    use crate::scm_view::DiffSpec;
+    let spec = DiffSpec { top: "/r".into(), base: String::new(), path: "a.rs".into(), ..Default::default() };
     let f = spec.file_spec();
     assert_eq!((f.left, f.right, f.status), (Side::Index, Side::Disk, Status::Modified));
     let r = spec.request();
@@ -743,7 +734,7 @@ fn pic_harness_mode(name: &str, theme: &str, layout: Layout, size: Vec2, mode: M
             move |ui, s: &mut Pic| {
                 ui.ctx().set_theme(if s.chrome.bg.r() < 128 { egui::Theme::Dark } else { egui::Theme::Light });
                 let code = |_: bool, _: bool| (FontId::monospace(13.0), false);
-                let look = Look { chrome: s.chrome, colors: s.colors, ui: FontId::proportional(13.0), code: &code, row_h: 19.0, char_w: 7.8, bar_h: 31.0 };
+                let look = Look { chrome: s.chrome, colors: s.colors, ui: FontId::proportional(13.0), code: &code, row_h: 19.0, char_w: 7.8, bar_h: 31.0, too_large: "Open in Neovim's diff" };
                 // (The pictures of the bar are inside the window, which the others reach past by the margin.)
                 let inset = if s.bars.mode == crate::scrollbar::Mode::Never { Vec2::ZERO } else { Vec2::splat(16.0) };
                 let rect = Rect::from_min_size(ui.max_rect().min, size - inset);
@@ -849,7 +840,7 @@ fn the_kinds_of_file_are_drawn() {
                 |ui, s: &mut Pic| {
                     ui.ctx().set_theme(if s.chrome.bg.r() < 128 { egui::Theme::Dark } else { egui::Theme::Light });
                     let code = |_: bool, _: bool| (FontId::monospace(13.0), false);
-                    let look = Look { chrome: s.chrome, colors: s.colors, ui: FontId::proportional(13.0), code: &code, row_h: 19.0, char_w: 7.8, bar_h: 31.0 };
+                    let look = Look { chrome: s.chrome, colors: s.colors, ui: FontId::proportional(13.0), code: &code, row_h: 19.0, char_w: 7.8, bar_h: 31.0, too_large: "Open in Neovim's diff" };
                     let rect = Rect::from_min_size(ui.max_rect().min, Vec2::new(640.0, 560.0));
                     s.view.show(ui, rect, &look, true);
                 },
@@ -1140,6 +1131,25 @@ fn a_created_file_reverts_to_nothing_and_a_deleted_one_to_its_lines() {
         edit_of(v.do_action(Do::RevertFile, Cursor { section: 1, row: None })),
         Edit::Revert { path: "gone.txt".into(), start: 0, expect: vec![], put: vec!["a".into(), "b".into()] }
     );
+}
+
+#[test]
+fn a_revert_is_made_in_the_text_that_was_seen() {
+    let of = |text: &str, start, expect: &[&str], put: &[&str]| reverted(text, start, &expect.iter().map(|l| l.to_string()).collect::<Vec<_>>(), &put.iter().map(|l| l.to_string()).collect::<Vec<_>>());
+    assert_eq!(of("a\nB\nc\n", 1, &["B"], &["b", "b2"]).as_deref(), Some("a\nb\nb2\nc\n"));
+    // Lines that were added go, and ones that were taken out come back.
+    assert_eq!(of("a\nnew\nc\n", 1, &["new"], &[]).as_deref(), Some("a\nc\n"));
+    assert_eq!(of("a\nc\n", 1, &[], &["b"]).as_deref(), Some("a\nb\nc\n"));
+    // The whole file, from nothing and to nothing.
+    assert_eq!(of("", 0, &[], &["a", "b"]).as_deref(), Some("a\nb\n"));
+    assert_eq!(of("a\nb\n", 0, &["a", "b"], &[]).as_deref(), Some(""));
+    // The ends of lines are the file's: `\r\n`, and none after the last line.
+    assert_eq!(of("a\r\nB\r\n", 1, &["B"], &["b"]).as_deref(), Some("a\r\nb\r\n"));
+    assert_eq!(of("a\nB", 1, &["B"], &["b"]).as_deref(), Some("a\nb"));
+    assert_eq!(of("a", 1, &[], &["b"]).as_deref(), Some("a\nb\n"));
+    // Something else is there now.
+    assert_eq!(of("a\nX\nc\n", 1, &["B"], &["b"]), None);
+    assert_eq!(of("a\n", 1, &["B"], &["b"]), None);
 }
 
 /// Make the edit's change in the repository the way the app would, and tell the view.

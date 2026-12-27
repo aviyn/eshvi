@@ -131,7 +131,7 @@ impl VimApp {
         if self.config.git.diff == crate::config::DiffView::Native {
             return self.open_diff(ctx, spec.request());
         }
-        self.bridge.send(spec.lua(self.config.git.diff.name()));
+        self.bridge.send(neovim_diff::diff_lua(&spec, self.config.git.diff.name()));
         // (The diff takes the keyboard.)
         self.set_focus(Focus::Editor);
     }
@@ -139,7 +139,7 @@ impl VimApp {
     /// An egui text field that keeps keyboard focus (the others lose it).
     pub(super) fn keeps_focus(&self, id: egui::Id) -> bool {
         id == explorer_view::edit_field_id()
-            || id == problems_filter_id()
+            || id == ui::bottom_panel::filter_id()
             || id == crate::tree_view::filter_id()
             || id == crate::picker::field_id()
             || [scm_view::message_id(), scm_view::prompt_id(), scm_view::prompt_url_id()].contains(&id)
@@ -167,7 +167,7 @@ impl VimApp {
                     if self.config.git.diff == crate::config::DiffView::Native {
                         self.open_diff(ctx, scm_view::commit_request(&top, &commit));
                     } else {
-                        self.bridge.send(scm_view::commit_lua(&top, &commit));
+                        self.bridge.send(neovim_diff::commit_lua(&top, &commit));
                         self.set_focus(Focus::Editor);
                     }
                 }
@@ -240,7 +240,7 @@ impl VimApp {
                                 self.run_git_op(more);
                             }
                         }
-                        Err(why) => self.editor.push_message("emsg", &failure_message(&op, &why, self.panel_enabled)),
+                        Err(why) => self.editor.push_message("emsg", &git::failure_message(&op, &why, self.panel_enabled)),
                     }
                     self.git_force = true;
                     if op.touches_files() {
@@ -259,160 +259,9 @@ impl VimApp {
     }
 }
 
-/// How often the status is read while the window has focus.
-pub(super) const GIT_PERIOD: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// How long until the next periodic read falls due, `since` the last
-/// request. (A flat period from the frame at hand finds it a hair early, or,
-/// after a read forced in between, not due yet, and puts it off a whole
-/// period more.)
-pub(super) fn wait_for_git(since: Option<std::time::Duration>) -> std::time::Duration {
-    GIT_PERIOD.saturating_sub(since.unwrap_or_default()) + std::time::Duration::from_millis(20)
-}
-
-/// Most lines of git's own words in a message.
-const WHY_LINES: usize = 6;
-
-/// What to tell the user when `op` fails with `why` (what git said), short
-/// as VS Code's: a conflict and a rejected push in a sentence, anything else
-/// as "<What> failed:" and git's words, without its `hint:` lines, cut at
-/// `WHY_LINES` (a hook's output is as welcome as git's). With the bottom panel
-/// (`git_output`) it ends by saying where all of it is.
-fn failure_message(op: &Op, why: &str, git_output: bool) -> String {
-    let message = failure_sentence(op, why);
-    if git_output {
-        format!("{message}\n{SEE_OUTPUT}")
-    } else {
-        message
-    }
-}
-
-/// The last line of a failure's message.
-const SEE_OUTPUT: &str = "See the Git output (⇧⌘U).";
-
-fn failure_sentence(op: &Op, why: &str) -> String {
-    let conflicts = why.lines().filter(|l| l.contains("CONFLICT")).count();
-    if conflicts > 0 {
-        let files = if conflicts == 1 { "1 file".to_owned() } else { format!("{conflicts} files") };
-        return format!("Merge conflicts in {files}. Resolve them, stage them and commit.");
-    }
-    if ["[rejected]", "fetch first", "non-fast-forward"].iter().any(|m| why.contains(m)) {
-        return "Push rejected: the remote has commits you don't have. Pull or Sync first.".to_owned();
-    }
-    let mut lines: Vec<&str> = why.lines().filter(|l| !l.trim_start().starts_with("hint:")).collect();
-    while lines.last().is_some_and(|l| l.trim().is_empty()) {
-        lines.pop();
-    }
-    let more = lines.len() > WHY_LINES;
-    lines.truncate(WHY_LINES);
-    let mut message = format!("{} failed:", op_name(op));
-    for line in lines {
-        message.push('\n');
-        message.push_str(line);
-    }
-    if more {
-        message.push_str("\n…");
-    }
-    message
-}
-
-/// What failed, for the message.
-fn op_name(op: &Op) -> &'static str {
-    match op {
-        Op::Init => "Initialize",
-        Op::Stage(_) | Op::StageAll => "Stage",
-        Op::Unstage(_) | Op::UnstageAll => "Unstage",
-        Op::Discard { .. } => "Discard",
-        Op::Apply { cached: true, reverse: false, .. } => "Stage",
-        Op::Apply { cached: true, reverse: true, .. } => "Unstage",
-        Op::Apply { cached: false, .. } => "Discard",
-        Op::Commit { .. } => "Commit",
-        Op::UndoCommit => "Undo commit",
-        Op::Pull => "Pull",
-        Op::Push => "Push",
-        Op::Fetch => "Fetch",
-        Op::Sync => "Sync",
-        Op::Publish(_) => "Publish",
-        Op::Checkout(_) | Op::Track(_) => "Checkout",
-        Op::CreateBranch(_) => "Create branch",
-        Op::Merge(_) => "Merge",
-        Op::Abort(_) => "Abort",
-        Op::Stash { .. } => "Stash",
-        Op::StashPop => "Pop stash",
-        Op::AddRemote { .. } => "Add remote",
-        Op::Ignore(_) => "Ignore",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::After;
-
-    #[test]
-    fn git_errors_are_short() {
-        // A conflict is a sentence, with the number of files, and no Abort.
-        let merge = "Auto-merging a.txt\nCONFLICT (content): Merge conflict in a.txt\nAuto-merging b.txt\nCONFLICT (content): Merge conflict in b.txt\nAutomatic merge failed; fix conflicts and then commit the result.";
-        assert_eq!(failure_sentence(&Op::Pull, merge), "Merge conflicts in 2 files. Resolve them, stage them and commit.");
-        assert_eq!(
-            failure_sentence(&Op::Merge("x".into()), "CONFLICT (add/add): Merge conflict in a.txt"),
-            "Merge conflicts in 1 file. Resolve them, stage them and commit."
-        );
-        assert!(!failure_sentence(&Op::Pull, merge).contains("Abort"));
-        // A rejected push, however git words it.
-        let rejected = "To /tmp/remote.git\n ! [rejected]        main -> main (fetch first)\nerror: failed to push some refs\nhint: Updates were rejected because the remote contains work\nhint: that you do not have locally.";
-        let sentence = "Push rejected: the remote has commits you don't have. Pull or Sync first.";
-        assert_eq!(failure_sentence(&Op::Push, rejected), sentence);
-        assert_eq!(failure_sentence(&Op::Sync, "! [rejected] main -> main (non-fast-forward)"), sentence);
-        assert_eq!(failure_sentence(&Op::Push, "Updates were rejected: fetch first"), sentence);
-        // The rest: git's words without the hints.
-        let other = "fatal: unable to access 'https://x/': Could not resolve host\nhint: check your network";
-        assert_eq!(failure_sentence(&Op::Fetch, other), "Fetch failed:\nfatal: unable to access 'https://x/': Could not resolve host");
-        // A hook's output is kept, up to six lines, then an ellipsis.
-        let hook = (1..=9).map(|i| format!("lint error {i}")).collect::<Vec<_>>().join("\n");
-        let message = failure_sentence(&Op::Push, &hook);
-        assert_eq!(message.lines().count(), 1 + 6 + 1);
-        assert!(message.starts_with("Push failed:\nlint error 1\n") && message.ends_with("lint error 6\n…"));
-        let six = (1..=6).map(|i| format!("l{i}")).collect::<Vec<_>>().join("\n");
-        assert!(!failure_sentence(&Op::Push, &six).ends_with('…'));
-        // Nothing but hints: still says what failed.
-        assert_eq!(failure_sentence(&Op::Pull, "hint: nope"), "Pull failed:");
-    }
-
-    #[test]
-    fn a_failure_says_where_all_of_git_s_output_is() {
-        assert_eq!(failure_message(&Op::Push, "fatal: no", true), "Push failed:\nfatal: no\nSee the Git output (⇧⌘U).");
-        let rejected = failure_message(&Op::Push, "! [rejected] main -> main (fetch first)", true);
-        assert!(rejected.starts_with("Push rejected:") && rejected.ends_with("\nSee the Git output (⇧⌘U)."));
-        // Without the bottom panel there is no such place to point to.
-        assert_eq!(failure_message(&Op::Push, "fatal: no", false), "Push failed:\nfatal: no");
-    }
-
-    #[test]
-    fn a_failed_operation_says_what_failed_and_what_git_said() {
-        let push = failure_sentence(&Op::Push, "fatal: Authentication failed");
-        assert_eq!(push, "Push failed:\nfatal: Authentication failed");
-        let commit = Op::Commit { message: "x".into(), amend: false, stage_all: false, then: After::Sync };
-        assert!(failure_sentence(&commit, "no").starts_with("Commit failed:"));
-        // (Its push or sync is an operation of its own, and says so.)
-        assert_eq!(failure_sentence(&Op::Sync, "no"), "Sync failed:\nno");
-        assert_eq!(failure_sentence(&Op::Checkout("a".into()), "no"), "Checkout failed:\nno");
-        // The ones that touch files make Neovim's buffers read them again.
-        assert!(Op::Pull.touches_files() && Op::Checkout("a".into()).touches_files());
-        assert!(!Op::Push.touches_files() && !Op::StageAll.touches_files());
-    }
-
-    #[test]
-    fn the_next_status_read_is_scheduled_for_when_it_falls_due() {
-        use std::time::Duration;
-        let ms = Duration::from_millis;
-        assert_eq!(wait_for_git(Some(Duration::ZERO)), GIT_PERIOD + ms(20));
-        // A read forced a second ago: two seconds left, not a whole period.
-        assert_eq!(wait_for_git(Some(ms(1000))), ms(2020));
-        // Already due: right away.
-        assert_eq!(wait_for_git(Some(Duration::from_secs(9))), ms(20));
-        assert_eq!(wait_for_git(None), GIT_PERIOD + ms(20));
-    }
 
     const HIDDEN: SideState = SideState { visible: false, view: SideView::Explorer, focused: false };
     const EXPLORER: SideState = SideState { visible: true, view: SideView::Explorer, focused: false };

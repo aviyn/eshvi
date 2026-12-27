@@ -1,9 +1,11 @@
 //! `config.toml`: fonts, the theme and the panels. (Editing, keys and languages are
 //! `init.lua`'s.) The names are those of Eshvi-n's settings where they mean the same.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::Deserialize;
+use ui::diff_view::Layout;
 use ui::fonts::FontSpec;
 use ui::picker::PreviewPlacement;
 use ui::scrollbar;
@@ -25,6 +27,9 @@ pub struct Config {
     pub scrollbar: scrollbar::Mode,
     pub explorer: Explorer,
     pub picker: Picker,
+    pub diff: Diff,
+    pub terminal: Terminal,
+    pub agent: Agent,
 }
 
 impl Default for Config {
@@ -39,6 +44,9 @@ impl Default for Config {
             scrollbar: scrollbar::Mode::Auto,
             explorer: Explorer::default(),
             picker: Picker::default(),
+            diff: Diff::default(),
+            terminal: Terminal::default(),
+            agent: Agent::default(),
         }
     }
 }
@@ -66,6 +74,85 @@ pub struct Picker {
     pub preview: PreviewPlacement,
 }
 
+/// The view of what was changed.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Diff {
+    pub layout: Layout,
+    /// How many lines show around a change that are the same.
+    pub context: usize,
+}
+
+impl Default for Diff {
+    fn default() -> Self {
+        Self { layout: Layout::Unified, context: 3 }
+    }
+}
+
+/// The terminals, and the panel that they are in.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Terminal {
+    /// The panel's, in rows of text, until it is dragged.
+    pub height: u32,
+    /// The text's if there is none.
+    pub font: Option<String>,
+    /// What runs in them, `$SHELL` if there is none, and its arguments.
+    pub shell: Option<String>,
+    pub shell_args: Vec<String>,
+    /// How many lines are kept above the screen.
+    pub scrollback: usize,
+    /// ⌥ with a key is for the program (`Esc` before it), not a character of the keyboard's.
+    pub option_as_meta: bool,
+    pub copy_on_select: bool,
+    pub middle_click_paste: bool,
+    /// The programs that get ⌃h/j/k/l, which go to the panel beside it otherwise.
+    pub keep_ctrl_hjkl: Vec<String>,
+    /// Ask before quitting while a program runs in one.
+    pub confirm_quit: bool,
+}
+
+impl Default for Terminal {
+    fn default() -> Self {
+        Self {
+            height: 12,
+            font: None,
+            shell: None,
+            shell_args: vec!["-l".into()],
+            scrollback: 10_000,
+            option_as_meta: true,
+            copy_on_select: true,
+            middle_click_paste: true,
+            keep_ctrl_hjkl: ["nvim", "vim", "fzf", "lazygit"].map(String::from).to_vec(),
+            confirm_quit: false,
+        }
+    }
+}
+
+/// The panel with Claude Code or another coding agent.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Agent {
+    /// Whether there is one.
+    pub enabled: bool,
+    /// What runs in it, with its arguments.
+    pub command: Vec<String>,
+    /// More of them, by name, for "+" to choose from.
+    pub commands: BTreeMap<String, Vec<String>>,
+    /// In columns, until it is dragged; never more than 40% of the window at first.
+    pub width: u32,
+    /// The terminals' if there is none.
+    pub font: Option<String>,
+    /// Ask before quitting while one works or waits for an answer.
+    pub confirm_quit: bool,
+}
+
+impl Default for Agent {
+    fn default() -> Self {
+        Self { enabled: false, command: vec!["claude".into()], commands: BTreeMap::new(), width: 80, font: None, confirm_quit: true }
+    }
+}
+
 /// What a new `config.toml` says.
 pub const NEW: &str = r##"# Eshvi's looks. What is commented out is what there is without it.
 # (How it edits, its keys and languages are in init.lua beside this file.)
@@ -90,6 +177,32 @@ pub const NEW: &str = r##"# Eshvi's looks. What is commented out is what there i
 
 [picker]
 # preview = "auto"              # or "beside", "under"
+
+[diff]
+# layout = "unified"            # or "split"
+# context = 3                   # lines around a change
+
+[terminal]
+# height = 12                   # rows, until you drag the panel's edge
+# font = "JetBrains Mono:h12"
+# shell = "/bin/zsh"            # without it, your login shell
+# shell_args = ["-l"]
+# scrollback = 10000
+# option_as_meta = true
+# copy_on_select = true
+# middle_click_paste = true
+# keep_ctrl_hjkl = ["nvim", "vim", "fzf", "lazygit"]  # they get these keys themselves
+# confirm_quit = false          # ask before quitting while a program runs
+
+[agent]
+# enabled = false               # true: a panel for Claude Code or another agent (⌥⌘B)
+# command = ["claude"]
+# width = 80                    # columns, until you drag the panel's edge
+# font = "JetBrains Mono:h12"   # without it, the terminals'
+# confirm_quit = true           # ask before quitting while an agent works
+
+[agent.commands]                # more agents for "+" to choose from
+# codex = ["codex"]
 "##;
 
 /// The plugins that come with Eshvi: the files' names, and what is in them.
@@ -193,6 +306,14 @@ impl Config {
         self.font.as_deref().and_then(|f| FontSpec::parse_guifont(f, SIZE)).unwrap_or_else(|| FontSpec::default_with_size(SIZE))
     }
 
+    pub fn terminal_font(&self) -> Option<FontSpec> {
+        self.terminal.font.as_deref().and_then(|f| FontSpec::parse_guifont(f, SIZE))
+    }
+
+    pub fn agent_font(&self) -> Option<FontSpec> {
+        self.agent.font.as_deref().and_then(|f| FontSpec::parse_guifont(f, SIZE))
+    }
+
     pub fn ui_font(&self) -> Option<FontSpec> {
         self.ui_font.as_deref().and_then(|f| FontSpec::parse_guifont(f, 13.0))
     }
@@ -209,7 +330,7 @@ mod tests {
     fn a_new_file_says_what_there_is_without_it() {
         assert_eq!(toml::from_str::<Config>(NEW).unwrap(), Config::default());
         // Also with the lines in use, but for the fonts, which have no name of their own then.
-        let used: String = NEW.lines().map(|l| l.strip_prefix("# ").filter(|l| l.contains(" = ") && !l.contains("font =") && !l.contains("font_size")).unwrap_or(l)).collect::<Vec<_>>().join("\n");
+        let used: String = NEW.lines().map(|l| l.strip_prefix("# ").filter(|l| l.contains(" = ") && !l.contains("font =") && !l.contains("font_size") && !l.contains("shell =") && !l.contains("codex")).unwrap_or(l)).collect::<Vec<_>>().join("\n");
         assert!(used.contains("\nwidth = 240\n"));
         assert_eq!(toml::from_str::<Config>(&used).unwrap(), Config::default());
     }

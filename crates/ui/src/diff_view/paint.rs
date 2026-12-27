@@ -87,6 +87,8 @@ pub struct Look<'a> {
     pub char_w: f32,
     /// The height of the bar and the find bar: every strip's (`[layout] tab_height`).
     pub bar_h: f32,
+    /// What the button on a file too large to show here says.
+    pub too_large: &'static str,
 }
 
 /// What was under a press.
@@ -94,7 +96,7 @@ pub struct Look<'a> {
 enum Hit {
     Header(usize),
     Fold(usize, usize),
-    Neovim(usize),
+    TooLarge(usize),
 }
 
 /// A button drawn this frame: on a change's first row, or in a header.
@@ -131,7 +133,7 @@ fn wheel_delta(ui: &egui::Ui, row_h: f32, page: f32) -> Vec2 {
                 egui::Event::MouseWheel { unit, delta, modifiers, .. } => {
                     let d = match unit {
                         egui::MouseWheelUnit::Point => *delta,
-                        egui::MouseWheelUnit::Line => *delta * row_h * ui::input::WHEEL_NOTCH_ROWS,
+                        egui::MouseWheelUnit::Line => *delta * row_h * crate::input::WHEEL_NOTCH_ROWS,
                         egui::MouseWheelUnit::Page => *delta * page,
                     };
                     Some(if modifiers.shift && d.x == 0.0 { Vec2::new(d.y, 0.0) } else { d })
@@ -402,7 +404,7 @@ impl DiffView {
                         actions.push(a);
                     }
                 }
-                Some(Hit::Neovim(i)) => actions.push(Action::Neovim(self.sections[i].spec.clone())),
+                Some(Hit::TooLarge(i)) => actions.push(Action::TooLarge(self.sections[i].spec.clone())),
                 None => {
                     if let Some(c) = self.locate(pos.y - body.min.y + self.scroll).filter(|c| c.row.is_some()) {
                         if shift {
@@ -691,7 +693,7 @@ impl DiffView {
                 );
                 p.rect_filled(br, style::RADIUS, style::primary_fill(c.accent, false));
                 p.galley(br.center() - b.size() / 2.0, b, Color32::WHITE);
-                hits.0.push((br, Hit::Neovim(i)));
+                hits.0.push((br, Hit::TooLarge(i)));
             }
         };
         let Some(loaded) = &s.loaded else {
@@ -700,7 +702,7 @@ impl DiffView {
         let diff = match &loaded.body {
             model::Body::Binary => return message("Binary file not shown", None, hits),
             model::Body::TooLarge { lines } => {
-                return message(&format!("Too large to show here ({lines} lines)"), Some("Open in Neovim's diff"), hits);
+                return message(&format!("Too large to show here ({lines} lines)"), Some(look.too_large), hits);
             }
             model::Body::Text(d) => d,
         };

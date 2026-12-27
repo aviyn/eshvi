@@ -13,7 +13,7 @@ use crate::record::{Recorder, State};
 use crate::scripts::{Bound, Call, Kind};
 use crate::registers::Name;
 use ed_proto::Side;
-use crate::{objects, Ask, Core, GlobalMark, Out};
+use crate::{objects, Ask, Core, GlobalMark, OnChange, Out};
 
 /// How far a key got.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -884,6 +884,7 @@ impl Core {
             }
             Prefix::Bracket { back } => match c {
                 'd' => self.ask(if back { Ask::PreviousDiagnostic } else { Ask::NextDiagnostic }),
+                'c' => self.on_change(if back { OnChange::Previous } else { OnChange::Next }),
                 _ => Did::Failed,
             },
         }
@@ -971,6 +972,9 @@ impl Core {
                     self.focus(next);
                     moved = true;
                 }
+                if !moved {
+                    self.out.push(Out::Leave(side(c)));
+                }
                 return Did::when(moved);
             }
             'H' | 'J' | 'K' | 'L' => self.splits.move_to(view, side(c)),
@@ -1021,6 +1025,15 @@ impl Core {
         }
         let (view, file, pos) = (self.active, self.view().file, self.pos());
         self.out.push(Out::Ask { what, view, file, pos });
+        Did::Done
+    }
+
+    pub(crate) fn on_change(&mut self, what: OnChange) -> Did {
+        if !self.may("ask git") {
+            return Did::Failed;
+        }
+        let (file, pos) = (self.view().file, self.pos());
+        self.out.push(Out::Change { what, file, pos });
         Did::Done
     }
 

@@ -17,6 +17,9 @@ const QUIET: Duration = Duration::from_millis(400);
 /// What a server must have to be asked for them.
 const NAMES: &str = "documentSymbolProvider";
 
+/// By file.
+type AllProblems = Vec<(PathBuf, Vec<Diagnostic>)>;
+
 /// The language servers, what they were asked, and what of theirs is shown.
 pub struct Help {
     pub servers: Servers,
@@ -29,6 +32,8 @@ pub struct Help {
     outlines: HashMap<FileId, Outline>,
     /// The file that a picker for the project's names was opened from.
     picking: Option<FileId>,
+    /// The GUI shows a list of all problems: what it was told last, if it was told yet.
+    listed: Option<Option<AllProblems>>,
     shown: Shown,
 }
 
@@ -95,6 +100,7 @@ impl Help {
             popup: None,
             outlines: HashMap::new(),
             picking: None,
+            listed: None,
             shown: Shown::default(),
         }
     }
@@ -276,6 +282,21 @@ impl State {
         files
     }
 
+    /// Say what all problems are, if the GUI wants to know.
+    fn list_problems(&mut self) {
+        let Some(said) = &mut self.help.listed else { return };
+        let all = self.help.servers.all_diagnostics();
+        if said.as_ref() != Some(&all) {
+            *said = Some(all.clone());
+            self.events.push(Event::ProblemList(all));
+        }
+    }
+
+    pub(super) fn want_problems(&mut self, wanted: bool) {
+        self.help.listed = wanted.then_some(None);
+        self.list_problems();
+    }
+
     pub(super) fn hear_servers(&mut self) {
         self.help.servers.flush();
         for news in self.help.servers.hear() {
@@ -283,6 +304,7 @@ impl State {
                 News::Answer { ask, answer, last, stale } => self.answer(ask, answer, last, stale),
                 News::Message { error, text } => self.message(error, text),
                 News::Diagnostics => {
+                    self.list_problems();
                     let problems = self.help.servers.problems();
                     if problems != self.help.shown.problems {
                         self.help.shown.problems = problems.clone();
@@ -455,7 +477,7 @@ impl State {
 
     // Changing texts.
 
-    /// Make a server's changes to an open file.
+    /// Make changes to an open file, a server's or git's.
     pub(super) fn change(&mut self, file: FileId, changes: Vec<Change>) {
         if changes.is_empty() {
             return;
@@ -568,7 +590,7 @@ impl State {
     }
 
     /// Go to a place in a file that is open.
-    fn jump(&mut self, file: FileId, at: Pos) {
+    pub(super) fn jump(&mut self, file: FileId, at: Pos) {
         if let Some(path) = self.core.path(file).map(str::to_owned) {
             self.core.open(&path, "", None, Some(at));
         }

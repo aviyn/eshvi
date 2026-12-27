@@ -21,6 +21,8 @@ pub use model::PlaceView;
 use model::{AgentSpec, SectionData, View};
 use worker::{ChangesWorker, Reply, Request};
 
+use crate::diff_view;
+
 /// What the Changes list needs to know of an agent: where it runs, where its hooks report, and
 /// whether it is working (output arriving).
 pub struct AgentInfo {
@@ -51,6 +53,37 @@ pub struct Section {
     /// The place starts at the branch point (the merge base), not at `since`.
     pub from_branch_point: bool,
     pub files: Vec<ChangedFile>,
+}
+
+/// Which of a place's changed files the diff view shows.
+#[derive(Clone, Copy)]
+pub enum Include<'a> {
+    /// That file alone.
+    File(&'a str),
+    /// These files (one section's).
+    Files(&'a [String]),
+    /// All of the place's.
+    All,
+}
+
+impl Include<'_> {
+    fn takes(&self, path: &str) -> bool {
+        match self {
+            Include::File(p) => *p == path,
+            Include::Files(ps) => ps.iter().any(|p| p == path),
+            Include::All => true,
+        }
+    }
+}
+
+/// What the view says the files are compared with: a place that starts at its branch point
+/// says so.
+fn compared_text(from_branch_point: bool) -> &'static str {
+    if from_branch_point {
+        "where it branched off → now"
+    } else {
+        "before the agents → now"
+    }
 }
 
 /// What the GUI must do after a poll.
@@ -212,6 +245,39 @@ impl Changes {
                 })
             })
             .collect()
+    }
+
+    /// The changes in the place at `top` as the diff view's files: each against the place's
+    /// snapshot, as it is now. `include`: which of them, each once.
+    pub fn request(&self, top: &Path, include: Include) -> Option<diff_view::Request> {
+        use diff_view::{FileSpec, Files, Mode, Side, Status};
+        let place = self.place(top)?;
+        let mut seen = HashSet::new();
+        let files: Vec<FileSpec> = self
+            .sections(None)
+            .iter()
+            .filter(|s| s.top == top)
+            .flat_map(|s| s.files.iter())
+            .filter(|f| include.takes(&f.path) && seen.insert(f.path.clone()))
+            .map(|f| FileSpec {
+                path: f.path.clone(),
+                old_path: None,
+                status: match f.status {
+                    'A' => Status::Added,
+                    'D' => Status::Deleted,
+                    _ => Status::Modified,
+                },
+                left: Side::Ref(place.base.clone()),
+                right: Side::Disk,
+            })
+            .collect();
+        (!files.is_empty()).then(|| diff_view::Request {
+            top: place.top.clone(),
+            compared: compared_text(place.from_branch_point).into(),
+            focus: None,
+            files: Files::List(files),
+            mode: Mode::Agents,
+        })
     }
 
     /// Lines added and removed in all the files, each file (in its place) once.

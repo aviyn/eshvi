@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent_status::AgentState;
 use crate::last_windows::{Place, Window};
+use crate::quit_confirm::{Busy, Program};
 
 /// A window's number: never used again.
 pub type No = u64;
@@ -101,23 +102,6 @@ impl Request {
         let nvim_args = files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
         Self { folder, nvim_args, with_args: true, ..self }
     }
-}
-
-/// What would end with a window: each agent (its tab's name and state) and the program each
-/// terminal runs besides its shell.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Busy {
-    pub agents: Vec<(String, AgentState)>,
-    pub terminals: Vec<Program>,
-}
-
-/// A program a terminal runs.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Program {
-    /// Empty: not known.
-    pub name: String,
-    /// The folder of its window, if that is another one.
-    pub folder: Option<String>,
 }
 
 struct Open {

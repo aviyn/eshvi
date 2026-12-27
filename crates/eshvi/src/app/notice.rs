@@ -51,7 +51,7 @@ impl Notice {
             }
         }
         if self.fonts_live {
-            super::title::show(ui, os, &Chrome::from_editor(&self.editor), self.fonts.sidebar_font_id(false).family, "Eshvi");
+            super::title::show(ui, os, &Chrome::from_editor(&self.editor), self.fonts.sidebar_font_id(false).family, "Eshvi", &[], None);
         }
         let (rect, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
         ui.painter().rect_filled(rect, 0.0, rgb(self.editor.default_colors.bg));

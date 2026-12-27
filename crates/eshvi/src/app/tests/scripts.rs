@@ -5,7 +5,7 @@ use super::*;
 
 impl Win {
     /// Type a `:` command.
-    fn command(&mut self, text: &str) {
+    pub(super) fn command(&mut self, text: &str) {
         self.typed(&format!(":{text}"));
         self.key(Key::Enter, Modifiers::NONE);
         self.settle();

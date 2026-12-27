@@ -6,9 +6,12 @@ use std::time::{Duration, Instant};
 
 use ed_proto::{Command, Side};
 use egui::{Event, Key, Pos2};
+use ui::bottom_panel::View;
 use ui::explorer_view;
+use ui::focus::Focus;
 use ui::input::escape_text;
-use ui::picker;
+use ui::side_bar::SideView;
+use ui::{bottom_panel, picker, scm_view};
 
 use super::Window;
 use crate::menu;
@@ -33,7 +36,9 @@ impl Window {
     /// The keys are the text's (or the explorer's): egui must not move its focus with Tab and
     /// "click" what has it with Enter. Only text fields keep it.
     pub(super) fn keep_focus(&self, ctx: &egui::Context) {
-        let keeps = |id| id == explorer_view::edit_field_id() || id == picker::field_id();
+        let git = [scm_view::message_id(), scm_view::prompt_id(), scm_view::prompt_url_id()];
+        let finds = |id| self.focused_terminal().is_some_and(|v| v.find_id() == id);
+        let keeps = |id| id == explorer_view::edit_field_id() || id == picker::field_id() || git.contains(&id) || super::diff::has_field(id) || id == bottom_panel::filter_id() || finds(id);
         ctx.memory_mut(|m| match m.focused() {
             Some(id) if !keeps(id) => m.surrender_focus(id),
             _ => {}
@@ -42,7 +47,7 @@ impl Window {
 
     /// A text field has the keyboard, or the explorer asks something.
     pub(super) fn field_has_keyboard(&self, ctx: &egui::Context) -> bool {
-        self.picker.is_open() || self.explorer.wants_keyboard() || ctx.memory(|m| m.focused().is_some())
+        self.picker.is_open() || self.explorer.wants_keyboard() || self.scm.view.wants_keyboard(ctx) || ctx.memory(|m| m.focused().is_some())
     }
 
     /// ⌘C is for the box with a list or a long message.
@@ -68,9 +73,17 @@ impl Window {
         let mut keys = String::new();
         let mut typed = false;
         self.keys.begin();
+        // (What egui's fields and the terminals, which look for themselves, aren't to see.)
+        let mut taken = Vec::new();
         for event in events {
             // (The box with a list takes it.)
             if ui::messages::is_copy(&event) && self.copies_message(ctx) {
+                continue;
+            }
+            // (The list of what the agents changed.)
+            if self.agents.changes.popup && matches!(event, Event::Key { key: Key::Escape, pressed: true, .. }) {
+                self.agents.changes.popup = false;
+                taken.push(event);
                 continue;
             }
             // What the menu bar would have taken, where there is one.
@@ -78,18 +91,50 @@ impl Window {
                 if let Some(act) = menu::of_key(key, modifiers).filter(|a| a.text_edit().is_none() || !self.field_has_keyboard(ctx)) {
                     self.send_keys(&mut keys);
                     self.act(ctx, act);
+                    taken.push(event);
                     continue;
                 }
             }
             if self.field_has_keyboard(ctx) {
                 continue;
             }
-            if self.explorer.focused {
-                typed |= self.explorer_key(ctx, &event);
-                continue;
+            if let Event::Key { key, pressed: true, modifiers, .. } = event {
+                if let Some(dir) = self.takes_navigation(key, modifiers) {
+                    self.navigate(dir);
+                    taken.push(event);
+                    continue;
+                }
+            }
+            match self.focus {
+                Focus::Side => {
+                    typed |= self.side_key(ctx, &event);
+                    continue;
+                }
+                Focus::Terminal(_) | Focus::Agent(_) => {
+                    typed |= matches!(event, Event::Key { pressed: true, .. } | Event::Text(_) | Event::Paste(_));
+                    continue;
+                }
+                Focus::Problems => {
+                    if let Event::Key { key, pressed: true, modifiers, .. } = event {
+                        self.problems_key(key, modifiers);
+                        typed = true;
+                    }
+                    if matches!(event, Event::Key { .. } | Event::Text(_)) {
+                        taken.push(event);
+                    }
+                    continue;
+                }
+                Focus::Diff => {
+                    typed |= self.diff_key(ctx, &event);
+                    continue;
+                }
+                Focus::Editor => {}
+            }
+            if matches!(event, Event::Key { pressed: true, .. } | Event::Text(_) | Event::Ime(_) | Event::Paste(_)) {
+                taken.push(event.clone());
             }
             match event {
-                Event::Key { key: Key::Escape, pressed: true, .. } if self.drag.is_some() => self.end_drag(),
+                Event::Key { key: Key::Escape, pressed: true, .. } if self.drag.is_some() || self.scrollbars.dragging() => self.end_drag(),
                 Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
                     if key == Key::Escape {
                         self.messages.dismiss_all(&mut self.editor);
@@ -117,6 +162,9 @@ impl Window {
             }
             typed = true;
         }
+        if !taken.is_empty() {
+            ctx.input_mut(|i| i.events.retain(|e| !taken.contains(e)));
+        }
         self.send_keys(&mut keys);
         if typed {
             self.pointing = false;
@@ -132,19 +180,23 @@ impl Window {
         }
     }
 
-    /// A key while the explorer has the keyboard. Whether it was one.
-    fn explorer_key(&mut self, ctx: &egui::Context, event: &Event) -> bool {
+    /// A key while the side bar has the keyboard. Whether it was one.
+    fn side_key(&mut self, ctx: &egui::Context, event: &Event) -> bool {
         match event {
             Event::Key { key, pressed: true, modifiers, .. } => {
                 if *key == Key::Escape {
                     self.messages.dismiss_all(&mut self.editor);
                 }
-                if let Some(action) = self.explorer.key(*key, *modifiers) {
+                if self.side == SideView::Git {
+                    if let Some(action) = self.scm.view.key(*key, *modifiers) {
+                        self.scm_action(ctx, action);
+                    }
+                } else if let Some(action) = self.explorer.key(*key, *modifiers) {
                     self.explorer_action(ctx, action);
                 }
             }
             // As the Finder copies files.
-            Event::Copy => {
+            Event::Copy if self.side == SideView::Explorer => {
                 let paths = self.explorer.selection();
                 if !paths.is_empty() {
                     ui::file_clipboard::set_files(&paths);
@@ -165,17 +217,26 @@ impl Window {
             // (Nothing else wakes the window while the pointer moves.)
             ctx.request_repaint_after(Duration::from_millis(33));
         }
-        let split = pos.and_then(|p| self.splits.at(p)).copied();
-        if let Some(split) = split.filter(|_| over) {
+        let terminal = pos.and_then(|p| self.terminal_under(p));
+        let split = pos.filter(|_| terminal.is_none() && !self.agent_maximized()).and_then(|p| self.splits.at(p)).copied();
+        if let Some(rect) = terminal.map(|(_, rect)| rect).or(split.map(|s| s.all())).filter(|_| over) {
             let accent = ui::style::Chrome::from_editor(&self.editor).accent;
             let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("eshvi-file-drop")));
-            painter.rect_filled(split.all(), 0.0, accent.gamma_multiply(0.15));
+            painter.rect_filled(rect, 0.0, accent.gamma_multiply(0.15));
+        }
+        let paths: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| p.is_absolute()).collect());
+        if let Some((focus, _)) = terminal.filter(|_| dropped) {
+            // (Its program gets their names, as in other terminals.)
+            self.set_focus(focus);
+            if let Some(view) = self.focused_terminal_mut() {
+                view.paste(&ui::file_clipboard::shell_words(&paths));
+            }
+            return ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         // (In a test, or when the pointer isn't known, they open where the cursor is.)
         if !dropped || (split.is_none() && pos.is_some()) {
             return;
         }
-        let paths: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| p.is_absolute()).collect());
         if let Some(split) = split {
             self.send(Command::FocusView(split.view));
         }
@@ -186,12 +247,26 @@ impl Window {
                 self.editor.push_message("wmsg", "A folder opens with File › Open Folder…");
             }
         }
-        self.explorer.focused = false;
+        self.go_to_text();
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    /// The terminal or the agent at `pos`, and where it is.
+    pub(super) fn terminal_under(&self, pos: Pos2) -> Option<(Focus, egui::Rect)> {
+        let agents = &self.agents.panel;
+        if self.config.agent.enabled && agents.over(pos) {
+            let id = agents.tabs.current?;
+            return Some((Focus::Agent(id), agents.views.get(&id)?.rect()));
+        }
+        let panel = &self.bottom.panel;
+        let on = panel.shown && !self.agent_maximized() && panel.view == View::Terminals && panel.rect.is_some_and(|r| r.contains(pos));
+        let id = panel.terminal_at(pos).filter(|_| on)?;
+        Some((Focus::Terminal(id), panel.views.get(&id)?.rect()))
     }
 
     /// Open a file beside the active split.
     pub(super) fn open_beside(&mut self, path: PathBuf, side: Side) {
+        self.go_to_text();
         let beside = self.frame.as_ref().map(|f| (f.active, side));
         self.send(Command::Open { path, at: None, beside });
     }

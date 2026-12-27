@@ -116,14 +116,15 @@ pub fn is_claude(program: &str) -> bool {
     Path::new(program).file_name().is_some_and(|n| n == "claude")
 }
 
-/// Where the status files and the settings go: `$XDG_CACHE_HOME/eshvi-n/agent`, else `~/.cache/…`.
-fn dir() -> PathBuf {
+/// Where the status files and the settings of `app` ("eshvi-n") go: `$XDG_CACHE_HOME/<app>/agent`,
+/// else `~/.cache/…`.
+pub fn dir(app: &str) -> PathBuf {
     let base = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .unwrap_or_else(std::env::temp_dir);
-    base.join("eshvi-n").join("agent")
+    base.join(app).join("agent")
 }
 
 /// The folder of status files, watched.
@@ -139,14 +140,10 @@ pub struct StatusFiles {
 }
 
 impl StatusFiles {
-    /// Make the folder, remove what dead instances left in it, write the settings and watch;
+    /// Make the folder `dir`, remove what dead instances left in it, write the settings and watch;
     /// `wake` is called when a file changes. `None` when the folder can't be made (the agents
     /// then keep the output rule).
-    pub fn new(wake: impl Fn() + Send + 'static) -> Option<Self> {
-        Self::in_dir(dir(), wake)
-    }
-
-    fn in_dir(dir: PathBuf, wake: impl Fn() + Send + 'static) -> Option<Self> {
+    pub fn new(dir: PathBuf, wake: impl Fn() + Send + 'static) -> Option<Self> {
         use notify::Watcher;
         std::fs::create_dir_all(&dir).ok()?;
         remove_stale(&dir);
@@ -353,7 +350,7 @@ mod tests {
     #[test]
     fn the_settings_have_their_own_file_name() {
         let dir = std::env::temp_dir().join(format!("eshvi-status-settings-{}", std::process::id()));
-        let files = StatusFiles::in_dir(dir.clone(), || {}).unwrap();
+        let files = StatusFiles::new(dir.clone(), || {}).unwrap();
         assert_eq!(files.settings().file_name().unwrap(), "claude-hooks-2.json");
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -424,7 +421,7 @@ mod tests {
     #[test]
     fn the_session_hook_keeps_the_conversation_beside_the_status_file() {
         let dir = std::env::temp_dir().join(format!("eshvi-n status session {}", std::process::id()));
-        let mut files = StatusFiles::in_dir(dir.clone(), || {}).unwrap();
+        let mut files = StatusFiles::new(dir.clone(), || {}).unwrap();
         let file = files.new_file();
         assert_eq!(conversation(&file), None);
         // The hook as Claude Code runs it: by `sh`, with the event on its input.
@@ -460,7 +457,7 @@ mod tests {
         assert!(files.open_elsewhere("abc") && !files.open_elsewhere("abd"));
         // Another window's of this Eshvi-n too; this window's own don't count, nor those of an
         // Eshvi-n that is gone.
-        let mut window = StatusFiles::in_dir(dir.clone(), || {}).unwrap();
+        let mut window = StatusFiles::new(dir.clone(), || {}).unwrap();
         let (theirs, mine) = (window.new_file(), files.new_file());
         assert_ne!(theirs, mine);
         std::fs::rename(&other, theirs.with_extension("session")).unwrap();
@@ -485,7 +482,7 @@ mod tests {
     #[test]
     fn a_status_file_is_read_as_the_state_it_says() {
         let dir = std::env::temp_dir().join(format!("eshvi-status-{}", std::process::id()));
-        let mut files = StatusFiles::in_dir(dir.clone(), || {}).unwrap();
+        let mut files = StatusFiles::new(dir.clone(), || {}).unwrap();
         let file = files.new_file();
         assert_eq!(read(&file), None, "nothing reported yet");
         std::fs::write(&file, "waiting").unwrap();
@@ -511,7 +508,7 @@ mod tests {
         std::fs::write(&dead, "running").unwrap();
         let woke = Arc::new(AtomicU64::new(0));
         let w = woke.clone();
-        let mut files = StatusFiles::in_dir(dir.clone(), move || {
+        let mut files = StatusFiles::new(dir.clone(), move || {
             w.fetch_add(1, Ordering::Relaxed);
         })
         .unwrap();

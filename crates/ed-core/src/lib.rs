@@ -44,7 +44,7 @@ pub use options::{Indent, Look, Options};
 pub use registers::{Clipboard, Private};
 pub use scripts::{Bound, Call, Kind, Scripts};
 pub use search::Style;
-pub use ed_proto::{Covered, Languages, Lines, Side, Step, Stopped};
+pub use ed_proto::{Covered, Grep, Languages, Lines, Panel, Side, Step, Stopped};
 
 use file::File;
 use registers::{Name, Registers};
@@ -69,10 +69,18 @@ pub enum Out {
     Did(u64),
     /// For the language servers.
     Ask { what: Ask, view: ViewId, file: FileId, pos: Pos },
+    /// `]c`, `[c`, `:StageChange` and `:UndoChange`: what is different from what git has.
+    Change { what: OnChange, file: FileId, pos: Pos },
     /// `:TSInstall` and its like, with the languages it names.
     Languages { what: Languages, names: Vec<String> },
     /// `:PickFiles`
     PickFiles,
+    /// `:PickGrep`, `:PickGrepWord` and `:PickGrepOpen`
+    Grep(Grep),
+    /// `:Explorer` and its like
+    Panel(Panel),
+    /// There is no split that way.
+    Leave(Side),
     /// `:macro`, for what isn't only playing one.
     Macro(Macro),
     /// `:ConfigReload`
@@ -89,6 +97,17 @@ pub enum Macro {
     Save { from: char, to: String, force: bool },
     Edit(String),
     List,
+}
+
+/// What to do with a change since the file was last staged or committed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnChange {
+    /// Go to the next one.
+    Next,
+    Previous,
+    /// The one the cursor is on.
+    Stage,
+    Undo,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -555,7 +574,7 @@ impl Core {
         self.sync();
     }
 
-    /// Make changes that a language server says, each to the text as it is now. What is being
+    /// Make changes that a language server or git says, each to the text as it is now. What is being
     /// typed goes on, and undoing it undoes them too.
     pub fn apply(&mut self, id: FileId, mut changes: Vec<(Range<Pos>, String)>) -> Result<(), String> {
         let Some(file) = self.get(id) else { return Err("The file isn't open any more".into()) };
@@ -569,7 +588,7 @@ impl Core {
         for (range, new) in changes {
             let (start, end) = (file.text.at(range.start), file.text.at(range.end));
             if start > end || all.last().is_some_and(|(before, _)| before.end > start) {
-                return Err("The language server's changes don't fit together, and none was made".into());
+                return Err("The changes don't fit together, and none was made".into());
             }
             // Only what is different, so that marks and the cursor stay.
             let new = new.replace("\r\n", "\n");

@@ -9,6 +9,9 @@ use egui_kittest::Harness;
 use super::*;
 use crate::splits::Placed;
 
+mod agent;
+mod git;
+mod panel;
 mod scripts;
 mod servers;
 
@@ -608,6 +611,45 @@ fn the_picker_opens_files() {
     w.key(Key::Enter, Modifiers::NONE);
     w.settle();
     assert_eq!((w.text(0).as_str(), w.w().tabs.len()), ("a", 3));
+}
+
+#[test]
+fn searching_in_files() {
+    let home = Home::new(&[("work/a.txt", "one needle\ntwo\n"), ("work/b.txt", "x\nneedles\n"), ("work/c.txt", "Needle.\n")]);
+    let mut w = home.open(&["b.txt", "a.txt"]);
+    let at = |w: &Window| w.picker.state().row.map(|r| (r.text, r.lnum.unwrap_or(0)));
+    let is = |w: &Window, file: &str, line: usize| at(w).is_some_and(|(f, l)| f == file && l == line);
+    // From the menu, for a pattern.
+    w.cmd(Key::F, CMD_SHIFT);
+    w.until("the picker is open", |w| w.picker.is_open());
+    w.typed("needle\\W");
+    w.until("it is found", |w| is(w, "c.txt", 1));
+    w.key(Key::Escape, Modifiers::NONE);
+    w.settle();
+    // For the word under the cursor, and for what is selected.
+    w.typed(":e a.txt");
+    w.key(Key::Enter, Modifiers::NONE);
+    w.until("it shows", |w| w.active_tab().and_then(|t| t.path.as_deref()).is_some_and(|p| p.ends_with("a.txt")));
+    w.typed("ggw sw");
+    w.until("the word is found", |w| is(w, "a.txt", 1));
+    assert_eq!(w.w().picker.state().query, "needle");
+    w.key(Key::Escape, Modifiers::NONE);
+    w.settle();
+    w.typed("vl");
+    w.cmd(Key::F, CMD_SHIFT);
+    w.until("the text is found", |w| is(w, "a.txt", 1));
+    assert_eq!((w.w().picker.state().query.as_str(), w.w().mode()), ("ne", Mode::Normal));
+    w.key(Key::Escape, Modifiers::NONE);
+    w.settle();
+    // In the open files only.
+    w.typed(" sB");
+    w.until("the picker is open", |w| w.picker.is_open());
+    w.typed("needles|Needle\\.");
+    w.until("it is found", |w| is(w, "b.txt", 2));
+    w.key(Key::Enter, Modifiers::NONE);
+    w.until("its file shows", |w| w.active_tab().and_then(|t| t.path.as_deref()).is_some_and(|p| p.ends_with("b.txt")));
+    w.settle();
+    assert_eq!((w.w().tabs.len(), w.w().active().expect("a split").cursors[0].pos), (2, ed_proto::Pos::new(1, 0)));
 }
 
 #[test]

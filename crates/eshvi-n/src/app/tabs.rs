@@ -324,58 +324,6 @@ impl VimApp {
             self.bridge.send(UiCommand::Command(c));
         }
     }
-
-    /// The filter field itself, over `rect`: its text edited in place. Returns
-    /// whether the text changed and whether Esc was pressed in it. The bottom
-    /// panel's Problems filter.
-    pub(super) fn problems_filter_field(&self, ctx: &egui::Context, rect: Rect, text: &mut String) -> (bool, bool) {
-        let focused = ctx.memory(|m| m.has_focus(problems_filter_id()));
-        let theme = crate::popup::PopupTheme::from_editor(&self.editor);
-        let bg = rgb(self.editor.default_colors.bg);
-        let mut changed = false;
-        let mut escaped = false;
-        // In the scope switch's and severity toggles' text size. Its frame
-        // is drawn here: as tall as the text's line and a little, but never
-        // past the strip (1pt short of its edges), on the buttons' middle.
-        // egui's own frame grows with the line, past the strip.
-        let mut font = self.grid_fonts.sidebar_font_id(false);
-        font.size = self.status_font_size + 1.0;
-        let font = style::scaled(&font, style::SMALL);
-        let row = ctx.fonts_mut(|f| f.row_height(&font));
-        let rect = Rect::from_center_size(rect.center(), Vec2::new(rect.width(), (row + 4.0).min(rect.height() + 6.0)));
-        let size = Vec2::new(rect.width(), rect.height().max(row));
-        let pad = ((size.y - row) / 2.0).floor() as i8;
-        let hovered = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| rect.contains(p));
-        let stroke = style::field_stroke(&Chrome::from_editor(&self.editor), focused, hovered);
-        egui::Area::new(egui::Id::unique("eshvi-problems-filter-area"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(Pos2::new(rect.min.x, rect.center().y - size.y / 2.0))
-            .show(ctx, |ui| {
-                ui.painter().rect(rect, style::RADIUS, bg, stroke, egui::StrokeKind::Inside);
-                let v = ui.visuals_mut();
-                v.override_text_color = Some(theme.fg);
-                v.selection.stroke = egui::Stroke::new(style::HAIRLINE, theme.accent);
-                // (egui's minimum control height would make it taller.)
-                ui.spacing_mut().interact_size.y = 0.0;
-                let resp = ui.add_sized(
-                    size,
-                    egui::TextEdit::singleline(text)
-                        .id(problems_filter_id())
-                        .hint_text(egui::RichText::new("Filter").font(font.clone()))
-                        .font(font)
-                        .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(style::GAP as i8, pad))),
-                );
-                // Focus by a click only: Tab is Neovim's (completion), but
-                // egui gives it to the first field when none has focus, and
-                // the keys after it would go here.
-                if resp.gained_focus() && ui.input(|i| i.key_pressed(egui::Key::Tab)) {
-                    resp.surrender_focus();
-                }
-                changed = resp.changed();
-                escaped = resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
-            });
-        (changed, escaped)
-    }
 }
 
 /// Whether the tab pages' strip shows: `'showtabline'` 0 never, 1 with two or more tab pages,
@@ -426,11 +374,7 @@ pub(super) fn paint_winbar_button(p: &egui::Painter, button: WinbarButton, c: Po
             p.add(lid(1.0));
             p.circle_stroke(c, s * 0.18, stroke);
         }
-        WinbarButton::PreviewSide => {
-            let b = Rect::from_center_size(c, Vec2::new(s * 1.1, s * 0.85));
-            p.rect_stroke(b, style::BAR_RADIUS, stroke, egui::StrokeKind::Inside);
-            p.vline(b.center().x, b.y_range(), stroke);
-        }
+        WinbarButton::PreviewSide => style::paint_halves(p, c, s, color),
     }
 }
 
@@ -479,30 +423,9 @@ pub(super) fn home_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(Into::into)
 }
 
-/// The Problems filter field's egui id (it keeps keyboard focus).
-pub(super) fn problems_filter_id() -> egui::Id {
-    egui::Id::unique("eshvi-problems-filter")
-}
-
 /// A file icon's size beside a label in `font` (tabs, pills).
 pub(super) fn file_icon_size(font: &egui::FontId) -> f32 {
     style::file_icon_size(font)
-}
-
-/// Tab rects laid out left to right in `strip` with the given widths, and
-/// a square "+" button after them (`button` wide). Tabs that don't fit are
-/// clipped by the strip.
-pub(super) fn terminal_tab_layout(strip: Rect, widths: &[f32], button: f32) -> (Vec<Rect>, Rect) {
-    let mut x = strip.min.x;
-    let tabs = widths
-        .iter()
-        .map(|w| {
-            let r = Rect::from_min_size(Pos2::new(x, strip.min.y), Vec2::new(w.round(), strip.height()));
-            x += w.round();
-            r
-        })
-        .collect();
-    (tabs, Rect::from_min_size(Pos2::new(x + 2.0, strip.min.y), Vec2::new(button, strip.height())))
 }
 
 /// What a winbar tab shows, parsed from the winbar text (`%f %m`).
@@ -536,20 +459,6 @@ impl TabLabel {
 mod tests {
     use super::TabLabel;
     use egui::{Pos2, Rect, Vec2};
-
-    #[test]
-    fn terminal_tabs_layout() {
-        use egui::{Pos2, Rect, Vec2};
-        let strip = Rect::from_min_size(Pos2::new(100.0, 50.0), Vec2::new(500.0, 20.0));
-        let (tabs, plus) = super::terminal_tab_layout(strip, &[80.0, 60.0], 20.0);
-        assert_eq!(tabs[0], Rect::from_min_size(Pos2::new(100.0, 50.0), Vec2::new(80.0, 20.0)));
-        assert_eq!(tabs[1].min.x, 180.0);
-        assert!(tabs[1].contains(Pos2::new(200.0, 60.0)) && !tabs[0].contains(Pos2::new(200.0, 60.0)));
-        assert_eq!(plus, Rect::from_min_size(Pos2::new(242.0, 50.0), Vec2::new(20.0, 20.0)));
-        let (none, plus) = super::terminal_tab_layout(strip, &[], 20.0);
-        assert!(none.is_empty());
-        assert_eq!(plus.min.x, 102.0);
-    }
 
     /// The Problems current-file toggle: off, on, and hovered with its
     /// tooltip (after egui's wait).

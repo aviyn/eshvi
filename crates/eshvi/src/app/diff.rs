@@ -1,0 +1,225 @@
+//! The diff view: what was changed in files, over the splits until it is closed.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use ed_proto::{Command, Pos};
+use egui::{Event, Key, Modifiers, Rect};
+use ui::diff_view::{self, Action, Coloring, DiffColors, DiffView, Edit, Look, Mode, Options, Request};
+use ui::focus::Focus;
+use ui::renderer::GridRenderer;
+use ui::style::Chrome;
+
+use super::Window;
+use crate::menu::Act;
+
+pub struct Diff {
+    pub view: DiffView,
+    /// The file that showed when it was opened: it goes when another one does.
+    under: Option<PathBuf>,
+    /// `:` was typed in it: the command line has the keyboard (`true`), or will have.
+    command: Option<bool>,
+}
+
+impl Window {
+    pub(super) fn open_diff(&mut self, ctx: &egui::Context, request: Request) {
+        self.reveal_text();
+        let options = Options { layout: self.diff_layout, context: self.config.diff.context, split: self.diff_split, ..Options::default() };
+        let view = DiffView::new(request, options, super::repaint(ctx));
+        self.diff = Some(Diff { view, under: self.active_path(), command: None });
+        self.set_focus(Focus::Diff);
+        self.diff_opened = true;
+        ctx.request_repaint();
+    }
+
+    /// Its layout, and where its sides divide, are the next one's.
+    pub(super) fn close_diff(&mut self) {
+        let Some(diff) = self.diff.take() else { return };
+        (self.diff_layout, self.diff_split) = (diff.view.layout, diff.view.split);
+        if self.focus == Focus::Diff {
+            self.set_focus(Focus::Editor);
+        }
+    }
+
+    /// Another file shows now: that is what is wanted on the screen.
+    pub(super) fn follow_diff(&mut self) {
+        let shown = self.active_path();
+        if self.diff.as_ref().is_some_and(|d| d.under != shown) {
+            self.close_diff();
+        }
+    }
+
+    pub(super) fn active_path(&self) -> Option<PathBuf> {
+        self.active_tab().and_then(|t| t.path.clone())
+    }
+
+    /// A menu's item while the view has the keyboard. Whether it was for the view.
+    pub(super) fn act_in_diff(&mut self, ctx: &egui::Context, act: Act) -> bool {
+        let Some(diff) = self.diff.as_mut().filter(|_| self.focus == Focus::Diff) else { return false };
+        match act {
+            Act::Find => diff.view.open_find(),
+            Act::FindNext => diff.view.find_step(true),
+            Act::FindPrevious => diff.view.find_step(false),
+            Act::NextChange => diff.view.goto_change(true),
+            Act::PreviousChange => diff.view.goto_change(false),
+            // (The file under the view isn't seen now. Its own keys stage and discard.)
+            Act::StageChange | Act::UndoChange => {}
+            Act::Copy => {
+                if let Some(text) = diff.view.selected_text() {
+                    ctx.copy_text(text);
+                }
+            }
+            Act::Close => self.close_diff(),
+            _ => return false,
+        }
+        true
+    }
+
+    /// A key while the view has the keyboard. Whether it was one.
+    pub(super) fn diff_key(&mut self, ctx: &egui::Context, event: &Event) -> bool {
+        match event {
+            Event::Key { key, pressed: true, modifiers, .. } => {
+                if *key == Key::Escape {
+                    self.messages.dismiss_all(&mut self.editor);
+                }
+                if ours(*key, *modifiers) {
+                    if let Some(action) = self.diff.as_mut().and_then(|d| d.view.key(*key, *modifiers)) {
+                        self.diff_action(action);
+                    }
+                }
+                true
+            }
+            Event::Copy => self.act_in_diff(ctx, Act::Copy),
+            _ => false,
+        }
+    }
+
+    fn diff_action(&mut self, action: Action) {
+        match action {
+            Action::Close => self.close_diff(),
+            Action::Open { path, line } => {
+                self.close_diff();
+                self.open_file(path, Some(Pos::new(line.saturating_sub(1) as u32, 0)));
+            }
+            Action::TooLarge(file) => {
+                let Some(top) = self.diff.as_ref().map(|d| d.view.top.clone()) else { return };
+                self.close_diff();
+                self.open_file(top.join(file.path), None);
+            }
+            Action::Command => {
+                if let Some(diff) = &mut self.diff {
+                    diff.command = Some(false);
+                }
+                self.focus = Focus::Editor;
+                self.send(Command::Keys(":".into()));
+            }
+            Action::Edit(edit) => self.diff_edit(edit),
+        }
+    }
+
+    fn diff_edit(&mut self, edit: Edit) {
+        let Some(top) = self.diff.as_ref().map(|d| d.view.top.clone()) else { return };
+        match &edit {
+            Edit::Revert { path, start, expect, put } => return self.revert_in(&top, path, *start, (expect, put)),
+            // (What it is compared with goes on.)
+            Edit::Accept { path } => return self.agents.changes.accept(&top, std::slice::from_ref(path)),
+            _ => {}
+        }
+        let files = match &edit {
+            Edit::Files { paths, .. } => paths.clone(),
+            edit => vec![edit.path().to_owned()],
+        };
+        let lost = edit.discards() && self.would_lose(&top, files.iter());
+        match edit.git_op() {
+            Some(op) if !lost => self.run_git_in(&top, op),
+            _ => {
+                if let Some(diff) = &mut self.diff {
+                    diff.view.cancel_edit();
+                }
+            }
+        }
+    }
+
+    /// Draw it in the splits' place, and do what it asks for.
+    pub(super) fn show_diff(&mut self, ui: &mut egui::Ui) {
+        // (The command line has been and gone: the keyboard is the view's again.)
+        let typing = !self.editor.cmdline.is_empty();
+        if let Some(diff) = &mut self.diff {
+            match (diff.command, typing) {
+                (Some(false), true) => diff.command = Some(true),
+                (Some(true), false) => {
+                    diff.command = None;
+                    if self.focus == Focus::Editor {
+                        self.focus = Focus::Diff;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ctx = ui.ctx().clone();
+        let chrome = Chrome::from_editor(&self.editor);
+        let theme = self.code_colors();
+        let (m, bar_h, ui_font) = (self.renderer.metrics(), self.strip_height(), self.panel_font(false));
+        let covered = self.edges(&ctx);
+        let Some(mut diff) = self.diff.take() else { return };
+        let view = &mut diff.view;
+        view.poll();
+        if view.mode == Mode::Agents {
+            if let Some(place) = self.agents.changes.place(&view.top) {
+                view.rebase(&place.base);
+            }
+        }
+        view.set_coloring(Some(Coloring { theme, fg: chrome.fg }));
+        if let Some(wait) = view.tick(Instant::now()) {
+            ctx.request_repaint_after(wait);
+        }
+        // (A popup over it has the mouse, and an edge that is being dragged.)
+        let under = ui.layer_id();
+        let popup = ctx.input(|i| i.pointer.latest_pos()).and_then(|p| ctx.layer_id_at(p)).is_some_and(|l| l != under);
+        view.busy = popup || ctx.dragged_id().is_some();
+        view.bar_drag = self.scrollbars.dragging();
+        view.covered = covered;
+        if ctx.input(|i| i.pointer.any_pressed() && i.pointer.latest_pos().is_some_and(|p| self.room.contains(p))) && !popup && !view.bar_drag {
+            self.set_focus(Focus::Diff);
+        }
+        let fonts = &self.fonts;
+        let code = |bold: bool, italic: bool| fonts.font_id(bold, italic);
+        let colors = DiffColors::from_editor(&self.editor);
+        let look = Look { chrome, colors, ui: ui_font, code: &code, row_h: m.height, char_w: m.width, bar_h, too_large: "Open the file" };
+        let actions = view.show(ui, self.room, &look, self.focus == Focus::Diff);
+        self.diff = Some(diff);
+        for action in actions {
+            self.diff_action(action);
+        }
+    }
+
+    /// Where the side bar and the agent panel are resized, as far as that is inside the splits or
+    /// the bottom panel.
+    pub(super) fn edges(&self, ctx: &egui::Context) -> Vec<Rect> {
+        let grab = ctx.global_style().interaction.resize_grab_radius_side;
+        let left = Rect::from_min_max(self.room.min, egui::Pos2::new(self.room.min.x + grab, f32::INFINITY));
+        let agents = self.agents.panel.rect.filter(|_| self.agents.panel.shown);
+        let right = agents.map(|r| Rect::from_min_max(egui::Pos2::new(r.min.x - grab, r.min.y), egui::Pos2::new(r.min.x + grab, r.max.y)));
+        self.explorer.visible.then_some(left).into_iter().chain(right).collect()
+    }
+
+    pub(super) fn code_colors(&mut self) -> Arc<dyn ui::code::CodeColors> {
+        let colors = self.colors();
+        let same = |c: &Arc<crate::theme::Colors>| Arc::ptr_eq(&c.theme, &colors.theme) && Arc::ptr_eq(&c.languages, &colors.languages);
+        if !self.diff_colors.as_ref().is_some_and(same) {
+            self.diff_colors = Some(Arc::new(colors));
+        }
+        self.diff_colors.clone().expect("it was made")
+    }
+}
+
+/// The keys with ⌃ that the view knows. (Those with ⌘ are the menus'.)
+fn ours(key: Key, m: Modifiers) -> bool {
+    !m.mac_cmd && (!m.ctrl || matches!(key, Key::D | Key::U | Key::F | Key::B | Key::E | Key::Y))
+}
+
+/// The view's text fields.
+pub fn has_field(id: egui::Id) -> bool {
+    id == diff_view::find_id()
+}

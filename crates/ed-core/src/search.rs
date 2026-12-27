@@ -191,10 +191,20 @@ fn from_vim(vim: &str) -> Option<Option<String>> {
 
 /// The pattern for the word at `at` or after it in its line, and where the word is: for `*`.
 pub fn word_at(text: &Text, at: usize) -> Option<(String, usize)> {
+    let (word, at) = word_under(text, at)?;
+    let pattern = if word.starts_with(in_word) { format!(r"\<{word}\>") } else { regex::escape(&word) };
+    Some((pattern, at))
+}
+
+fn in_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// The word at `at` or after it in its line, or else what else there is, and where that is.
+pub fn word_under(text: &Text, at: usize) -> Option<(String, usize)> {
     let line = text.line_of(at);
     let start = text.start(line);
     let line = text.line(line);
-    let word = |c: char| c.is_alphanumeric() || c == '_';
     let run = |of: &dyn Fn(char) -> bool| {
         // From the start of what the cursor is on.
         let mut from = at - start;
@@ -206,10 +216,7 @@ pub fn word_at(text: &Text, at: usize) -> Option<(String, usize)> {
         let end = line[from..].find(|c| !of(c)).map_or(line.len(), |i| from + i);
         Some((line[from..end].to_owned(), start + from))
     };
-    if let Some((word, at)) = run(&word) {
-        return Some((format!(r"\<{word}\>"), at));
-    }
-    run(&|c: char| !c.is_whitespace()).map(|(word, at)| (regex::escape(&word), at))
+    run(&in_word).or_else(|| run(&|c: char| !c.is_whitespace()))
 }
 
 #[cfg(test)]

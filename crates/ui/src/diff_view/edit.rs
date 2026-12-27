@@ -1,7 +1,7 @@
 //! What can be done to the changes the view shows: put a change back (the
 //! agents'), accept a file, stage, unstage or discard a change or a file
 //! (Source Control's). The view only says what to do (`Edit`); the app does
-//! it (Neovim for a revert, so that its buffer and undo stay right; `git` for
+//! it (the editor for a revert, so that its buffer and undo stay right; `git` for
 //! the rest), and tells the view how it went (`refresh`, `cancel`).
 
 use std::ops::Range;
@@ -105,6 +105,33 @@ impl Mode {
     }
 }
 
+/// `text` with its lines `start..` that are `expect` become `put` (`Edit::Revert`), each line with
+/// the end that the text's lines have. `None`: they aren't those lines any more.
+pub fn reverted(text: &str, start: usize, expect: &[String], put: &[String]) -> Option<String> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let old = lines.get(start..start + expect.len())?;
+    let same = |(a, b): (&&str, &String)| a.trim_end_matches('\n').trim_end_matches('\r') == b;
+    if !old.iter().zip(expect).all(same) {
+        return None;
+    }
+    let end = if lines.first().is_some_and(|l| l.ends_with("\r\n")) { "\r\n" } else { "\n" };
+    let mut out = lines[..start].concat();
+    // (After a last line that has no end.)
+    if !put.is_empty() && !out.is_empty() && !out.ends_with('\n') {
+        out += end;
+    }
+    for line in put {
+        out += line;
+        out += end;
+    }
+    let after = &lines[start + expect.len()..];
+    // (The text had no end after its last line.)
+    if after.is_empty() && !put.is_empty() && old.last().is_some_and(|l| !l.ends_with('\n')) {
+        out.truncate(out.len() - end.len());
+    }
+    Some(out + &after.concat())
+}
+
 /// How long an accepted file's buttons stay away waiting for it to be read
 /// again (an accept that failed leaves them back).
 const ACCEPT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -120,7 +147,7 @@ pub enum FileOp {
 /// What the app is asked to do.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Edit {
-    /// In the file's buffer in Neovim, lines `start..start + expect.len()`
+    /// In the file's buffer in the editor, lines `start..start + expect.len()`
     /// (which must be `expect`, as the view read them) become `put`, and the
     /// file is written. Reverts a change, or (all the lines) a file.
     Revert { path: String, start: usize, expect: Vec<String>, put: Vec<String> },
@@ -144,7 +171,7 @@ impl Edit {
         }
     }
 
-    /// What git is asked for: none for the edits Neovim and the Changes
+    /// What git is asked for: none for the edits the editor and the Changes
     /// bookkeeping do.
     pub fn git_op(self) -> Option<crate::git::Op> {
         use crate::git::Op;
@@ -159,7 +186,7 @@ impl Edit {
     }
 
     /// A discard of the working tree, which unsaved edits of the file in
-    /// Neovim would be lost to.
+    /// the editor would be lost to.
     pub fn discards(&self) -> bool {
         matches!(self, Edit::Patch { cached: false, .. } | Edit::Files { how: FileOp::Discard, .. })
     }
@@ -237,7 +264,7 @@ impl DiffView {
     }
 
     /// Whether button `what` of a file's header is offered for section `i`: the
-    /// file is read and has changes (reverting puts lines back through Neovim,
+    /// file is read and has changes (reverting puts lines back through the editor,
     /// so they have to be shown as lines).
     pub fn file_action_offered(&self, what: Do, i: usize) -> bool {
         let Some(s) = self.sections.get(i) else { return false };

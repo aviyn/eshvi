@@ -19,14 +19,14 @@ fn init(env: &[(&str, &str)]) -> String {
     format!("language.add('fake', {{ extensions = 'fake' }})\nlsp.server('fake', {{ cmd = {{ {} }}, filetypes = 'fake', env = {{ {} }} }})", cmd.join(", "), env.join(", "))
 }
 
-fn open(home: &Home) -> Win {
+pub(super) fn open(home: &Home) -> Win {
     let mut w = home.open(&["a.fake"]);
     // (Its names are the last thing it is asked for at the start.)
     w.until("the server runs", |w| w.active().is_some_and(|v| v.within == ["one"]));
     w
 }
 
-fn home(text: &str) -> Home {
+pub(super) fn home(text: &str) -> Home {
     Home::new(&[("work/a.fake", text), ("work/b.fake", "x\n  y = one\ndef two\n"), (".config/eshvi/init.lua", &init(&[]))])
 }
 
@@ -108,7 +108,7 @@ fn what_is_wrong_is_in_the_text_the_status_bar_and_the_explorer() {
     w.settle();
     assert!(!shows(&w, "wrong is wrong"));
     // The list.
-    w.cmd(Key::M, CMD_SHIFT);
+    w.typed(" sd");
     w.until("the list is there", |w| w.picker.is_open());
     w.settle();
     until_shown(&mut w, "odd is odd");

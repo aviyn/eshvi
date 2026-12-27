@@ -3,41 +3,31 @@
 
 // (Shared with eshvi. Here, so they are `crate::fonts` and so on in the modules below.)
 use ui::{
-    bookmarks, cmdline, decorations, explorer_view, file_clipboard, file_dialog, folders, fonts, icons, input, login_path, messages, picker, popup, popupmenu,
-    renderer, scrollbar, side_bar, state_file, style, trash_can, tree_view, tty,
+    agent_edits, agent_status, bookmarks, changes, changes_popup, cmdline, decorations, diff_view, explorer_view, file_clipboard, file_dialog, folders, fonts, git, icons, input, links, login_path, messages, picker, popup, popupmenu,
+    problems, quit_confirm, renderer, scm_view, scrollbar, side_bar, state_file, style, terminal_view, tree_view, tty,
 };
 
-mod agent_edits;
-mod agent_status;
 mod app;
-mod changes;
-mod changes_popup;
 mod config;
 mod debug;
-mod diff_view;
 mod doc_access;
 mod focus;
-mod git;
 mod host;
 mod html;
 mod join;
 mod last_windows;
 mod launch_args;
-mod links;
 mod lsp_popups;
 mod math;
 mod mermaid;
 mod menu;
+mod neovim_diff;
 mod old_folders;
 mod open_windows;
 mod preview;
-mod problems;
-mod quit_confirm;
-mod scm_view;
 #[cfg(test)]
 mod style_check;
 mod syntect_colors;
-mod terminal_view;
 mod web_images;
 
 fn usage() -> ! {

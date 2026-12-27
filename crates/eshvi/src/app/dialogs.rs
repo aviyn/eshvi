@@ -19,6 +19,8 @@ pub enum Question {
     Recover { file: FileId, name: String, time: SystemTime, changed: bool },
     /// There is a macro `to`: write the one of the letter `from` over it?
     Macro { from: char, to: String },
+    /// Agents work, or programs run in terminals, as this says: quit all the same?
+    Quit(String),
 }
 
 /// Files that are saved so that something can close.
@@ -59,8 +61,10 @@ fn ago(time: SystemTime, now: SystemTime) -> String {
 impl Window {
     pub(super) fn ask(&mut self, question: Question) {
         // (Asked again, by a second click on "×": it is one question.)
-        if let Question::Unsaved { .. } = question {
-            self.questions.retain(|q| !matches!(q, Question::Unsaved { .. }));
+        match question {
+            Question::Unsaved { .. } => self.questions.retain(|q| !matches!(q, Question::Unsaved { .. })),
+            Question::Quit(_) => self.questions.retain(|q| !matches!(q, Question::Quit(_))),
+            _ => {}
         }
         self.questions.push_back(question);
         // (It may be about the text that a message offers.)
@@ -71,7 +75,7 @@ impl Window {
     pub(super) fn follow_close(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested()) && !self.leaving {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.send(Command::Quit(Unsaved::Ask));
+            self.quit();
         }
     }
 
@@ -106,6 +110,7 @@ impl Window {
                 (format!("Restore the unsaved text of {}?", Path::new(name).file_name().map_or(name.clone(), |n| n.to_string_lossy().into_owned())), text, "Restore", "Discard", false)
             }
             Question::Macro { from, to } => (format!("Replace the macro {to}?"), format!("The macro {from} is stored in its place."), "Replace", "Keep", false),
+            Question::Quit(text) => ("Quit Eshvi?".into(), text.clone(), "Quit", "Cancel", false),
         };
         let shown = dialog(ctx, egui::Id::unique("eshvi-question"), &theme, 380.0, |ui| {
             dialog_title(ui, &theme, &title);
@@ -131,7 +136,7 @@ impl Window {
             Some(answer) => answer,
             None if pressed(egui::Key::Enter) => Answer::Yes,
             // (Unsaved text isn't thrown away by a key that closes things.)
-            None if (cancel || matches!(question, Question::Macro { .. })) && pressed(egui::Key::Escape) => Answer::Cancel,
+            None if (cancel || matches!(question, Question::Macro { .. } | Question::Quit(_))) && pressed(egui::Key::Escape) => Answer::Cancel,
             None => return,
         };
         let question = self.questions.pop_front().expect("it was shown");
@@ -144,6 +149,8 @@ impl Window {
             (Question::Recover { file, .. }, answer) => self.send(Command::Recover { file, restore: answer == Answer::Yes }),
             (Question::Macro { from, to }, Answer::Yes) => self.send(Command::SaveMacro { from, to }),
             (Question::Macro { .. } | Question::Unsaved { .. }, Answer::Cancel) | (Question::Macro { .. }, Answer::No) => {}
+            (Question::Quit(_), Answer::Yes) => self.send(Command::Quit(Unsaved::Ask)),
+            (Question::Quit(_), _) => {}
             (Question::Unsaved { closing, .. }, Answer::No) => self.send(close(closing, Unsaved::Discard)),
             (Question::Unsaved { files, closing }, Answer::Yes) => {
                 let nameless = files.iter().filter(|t| t.path.is_none()).map(|t| t.file).collect();
@@ -212,7 +219,7 @@ impl Window {
             return;
         };
         match purpose {
-            Purpose::OpenFile => self.send(Command::Open { path, at: None, beside: None }),
+            Purpose::OpenFile => self.open_file(path, None),
             Purpose::SaveAs => self.send(Command::SaveAs(path)),
             Purpose::AddFolder => self.add_folder(ctx, &path),
             _ => {
