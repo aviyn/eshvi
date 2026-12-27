@@ -48,7 +48,7 @@ pub struct Look {
 
 impl Default for Look {
     fn default() -> Look {
-        Look { number: false, relativenumber: false, wrap: true }
+        Look { number: true, relativenumber: false, wrap: true }
     }
 }
 
@@ -141,7 +141,7 @@ mod tests {
             assert_eq!(options.set(arg), Ok(None), "{arg}");
         }
         assert_eq!(options.indent, Indent { tabstop: 4, shiftwidth: 2, expandtab: true });
-        assert_eq!(options.look, Look { number: true, relativenumber: false, wrap: false });
+        assert_eq!(options.look, Look { number: false, relativenumber: false, wrap: false });
         assert_eq!(options.set("ts?"), Ok(Some("tabstop=4".into())));
         assert_eq!(options.set("wrap?"), Ok(Some("nowrap".into())));
         for arg in ["spell", "ts=0", "ts=x", "nots", "wrap=1", "=", ""] {

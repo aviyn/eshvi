@@ -22,6 +22,8 @@ const MEMORY: usize = 64 << 20;
 pub struct Init {
     /// `treesitter.install`: the languages to have colors for, in order, each once.
     pub grammars: Vec<String>,
+    /// `treesitter.auto_install = false`: no others, whatever is opened.
+    pub only_listed: bool,
     /// `set.shiftwidth = 4`: an argument of `:set` each (`shiftwidth=4`), in order.
     pub set: Vec<String>,
     /// `keymap("n", "<Space>ff", ":PickFiles")`: modes, keys, and what they stand for.
@@ -119,7 +121,7 @@ fn evaluate(code: &[u8], time: Duration, is_program: fn(&str) -> bool, init: &Rc
         }
         Ok(())
     })?)?;
-    globals.set("treesitter", treesitter)?;
+    globals.set("treesitter", &treesitter)?;
     let set = lua.create_table()?;
     let look = lua.create_table()?;
     let asked = init.clone();
@@ -178,7 +180,14 @@ fn evaluate(code: &[u8], time: Duration, is_program: fn(&str) -> bool, init: &Rc
         lua.set_hook(HookTriggers::new().every_nth_instruction(1), |lua, _| Err(late(lua)))?;
         Err(late(lua))
     })?;
-    lua.load(code).set_name("@init.lua").set_mode(mlua::chunk::ChunkMode::Text).exec()
+    let result = lua.load(code).set_name("@init.lua").set_mode(mlua::chunk::ChunkMode::Text).exec();
+    // (What was set before an error counts.)
+    match treesitter.raw_get("auto_install")? {
+        Value::Nil => {}
+        Value::Boolean(all) => init.borrow_mut().only_listed = !all,
+        _ => return result.and(Err(mlua::Error::runtime("init.lua: treesitter.auto_install is true or false"))),
+    }
+    result
 }
 
 /// What `language.add` was given, or what is wrong with it.
@@ -456,6 +465,16 @@ mod tests {
             assert!(init.servers.is_empty() && error.as_deref().is_some_and(|e| e.starts_with("init.lua:2: lsp.server: ") && e.contains(says)), "{bad}: {error:?}");
         }
         assert!(run(b"executable()", TIME, none).1.unwrap().starts_with("init.lua:1: executable takes"));
+    }
+
+    #[test]
+    fn grammars_of_opened_files_can_be_left_out() {
+        let ran = |code: &str| run(code.as_bytes(), TIME, none);
+        assert!(!ran("").0.only_listed && !ran("treesitter.auto_install = true").0.only_listed);
+        assert!(ran("treesitter.auto_install = false").0.only_listed);
+        let (init, error) = ran("treesitter.auto_install = false\nnonsense()");
+        assert!(init.only_listed && error.unwrap().starts_with("init.lua:2: "));
+        assert_eq!(ran("treesitter.auto_install = 1").1.unwrap(), "init.lua: treesitter.auto_install is true or false");
     }
 
     #[test]

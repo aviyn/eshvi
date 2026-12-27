@@ -240,6 +240,18 @@ pub struct StyledLine {
     pub spans: Vec<Span>,
     /// The worst that is wrong in it.
     pub problem: Option<Severity>,
+    /// How it is different from what git has.
+    pub change: Option<Change>,
+}
+
+/// What was done to a line since it was last staged (`git add`) or committed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    Added,
+    Modified,
+    /// There were lines right below it, or (the first line only) above it.
+    RemovedBelow,
+    RemovedAbove,
 }
 
 /// A part of a line that has a name. Which color a name has is the GUI's to say.

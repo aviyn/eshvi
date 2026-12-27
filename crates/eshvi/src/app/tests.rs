@@ -21,8 +21,8 @@ impl Home {
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(home.join("work")).unwrap();
         let home = Self(home.canonicalize().unwrap());
-        // (Without one, the servers of this machine would run.)
-        for (path, text) in [(".config/eshvi/init.lua", "")].iter().chain(files) {
+        // (Without one, the servers of this machine would run, and grammars be downloaded.)
+        for (path, text) in [(".config/eshvi/init.lua", "treesitter.auto_install = false")].iter().chain(files) {
             home.write(path, text);
         }
         home
@@ -532,7 +532,7 @@ fn keys_go_to_the_explorer_while_it_has_the_keyboard() {
 
 #[test]
 fn settings_are_followed_when_they_are_saved() {
-    let home = Home::new(&[("work/a.txt", "one\n"), (".config/eshvi/init.lua", "keymap('n', 'Q', ':sp')\n")]);
+    let home = Home::new(&[("work/a.txt", "one\n"), (".config/eshvi/init.lua", "treesitter.auto_install = false\nkeymap('n', 'Q', ':sp')\n")]);
     let mut w = home.open(&["a.txt"]);
     w.typed("Q");
     w.until("the key does what init.lua says", |w| w.splits.placed.len() == 2);
@@ -554,7 +554,7 @@ fn settings_are_followed_when_they_are_saved() {
     // And init.lua.
     w.typed(":e ~/x");
     w.key(Key::Escape, Modifiers::NONE);
-    home.write(".config/eshvi/init.lua", "nonsense()");
+    home.write(".config/eshvi/init.lua", "treesitter.auto_install = false nonsense()");
     w.h.state_mut().as_mut().unwrap().setup.run();
     w.until("it is wrong", |w| w.editor.messages.iter().any(|m| m.text().starts_with("init.lua:1:")));
 }

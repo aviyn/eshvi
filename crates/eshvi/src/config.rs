@@ -96,12 +96,16 @@ pub const NEW: &str = r##"# Eshvi's looks. What is commented out is what there i
 pub const NEW_INIT: &str = r##"-- How Eshvi edits. (Its looks are in config.toml beside this file.)
 
 -- set.shiftwidth = 4
+-- set.number = false
 -- set.relativenumber = true
 
 -- keymap("n", "<Space>ff", ":PickFiles")
 
--- Languages to have colors for, beside those that come with Eshvi.
+-- What a language needs to have colors (its grammar) comes with Eshvi, or is downloaded and
+-- compiled when you first open a file in it. List those to have at once, for code in Markdown
+-- and popups too; or turn that off, and only have those you list.
 -- treesitter.install({ "cpp", "bash", "markdown" })
+-- treesitter.auto_install = false
 
 -- A language of your own, or something else for one there is.
 -- language.add("mylang", {
@@ -210,7 +214,7 @@ mod tests {
         // Also with the lines in use.
         let used: Vec<&str> = NEW_INIT.lines().map(|l| l.strip_prefix("-- ").filter(|l| l.contains(['(', '{', '=']) || l.starts_with([' ', '}'])).unwrap_or(l)).filter(|l| !l.starts_with(|c: char| c.is_uppercase())).collect();
         let (init, error) = ed_lua::init(nowhere, &used.join("\n"), |_| false);
-        assert_eq!((error, init.set.len(), init.keymaps.len(), init.languages.len()), (None, 2, 1, 2));
+        assert_eq!((error, init.set.len(), init.keymaps.len(), init.languages.len()), (None, 3, 1, 2));
     }
 
     #[test]

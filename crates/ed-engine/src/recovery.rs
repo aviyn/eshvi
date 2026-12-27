@@ -137,7 +137,10 @@ impl Store {
 impl Drop for Store {
     /// The copies that are left stay, for whoever opens those files next.
     fn drop(&mut self) {
-        if self.lock.take().is_some() && self.copies.is_empty() {
+        let Some(lock) = self.lock.take() else { return };
+        // (Closing it isn't enough: a program that is just being started has it open too.)
+        let _ = lock.unlock();
+        if self.copies.is_empty() {
             remove(&self.own());
         }
     }
@@ -155,8 +158,13 @@ fn lock_of(folder: &Path) -> PathBuf {
 
 fn is_dead(folder: &Path) -> bool {
     match File::open(lock_of(folder)) {
-        // (Closing it gives the lock back.)
-        Ok(lock) => !matches!(lock.try_lock(), Err(TryLockError::WouldBlock)),
+        Ok(lock) => match lock.try_lock() {
+            Err(TryLockError::WouldBlock) => false,
+            _ => {
+                let _ = lock.unlock();
+                true
+            }
+        },
         Err(_) => true,
     }
 }

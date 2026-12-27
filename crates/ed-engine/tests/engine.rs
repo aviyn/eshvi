@@ -331,3 +331,43 @@ fn a_file_that_is_too_large_has_no_colors() {
     app.keys("ggx");
     assert_eq!(app.view().lines[0].text.as_ref(), "");
 }
+
+fn git(folder: &Folder, args: &[&str]) {
+    let mut git = std::process::Command::new("git");
+    git.arg("-C").arg(folder.0.join("work")).args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(args);
+    let out = git.output().unwrap();
+    assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+fn changes(app: &App) -> Vec<Option<Change>> {
+    app.view().lines.iter().map(|l| l.change).collect()
+}
+
+#[test]
+fn what_git_has_otherwise_is_marked() {
+    use Change::*;
+    let folder = Folder::new();
+    let path = folder.file("a.txt", "one\ntwo\nthree\nfour\n");
+    let other = folder.file("new.txt", "new\n");
+    git(&folder, &["init", "-q"]);
+    git(&folder, &["add", "a.txt"]);
+    git(&folder, &["commit", "-qm", "first"]);
+    let mut app = App::new(&folder);
+    app.engine.send(Command::ViewSize { view: ViewId(1), rows: 20, columns: 40 });
+    app.open(&path);
+    app.keys("jxOnew<Esc>Gdd");
+    app.until("what was typed is marked", |a| changes(a) == [None, Some(Modified), Some(Added), Some(RemovedBelow)]);
+    app.keys("uuu");
+    app.until("undone, there is nothing", |a| changes(a) == [None; 4]);
+    // Saved, it is different still, until it is staged.
+    app.keys("ggx:w<CR>");
+    app.until("the first line", |a| changes(a)[0] == Some(Modified));
+    git(&folder, &["add", "a.txt"]);
+    app.send(Command::CheckFiles);
+    app.until("it is staged", |a| changes(a) == [None; 4]);
+    // What git doesn't have is all new, which needs no marks.
+    app.open(&other);
+    app.keys("x");
+    app.settle();
+    assert_eq!(changes(&app), [None]);
+}

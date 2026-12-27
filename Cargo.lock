@@ -1332,6 +1332,7 @@ dependencies = [
  "log",
  "serde",
  "serde_json",
+ "similar",
 ]
 
 [[package]]

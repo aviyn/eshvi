@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use ed_engine::{places, Cells};
-use ed_proto::{Layout, Mode, Pos, Room, Severity, ViewFrame, SEARCH_CURRENT, SEARCH_MATCH, SELECTION};
+use ed_proto::{Change, Layout, Mode, Pos, Room, Severity, ViewFrame, SEARCH_CURRENT, SEARCH_MATCH, SELECTION};
 use grid::{CursorShape, Editor, Grid, HlId, LineCell, ModeInfo};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -33,14 +33,14 @@ impl Inks {
     }
 }
 
-/// How many columns the line numbers take, with the room around them; `view` may show none.
+/// The columns before the text: one at the very edge for what is different from what git has,
+/// one for what is wrong in a line, the line numbers if `view` shows them, and an empty one.
 pub fn gutter(view: &ViewFrame) -> usize {
-    if view.number || view.relative_number {
-        (view.line_count.max(1).ilog10() as usize + 1).max(3) + 3
-    } else {
-        1
-    }
+    MARKS + if view.number || view.relative_number { (view.line_count.max(1).ilog10() as usize + 1).max(3) } else { 0 }
 }
+
+/// The columns of the gutter without the numbers.
+const MARKS: usize = 3;
 
 /// Columns at the right that no text is in: the cursor after a full row's last character is
 /// there.
@@ -86,10 +86,8 @@ pub fn fill(editor: &mut Editor, inks: &mut Inks, theme: &Theme, view: &ViewFram
         add(&mut out, 0);
         if skip == 0 {
             number(&mut out[first], view, line.number, cursor, gutter, theme);
-            if let Some(problem) = line.problem.filter(|_| gutter > 0) {
-                // (Right beside the text there is only room for a thin one.)
-                let mark = if gutter > 1 { "●" } else { "▎" };
-                out[first][0] = Cell { text: mark.into(), style: sign(theme, problem) };
+            if let Some(problem) = line.problem.filter(|_| gutter >= MARKS) {
+                out[first][1] = Cell { text: "●".into(), style: sign(theme, problem) };
             }
         }
         let left = if view.wrap { 0 } else { view.left };
@@ -130,6 +128,15 @@ pub fn fill(editor: &mut Editor, inks: &mut Inks, theme: &Theme, view: &ViewFram
                 };
                 out[first + row as usize][col] = Cell { text, style };
             }
+        }
+        if let Some(change) = line.change.filter(|_| gutter >= MARKS) {
+            // (Lines that aren't there any more were at one edge of this one.)
+            let (rows, mark) = match change {
+                Change::Added | Change::Modified => (first..out.len(), "▎"),
+                Change::RemovedBelow => (out.len() - 1..out.len(), "▁"),
+                Change::RemovedAbove => (first..first + 1, "▔"),
+            };
+            rows.for_each(|row| out[row][0] = Cell { text: mark.into(), style: theme.change(change) });
         }
     }
     out.resize(rows, vec![Cell::default(); cols]);
@@ -211,8 +218,8 @@ fn number(row: &mut [Cell], view: &ViewFrame, line: u32, cursor: Option<Pos>, gu
     let n = if view.relative_number && !(current && view.number) { away } else { line + 1 };
     let style = theme.ui(if current { "line_number.current" } else { "line_number" });
     let text = n.to_string();
-    // (Two columns between them and the text.)
-    let end = gutter.saturating_sub(2);
+    // (A column between them and the text.)
+    let end = gutter.saturating_sub(1);
     for (i, c) in text.chars().enumerate() {
         if let Some(cell) = (end + i).checked_sub(text.len()).and_then(|col| row.get_mut(col)) {
             *cell = Cell { text: c.to_string(), style };
@@ -300,7 +307,7 @@ mod tests {
     use super::*;
 
     fn view(lines: &[&str]) -> ViewFrame {
-        let lines: Vec<StyledLine> = lines.iter().enumerate().map(|(i, l)| StyledLine { number: i as u32, text: (*l).into(), spans: vec![], problem: None }).collect();
+        let lines: Vec<StyledLine> = lines.iter().enumerate().map(|(i, l)| StyledLine { number: i as u32, text: (*l).into(), spans: vec![], problem: None, change: None }).collect();
         ViewFrame {
             view: ViewId(1),
             file: FileId(1),
@@ -329,19 +336,19 @@ mod tests {
 
     #[test]
     fn long_lines_wrap_as_in_the_engine() {
-        // (A column before the text, and one after it.)
+        // (Three columns before the text, and one after it.)
         let mut v = view(&["abcdefgh", "a\tb", "日本語"]);
-        let (text, shown, _) = filled(&v, 6, 7);
-        assert_eq!(text, [" abcd", " efgh", " a", " b", " 日本", " 語", ""]);
+        let (text, shown, _) = filled(&v, 8, 7);
+        assert_eq!(text, ["   abcd", "   efgh", "   a", "   b", "   日本", "   語", ""]);
         assert_eq!(shown.rows, [(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1)]);
-        assert_eq!((shown.gutter, shown.columns), (1, 4));
+        assert_eq!((shown.gutter, shown.columns), (3, 4));
         // After a row that is full.
         v.cursors[0].pos = Pos::new(0, 8);
-        assert_eq!(filled(&v, 6, 7).1.cursor, Some((1, 5)));
+        assert_eq!(filled(&v, 8, 7).1.cursor, Some((1, 7)));
         // A top line that begins further up.
         v.skipped_rows = 1;
-        let (text, shown, _) = filled(&v, 6, 2);
-        assert_eq!((&text[..], &shown.rows[..]), (&[" efgh".to_owned(), " a".to_owned()][..], &[(0, 1), (1, 0)][..]));
+        let (text, shown, _) = filled(&v, 8, 2);
+        assert_eq!((&text[..], &shown.rows[..]), (&["   efgh".to_owned(), "   a".to_owned()][..], &[(0, 1), (1, 0)][..]));
     }
 
     #[test]
@@ -349,10 +356,10 @@ mod tests {
         let mut v = view(&["abcdefgh", "日本語", ""]);
         (v.wrap, v.left) = (false, 3);
         v.cursors[0].pos = Pos::new(0, 4);
-        let (text, shown, _) = filled(&v, 6, 3);
-        assert_eq!(text, [" defgh", "  語", ""]);
-        assert_eq!(shown.cursor, Some((0, 2)));
-        assert_eq!(pos_at(&v, &shown, 0, 2.0), Pos::new(0, 4));
+        let (text, shown, _) = filled(&v, 8, 3);
+        assert_eq!(text, ["   defgh", "    語", ""]);
+        assert_eq!(shown.cursor, Some((0, 4)));
+        assert_eq!(pos_at(&v, &shown, 0, 4.0), Pos::new(0, 4));
     }
 
     #[test]
@@ -360,11 +367,11 @@ mod tests {
         let mut v = view(&["a", "b", "c"]);
         v.number = true;
         v.cursors[0].pos.line = 1;
-        assert_eq!(filled(&v, 10, 3).0, ["   1  a", "   2  b", "   3  c"]);
+        assert_eq!(filled(&v, 10, 3).0, ["    1 a", "    2 b", "    3 c"]);
         v.relative_number = true;
-        assert_eq!(filled(&v, 10, 3).0, ["   1  a", "   2  b", "   1  c"]);
+        assert_eq!(filled(&v, 10, 3).0, ["    1 a", "    2 b", "    1 c"]);
         v.number = false;
-        assert_eq!(filled(&v, 10, 3).0, ["   1  a", "   0  b", "   1  c"]);
+        assert_eq!(filled(&v, 10, 3).0, ["    1 a", "    0 b", "    1 c"]);
         v.line_count = 12345;
         assert_eq!(gutter(&v), 8);
     }
@@ -372,8 +379,8 @@ mod tests {
     #[test]
     fn a_place_in_the_text_for_every_cell() {
         let v = view(&["abcdefgh", "", "xy"]);
-        let shown = filled(&v, 6, 9).1;
-        for ((row, col), pos) in [((0, 1.4), (0, 0)), ((0, 4.0), (0, 3)), ((0, 5.9), (0, 3)), ((1, 0.0), (0, 4)), ((1, 5.5), (0, 8)), ((2, 3.0), (1, 0)), ((3, 2.0), (2, 1)), ((3, 3.0), (2, 2)), ((7, 1.0), (2, 2))] {
+        let shown = filled(&v, 8, 9).1;
+        for ((row, col), pos) in [((0, 3.4), (0, 0)), ((0, 6.0), (0, 3)), ((0, 7.9), (0, 3)), ((1, 0.0), (0, 4)), ((1, 7.5), (0, 8)), ((2, 5.0), (1, 0)), ((3, 4.0), (2, 1)), ((3, 5.0), (2, 2)), ((7, 1.0), (2, 2))] {
             assert_eq!(pos_at(&v, &shown, row, col), Pos::new(pos.0, pos.1), "{row} {col}");
         }
     }
@@ -384,14 +391,14 @@ mod tests {
         let span = |start, end, name: &str| Span { start, end, name: name.into() };
         v.lines[0].spans = vec![span(0, 2, "keyword"), span(1, 5, SELECTION)];
         v.lines[1].spans = vec![span(0, 1, SELECTION)];
-        let (_, _, editor) = filled(&v, 9, 2);
+        let (_, _, editor) = filled(&v, 11, 2);
         let look = |row: usize, col: usize| {
             let attr = editor.hl_attr(editor.grids[&7].cell(row, col).unwrap().hl_id);
             (attr.foreground, attr.background)
         };
         let (keyword, selection) = (Some(0x9d79d6), Some(0x2b3b51));
-        assert_eq!([1, 2, 3, 5, 6].map(|c| look(0, c)), [(keyword, None), (keyword, selection), (None, selection), (None, selection), (None, None)]);
-        assert_eq!([look(1, 1), look(1, 2)], [(None, selection), (None, None)]);
+        assert_eq!([3, 4, 5, 7, 8].map(|c| look(0, c)), [(keyword, None), (keyword, selection), (None, selection), (None, selection), (None, None)]);
+        assert_eq!([look(1, 3), look(1, 4)], [(None, selection), (None, None)]);
     }
 
     #[test]
@@ -401,25 +408,43 @@ mod tests {
         v.lines[0].problem = Some(Severity::Warning);
         v.lines[0].spans = [(4, 5, "diagnostic.warning"), (0, 3, ed_proto::UNUSED)].map(|(start, end, name)| Span { start, end, name: name.into() }).to_vec();
         let (text, _, editor) = filled(&v, 14, 2);
-        assert_eq!(text, ["●  1  let x", "   2  ok"]);
+        assert_eq!(text, [" ●  1 let x", "    2 ok"]);
         let look = |col: usize| editor.hl_attr(editor.grids[&7].cell(0, col).unwrap().hl_id).clone();
-        assert_eq!((look(0).foreground, look(0).underline), (Some(0xdbc074), grid::Underline::None));
+        assert_eq!((look(1).foreground, look(1).underline), (Some(0xdbc074), grid::Underline::None));
         assert_eq!((look(10).special, look(10).underline, look(10).foreground), (Some(0xdbc074), grid::Underline::Curl, None));
         assert_eq!((look(6).foreground, look(6).underline), (Some(0x738091), grid::Underline::None));
         v.number = false;
-        assert_eq!(filled(&v, 14, 2).0, ["▎let x", " ok"]);
+        assert_eq!(filled(&v, 14, 2).0, [" ● let x", "   ok"]);
+    }
+
+    #[test]
+    fn what_git_has_otherwise_is_marked_at_the_edge() {
+        let mut v = view(&["abcdefgh", "b", "c", "d"]);
+        v.number = true;
+        let changes = [Some(Change::Modified), Some(Change::Added), None, Some(Change::RemovedBelow)];
+        v.lines.iter_mut().zip(changes).for_each(|(l, c)| l.change = c);
+        v.lines[1].problem = Some(Severity::Error);
+        let (text, _, editor) = filled(&v, 11, 5);
+        assert_eq!(text, ["▎   1 abcd", "▎     efgh", "▎●  2 b", "    3 c", "▁   4 d"]);
+        let color = |row: usize, col: usize| editor.hl_attr(editor.grids[&7].cell(row, col).unwrap().hl_id).foreground;
+        assert_eq!([color(0, 0), color(1, 0), color(2, 0), color(4, 0)], [Some(0x719cd6), Some(0x719cd6), Some(0x81b29a), Some(0xc94f6d)]);
+        v.lines[0].change = Some(Change::RemovedAbove);
+        v.number = false;
+        assert_eq!(filled(&v, 8, 5).0, ["▔  abcd", "   efgh", "▎● b", "   c", "▁  d"]);
+        // There is no room for them.
+        assert_eq!(filled(&v, 3, 5).0[0], "  a");
     }
 
     #[test]
     fn a_cell_for_every_place_that_shows() {
         let mut v = view(&["abcdefgh", "a\tb"]);
-        let shown = filled(&v, 6, 3).1;
-        for ((line, byte), cell) in [((0, 0), Some((0, 1))), ((0, 5), Some((1, 2))), ((0, 8), Some((1, 5))), ((1, 1), Some((2, 2))), ((1, 2), None), ((2, 0), None)] {
+        let shown = filled(&v, 8, 3).1;
+        for ((line, byte), cell) in [((0, 0), Some((0, 3))), ((0, 5), Some((1, 4))), ((0, 8), Some((1, 7))), ((1, 1), Some((2, 4))), ((1, 2), None), ((2, 0), None)] {
             assert_eq!(cell_of(&v, &shown, Pos::new(line, byte)), cell, "{line} {byte}");
         }
         (v.wrap, v.left) = (false, 3);
-        let shown = filled(&v, 6, 3).1;
-        assert_eq!([2, 3, 5, 8].map(|b| cell_of(&v, &shown, Pos::new(0, b))), [None, Some((0, 1)), Some((0, 3)), None]);
+        let shown = filled(&v, 8, 3).1;
+        assert_eq!([2, 3, 5, 8].map(|b| cell_of(&v, &shown, Pos::new(0, b))), [None, Some((0, 3)), Some((0, 5)), None]);
     }
 
     #[test]
@@ -443,6 +468,6 @@ mod tests {
 
     #[test]
     fn control_characters_have_a_sign() {
-        assert_eq!(filled(&view(&["a\x1b\r\x7f"]), 9, 1).0, [" a␛␍␡"]);
+        assert_eq!(filled(&view(&["a\x1b\r\x7f"]), 9, 1).0, ["   a␛␍␡"]);
     }
 }

@@ -44,7 +44,7 @@ winit.workspace = true
 # Clipboard text for Edit › Paste into a GUI text field.
 arboard.workspace = true
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
-similar = "3.2.1"
+similar.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # A rename that fails when the target exists (`renamex_np`, `renameat2`).

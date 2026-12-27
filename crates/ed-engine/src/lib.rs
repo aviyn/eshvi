@@ -1,6 +1,7 @@
 //! Eshvi's engine: the core on a thread of its own, with the files it edits. Commands go in and
 //! events come out (`ed_proto`); neither side ever waits for the other.
 
+mod changes;
 mod clipboard;
 mod colors;
 mod completion;
@@ -45,6 +46,8 @@ enum In {
     Colors,
     /// A language server said something.
     Servers,
+    /// It is known what is different from what git has.
+    Changes,
     /// Nobody sends commands any more.
     Gone,
 }

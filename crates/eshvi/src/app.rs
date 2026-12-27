@@ -349,6 +349,7 @@ impl Window {
                 News::Note(what) => self.editor.push_message("echo", &what),
             }
         }
+        self.setup.opened(self.tabs.iter().filter_map(|t| t.language.as_deref()));
         for answer in self.previews.answers() {
             self.picker.set_preview(answer);
         }

@@ -16,6 +16,7 @@ use ed_proto::{keys, Command, CommandLine, Do, Event, FileId, Frame, Key, Mode, 
 
 use ed_syntax::Languages;
 
+use crate::changes::Changes;
 use crate::colors::{Colors, LARGEST};
 use crate::disk::{self, Now, Stamp};
 use crate::frame;
@@ -60,6 +61,7 @@ struct State {
     languages: Arc<Languages>,
     kinds: HashMap<FileId, Kind>,
     colors: Colors,
+    changes: Changes,
     help: Help,
     folders: Vec<PathBuf>,
     keymaps: Keymaps,
@@ -78,12 +80,13 @@ struct State {
 
 pub fn run(start: Start, itself: Sender<In>, inbox: Receiver<In>, outbox: Sender<Vec<Event>>) {
     let core = Core::with(Options::default(), start.clipboard, start.layout);
-    let waker = itself.clone();
+    let (waker, changed) = (itself.clone(), itself.clone());
     let mut state = State {
         core,
         languages: start.languages.clone(),
         kinds: HashMap::new(),
         colors: Colors::new(start.languages, move || drop(itself.send(In::Colors))),
+        changes: Changes::new(move || drop(changed.send(In::Changes))),
         help: Help::new(start.logs, move || drop(waker.send(In::Servers))),
         folders: vec![start.folder],
         keymaps: Keymaps::default(),
@@ -115,7 +118,7 @@ pub fn run(start: Start, itself: Sender<In>, inbox: Receiver<In>, outbox: Sender
                 for next in std::iter::once(first).chain(inbox.try_iter()) {
                     match next {
                         In::Command(command) => state.guarded(|s| s.command(command)),
-                        In::Colors | In::Servers => {}
+                        In::Colors | In::Servers | In::Changes => {}
                         // The window is gone, and nobody said what to do with what isn't saved.
                         In::Gone => return state.copy_all(),
                     }
@@ -185,7 +188,8 @@ impl State {
         }
         self.show_help();
         self.colors.look(&self.core);
-        let frame = frame::frame(&self.core, &self.colors, &self.help);
+        self.changes.look(&self.core);
+        let frame = frame::frame(&self.core, &self.colors, &self.changes, &self.help);
         if self.frame.as_ref() != Some(&frame) {
             self.frame = Some(frame.clone());
             self.events.push(Event::Frame(frame));
@@ -406,6 +410,7 @@ impl State {
                 match out {
                     Out::Edited { file, version, edits } => {
                         self.help.edited(file, version, &edits);
+                        self.changes.edited(file, &edits);
                         self.colors.edited(file, version, edits);
                         let now = Instant::now();
                         let disk = self.disk.entry(file).or_default();
@@ -426,6 +431,7 @@ impl State {
                         self.disk.remove(&file);
                         self.kinds.remove(&file);
                         self.colors.closed(file);
+                        self.changes.closed(file);
                         self.help.closed(file);
                     }
                     Out::Quit => self.end(),
@@ -539,6 +545,7 @@ impl State {
             match out {
                 Out::Edited { file, version, edits } => {
                     self.help.edited(file, version, &edits);
+                    self.changes.edited(file, &edits);
                     self.colors.edited(file, version, edits);
                 }
                 Out::Message { error, text } => self.message(error, text),
@@ -628,6 +635,7 @@ impl State {
     /// so, once.
     fn check_files(&mut self) {
         self.look_at = Instant::now() + LOOK;
+        self.changes.check();
         for file in self.core.files() {
             let (Some(path), Some(disk)) = (self.path(file), self.disk.get(&file)) else { continue };
             let (Some(stamp), other) = (disk.stamp, disk.other) else { continue };

@@ -1,6 +1,7 @@
 //! What goes on beside the window: `init.lua` is run, and languages are installed. That can
 //! take a while, so it is done on threads, and the window hears of it.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 
@@ -25,6 +26,9 @@ enum Heard {
     News(News),
     /// A language somebody asked for by a command (`asked`), or that `init.lua` lists.
     Language { name: String, state: State, asked: bool },
+    /// `init.lua` was run. It wants these grammars, and with `others` also those of the files
+    /// that are opened.
+    Ran { grammars: Vec<String>, others: bool },
 }
 
 pub struct Setup {
@@ -36,6 +40,10 @@ pub struct Setup {
     changed: Arc<dyn Fn() + Send + Sync>,
     /// The languages under way and how far each is, in the order first heard of.
     busy: Vec<(String, State)>,
+    /// Whether opened files get their grammars; not before `init.lua` was run.
+    others: bool,
+    /// The languages that were asked for already.
+    wanted: HashSet<String>,
     /// Threads that are still at it.
     #[cfg(test)]
     working: Arc<()>,
@@ -53,6 +61,8 @@ impl Setup {
             heard,
             changed: Arc::new(changed),
             busy: Vec::new(),
+            others: false,
+            wanted: HashSet::new(),
             #[cfg(test)]
             working: Arc::new(()),
         }
@@ -87,9 +97,31 @@ impl Setup {
             names.extend(init.languages.iter().filter(|l| l.grammar.is_some()).map(|l| l.name.clone()));
             let folder = path.parent().unwrap_or(Path::new(""));
             languages.add(init.languages.into_iter().map(|l| added(l, folder, &home)).collect());
+            say(Heard::Ran { grammars: names.iter().filter_map(|n| languages.name(n)).collect(), others: !init.only_listed });
             say(Heard::News(News::Init { set: init.set, keymaps, servers: init.servers.into_iter().map(server).collect() }));
             say(Heard::News(News::Languages));
             languages.want(&names, false, &|name, state| say(Heard::Language { name: name.to_owned(), state, asked: false }));
+        });
+    }
+
+    /// Files in these languages are open: install the grammars that are to be had for them, each
+    /// once.
+    pub fn opened<'a>(&mut self, open: impl Iterator<Item = &'a str>) {
+        if !self.others {
+            return;
+        }
+        let languages = self.languages.clone();
+        let new: Vec<String> = open.filter(|l| !self.wanted.contains(*l) && languages.installable().any(|i| i == *l)).map(str::to_owned).collect();
+        for name in new {
+            if self.wanted.insert(name.clone()) {
+                self.want(name);
+            }
+        }
+    }
+
+    fn want(&self, name: String) {
+        self.work(move |languages, say| {
+            languages.want(&[name], false, &|name, state| say(Heard::Language { name: name.to_owned(), state, asked: false }));
         });
     }
 
@@ -131,6 +163,10 @@ impl Setup {
         while let Ok(heard) = self.heard.try_recv() {
             match heard {
                 Heard::News(n) => news.push(n),
+                Heard::Ran { grammars, others } => {
+                    self.wanted.extend(grammars);
+                    self.others = others;
+                }
                 Heard::Language { name, state, asked } => {
                     let at = self.busy.iter().position(|(n, _)| *n == name);
                     match state {
@@ -257,6 +293,32 @@ mod tests {
             ]
         );
         assert!(!dir.0.join("grammars").exists(), "nothing was installed");
+    }
+
+    #[test]
+    fn an_opened_file_gets_its_grammar() {
+        let dir = Folder::new("opened");
+        // (There is nothing at that place, so it can't be installed.)
+        let list = "[[language]]\nname = \"notes\"\ncrate = \"notes\"\nversion = \"1.0.0\"\nsha256 = \"0\"\n";
+        let setup = |init: &str| {
+            std::fs::write(dir.0.join("init.lua"), init).unwrap();
+            let from = format!("file://{}", dir.0.join("from").display());
+            let languages = Languages::with_list(dir.0.join("grammars"), dir.0.join("languages"), list, &from);
+            Setup::new(dir.0.join("init.lua"), dir.0.clone(), Arc::new(languages), || {})
+        };
+        let tried = |setup: &mut Setup| {
+            setup.opened(["rust", "notes", "notes", "mine"].into_iter());
+            all(setup).into_iter().filter(|n| matches!(n, News::Wrong(why) if why.starts_with("notes has no colors: "))).count()
+        };
+        let mut only_listed = setup("treesitter.auto_install = false");
+        only_listed.run();
+        all(&mut only_listed);
+        assert_eq!(tried(&mut only_listed), 0);
+        let mut s = setup("");
+        assert_eq!(tried(&mut s), 0, "init.lua may still say no");
+        s.run();
+        all(&mut s);
+        assert_eq!((tried(&mut s), tried(&mut s)), (1, 0), "once");
     }
 
     #[test]

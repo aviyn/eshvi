@@ -407,6 +407,9 @@ pub enum DecoKind {
     /// severity marks), drawn rather than taken from whichever font has the
     /// glyph, which sits it off the text.
     Dot(f32),
+    /// `▎`, a sign beside a changed line: drawn over the row's whole height, so that rows under
+    /// each other have one bar. (Fonts leave gaps.)
+    Bar,
 }
 
 /// A row's `●` is drawn (`DecoKind::Dot`); this holds its place.
@@ -634,6 +637,13 @@ impl EguiGridRenderer {
             let left = tiles.last().filter(|(c, _)| c + 1 == col).map(|&(_, t)| t);
             if let Some(tile) = images::tile(&cell.text, attr.foreground.unwrap_or(0), attr.special.unwrap_or(0), left) {
                 tiles.push((col, tile));
+                flush_run(&mut run, &mut jobs);
+                col += width;
+                continue;
+            }
+
+            if cell.text == "▎" {
+                decos.push(Deco { kind: DecoKind::Bar, x0, x1: x0 + cw / 4.0, color: rgb(colors.fg) });
                 flush_run(&mut run, &mut jobs);
                 col += width;
                 continue;
@@ -869,7 +879,7 @@ impl EguiGridRenderer {
     }
 }
 
-/// Underlines, strikethroughs and dots for a row `h` tall at `top_left`.
+/// Underlines, strikethroughs, dots and bars for a row `h` tall at `top_left`.
 pub fn paint_decos_at(painter: &Painter, top_left: Pos2, h: f32, decos: &[Deco]) {
     let underline_y = top_left.y + h - 1.5;
     for d in decos {
@@ -879,6 +889,9 @@ pub fn paint_decos_at(painter: &Painter, top_left: Pos2, h: f32, decos: &[Deco])
             DecoKind::Dot(y) => {
                 let r = (h * 0.16).clamp(2.5, 4.0);
                 painter.circle_filled(Pos2::new((x0 + x1) / 2.0, top_left.y + y), r, d.color);
+            }
+            DecoKind::Bar => {
+                painter.rect_filled(Rect::from_min_max(Pos2::new(x0, top_left.y), Pos2::new(x1, top_left.y + h)), 0.0, d.color);
             }
             DecoKind::Underline => {
                 painter.hline(x0..=x1, underline_y, stroke);

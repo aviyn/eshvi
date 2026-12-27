@@ -6,6 +6,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
+use ed_proto::Change;
 use ed_syntax::Languages;
 use egui::Color32;
 use grid::{DefaultColors, Editor, HlAttr, HlId, Underline};
@@ -183,6 +184,16 @@ impl Theme {
             Some((_, like)) => Style { wavy: self.ui(like).fg, ..Style::default() },
             None => Style { fg: self.ui("line_number").fg, ..Style::default() },
         })
+    }
+
+    /// The mark at a line that is different from what git has.
+    pub fn change(&self, change: Change) -> Style {
+        let (name, like) = match change {
+            Change::Added => ("change.added", "hint"),
+            Change::Modified => ("change.modified", "info"),
+            Change::RemovedBelow | Change::RemovedAbove => ("change.removed", "error"),
+        };
+        find(&self.ui, name).unwrap_or(Style { fg: self.ui(like).fg, ..Style::default() })
     }
 
     /// `None`: it is plain text.

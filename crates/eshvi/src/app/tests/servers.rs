@@ -31,6 +31,27 @@ fn home(text: &str) -> Home {
 }
 
 /// The texts on the screen that are drawn above the splits, or anywhere.
+/// Changes since the last commit and problems have marks of their own, also on one line.
+#[test]
+fn changes_and_problems_are_told_apart() {
+    let home = home("def one\nold\nis odd\ngone\n\nlast one\nend\n");
+    let git = |args: &[&str]| {
+        let mut git = std::process::Command::new("git");
+        assert!(git.arg("-C").arg(home.0.join("work")).args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(args).output().unwrap().status.success(), "{args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "a.fake"]);
+    git(&["commit", "-qm", "first"]);
+    let long = "a line that is so long that it goes on in the next row, and in one more after that, ".repeat(2);
+    home.write("work/a.fake", &format!("def one\nis wrong here\nnew\n{long}\nis odd\n\nlast one\n"));
+    let mut w = open(&home);
+    w.until("both are known", |w| {
+        w.decos.totals() == Problems { errors: 1, warnings: 1 } && w.active().unwrap().lines.iter().filter(|l| l.change.is_some()).count() == 5
+    });
+    quiet(&mut w);
+    w.h.snapshot("changes");
+}
+
 fn drawn(w: &Win) -> Vec<String> {
     fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
         match shape {
@@ -75,7 +96,7 @@ fn what_is_wrong_is_in_the_text_the_status_bar_and_the_explorer() {
     w.until("it is counted", |w| w.decos.totals() == Problems { errors: 1, warnings: 1 });
     w.settle();
     assert_eq!(w.w().decos.get(&home.0.join("work/a.fake"), false).problems.errors, 1);
-    let sign = |w: &Win, row: usize| w.w().editor.grid_text(grid_of(w.w().active().unwrap().view))[row].starts_with('▎');
+    let sign = |w: &Win, row: usize| w.w().editor.grid_text(grid_of(w.w().active().unwrap().view))[row].starts_with(" ●");
     assert_eq!([0, 1, 2, 3].map(|r| sign(&w, r)), [false, true, true, false]);
     // F8 goes to the next one and says what it is, until the next key.
     w.key(Key::F8, Modifiers::NONE);

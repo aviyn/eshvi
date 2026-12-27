@@ -5,12 +5,13 @@ use std::ops::Range;
 use ed_core::Core;
 use ed_proto::{Area, CommandLine, Diagnostic, Frame, Pos, Severity, Span, StyledLine, ViewFrame, ViewId, SEARCH_CURRENT, SEARCH_MATCH, SELECTION, UNUSED};
 
+use crate::changes::Changes;
 use crate::colors::Colors;
 use crate::engine::servers::Help;
 
-pub fn frame(core: &Core, colors: &Colors, help: &Help) -> Frame {
+pub fn frame(core: &Core, colors: &Colors, changes: &Changes, help: &Help) -> Frame {
     Frame {
-        views: core.areas().into_iter().filter_map(|(view, area)| view_frame(core, colors, help, view, area)).collect(),
+        views: core.areas().into_iter().filter_map(|(view, area)| view_frame(core, colors, changes, help, view, area)).collect(),
         dividers: core.dividers(),
         active: core.active(),
         mode: core.mode(),
@@ -19,12 +20,12 @@ pub fn frame(core: &Core, colors: &Colors, help: &Help) -> Frame {
     }
 }
 
-fn view_frame(core: &Core, colors: &Colors, help: &Help, view: ViewId, area: Area) -> Option<ViewFrame> {
+fn view_frame(core: &Core, colors: &Colors, changes: &Changes, help: &Help, view: ViewId, area: Area) -> Option<ViewFrame> {
     let file = core.file_of(view)?;
     let top = core.top(view);
     let shown = top..top + core.shown(view);
-    let mut lines: Vec<StyledLine> =
-        shown.clone().map(|n| StyledLine { number: n as u32, text: core.text_of_line(file, n).into(), spans: colors.on(file, n).to_vec(), problem: None }).collect();
+    let line = |n| StyledLine { number: n as u32, text: core.text_of_line(file, n).into(), spans: colors.on(file, n).to_vec(), problem: None, change: changes.on(file, n) };
+    let mut lines: Vec<StyledLine> = shown.clone().map(line).collect();
     mark_problems(&mut lines, top, help.servers.diagnostics_on(file, shown.start as u32..shown.end as u32));
     for found in core.matches(view, shown.clone()) {
         mark(&mut lines, top, found, SEARCH_MATCH);
