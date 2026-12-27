@@ -1,11 +1,13 @@
 //! The types Eshvi's engine and its GUI share: the commands that go in, the events that come out
 //! (`messages.rs`), and what those and the core (`ed-core`) are made of.
 
+mod folds;
 mod key;
 mod messages;
 mod scripts;
 mod servers;
 
+pub use folds::{only_ends, Fold, Scope};
 pub use key::{keys, notation, Key};
 pub use messages::*;
 pub use scripts::*;

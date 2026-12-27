@@ -1,4 +1,5 @@
-//! What the text on the screen is called (`keyword`), read on a thread for each file.
+//! What the text on the screen is called (`keyword`), and what can be folded in all of it, read
+//! on a thread for each file.
 //!
 //! Before a frame is made, the lines it shows are asked for, and there is a short wait: mostly
 //! the answer comes at once. When it doesn't, the frame has what was known before, moved along
@@ -12,7 +13,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ed_core::Core;
-use ed_proto::{Edit, FileId, Span};
+use ed_proto::{Edit, FileId, Fold, Span};
 use ed_syntax::{Languages, Live, Rope};
 
 /// How long a frame waits for its colors.
@@ -29,11 +30,16 @@ enum Job {
 }
 
 struct Answer {
-    /// Of which reader, and to what.
+    /// Of which reader, and of which version of the text.
     reader: u64,
-    asked: u64,
     version: u64,
-    lines: Lines,
+    what: What,
+}
+
+enum What {
+    /// To the question with this number.
+    Colors { asked: u64, lines: Lines },
+    Folds(Vec<Fold>),
 }
 
 /// Where the readers put their answers.
@@ -74,6 +80,8 @@ struct File {
     lines: Lines,
     /// The changes that an answer may not know of yet, each with the version it made.
     since: Vec<(u64, Vec<Edit>)>,
+    /// What the core isn't told yet.
+    folds: Option<Vec<Fold>>,
 }
 
 pub struct Colors {
@@ -109,12 +117,22 @@ impl Colors {
         self.files.remove(&file);
     }
 
-    /// Have the colors of what is on the screen, if they are to be had now.
-    pub fn look(&mut self, core: &Core) {
+    /// Have the colors of what is on the screen, if they are to be had now. What is new of the
+    /// folds goes to the core.
+    pub fn look(&mut self, core: &mut Core) {
+        self.look_at_screen(core);
+        for (file, known) in &mut self.files {
+            if let Some(folds) = known.folds.take() {
+                core.set_folds(*file, Some(folds));
+            }
+        }
+    }
+
+    fn look_at_screen(&mut self, core: &Core) {
         let mut shown: BTreeMap<FileId, Vec<Range<usize>>> = BTreeMap::new();
         for (view, _) in core.areas() {
             let Some(file) = core.file_of(view) else { continue };
-            shown.entry(file).or_default().push(core.top(view)..core.top(view) + core.shown(view));
+            shown.entry(file).or_default().extend(core.shown(view));
         }
         let generation = self.languages.generation();
         for (file, lines) in &mut shown {
@@ -185,11 +203,14 @@ impl Colors {
     fn take(&mut self, answer: Answer) {
         // (One of a reader that isn't there any more is of no use.)
         let Some(known) = self.files.values_mut().find(|f| f.reader.as_ref().is_some_and(|r| r.id == answer.reader)) else { return };
-        known.answered = answer.asked;
         known.since.retain(|(version, _)| *version > answer.version);
-        known.lines = answer.lines;
-        for (_, edits) in &known.since {
-            edits.iter().for_each(|e| follow(&mut known.lines, e));
+        let since = known.since.iter().flat_map(|(_, edits)| edits);
+        match answer.what {
+            What::Colors { asked, lines } => {
+                (known.answered, known.lines) = (asked, lines);
+                since.for_each(|e| follow(&mut known.lines, e));
+            }
+            What::Folds(folds) => known.folds = Some(since.fold(folds, |folds, e| folds.into_iter().filter_map(|f| f.moved(e)).collect())),
         }
     }
 
@@ -204,6 +225,17 @@ fn read(id: u64, mut live: Live, mut version: u64, shared: Shared, wake: Arc<dyn
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
     let work = move || {
+        let answer = |version: u64, what: What| {
+            let (answers, more) = &*shared;
+            let mut answers = answers.lock().unwrap_or_else(PoisonError::into_inner);
+            answers.list.push(Answer { reader: id, version, what });
+            if answers.awaited {
+                more.notify_all();
+            } else {
+                drop(answers);
+                wake();
+            }
+        };
         while let Ok(job) = inbox.recv() {
             let mut wanted = None;
             // (Of several questions only the last is still one.)
@@ -220,14 +252,10 @@ fn read(id: u64, mut live: Live, mut version: u64, shared: Shared, wake: Arc<dyn
             let Some(lines) = live.colors(&lines, &stopped) else { return };
             let span = |s: ed_syntax::Span| Span { start: s.start as u32, end: s.end as u32, name: s.name };
             let lines = lines.into_iter().map(|(line, spans)| (line, spans.into_iter().map(span).collect())).collect();
-            let (answers, more) = &*shared;
-            let mut answers = answers.lock().unwrap_or_else(PoisonError::into_inner);
-            answers.list.push(Answer { reader: id, asked, version, lines });
-            if answers.awaited {
-                more.notify_all();
-            } else {
-                drop(answers);
-                wake();
+            answer(version, What::Colors { asked, lines });
+            // (Nobody waits for these.)
+            if let Some(folds) = live.folds(&stopped) {
+                answer(version, What::Folds(folds));
             }
         }
     };

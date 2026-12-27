@@ -110,6 +110,14 @@ impl Core {
         if lines.is_some() && !matches!(*name, "substitute" | "delete" | "move" | "copy" | "t" | "sort" | "normal") {
             return Err(format!(":{name} takes no lines"));
         }
+        // (A closed fold is all of its lines.)
+        let within = match *name {
+            "substitute" | "delete" | "move" | "copy" | "t" | "sort" => {
+                let closed = &self.view().closed;
+                closed.first(within.start)..closed.last(within.end - 1) + 1
+            }
+            _ => within,
+        };
         let file = self.view().file;
         match *name {
             "write" => return self.write(file, path(), command.bang),
@@ -205,12 +213,17 @@ impl Core {
         let last = self.file().text.last_line();
         if let Some(takes) = self.scripts.command(name) {
             let here = self.pos().line as usize;
+            // (A closed fold is all of its lines.)
+            let whole = |from: usize, to: usize| {
+                let closed = &self.view().closed;
+                Some((closed.first(from), closed.last(to)))
+            };
             let lines = match (lines, takes) {
                 (Some(_), Lines::None) => return Err(format!(":{name} takes no lines")),
                 (Some((0, _)), _) => return Err("There is no line 0".into()),
-                (Some((from, to)), _) => Some((from - 1, to - 1)),
+                (Some((from, to)), _) => whole(from - 1, to - 1),
                 (None, Lines::None) => None,
-                (None, Lines::Cursor) => Some((here, here)),
+                (None, Lines::Cursor) => whole(here, here),
                 (None, Lines::All) => Some((0, last)),
             };
             let call = Call::Command { name: name.to_owned(), lines, bang: command.bang, text: command.args.to_owned() };

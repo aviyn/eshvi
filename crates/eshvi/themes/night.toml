@@ -14,6 +14,7 @@ cursor = { fg = "#192330", bg = "#cdcecf" }
 selection = "#2b3b51"
 "search.match" = { bg = "#3c5372" }
 "search.current" = { fg = "#192330", bg = "#dbc074" }
+gutter = "#1f2b3a"
 "line_number" = "#71839b"
 "line_number.current" = "#dbc074"
 popup = { fg = "#cdcecf", bg = "#212e3f" }

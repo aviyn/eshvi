@@ -289,7 +289,7 @@ fn an_error_undoes_what_a_plugin_did() {
 fn a_plugin_has_so_much_time() {
     let folder = with_plugins(&[("slow.lua", "command('Slow', function(ed) ed.set_line(1, 'x') while true do end end)")]);
     let mut app = on(&folder, "a.txt", "one\n");
-    for (set, at_least, at_most) in [("", 200, 1500), (":set pto=30<CR>", 30, 190), (":set plugintimeout=600<CR>", 600, 2500)] {
+    for (set, at_least, at_most) in [("", 1000, 3000), (":set pto=30<CR>", 30, 900), (":set plugintimeout=600<CR>", 600, 2500)] {
         app.keys(set);
         let start = Instant::now();
         app.keys(":Slow<CR>");

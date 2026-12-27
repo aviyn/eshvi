@@ -170,7 +170,7 @@ impl Win {
         let view = self.placed()[split].view;
         let skip = self.w().shown[&view].shown.gutter;
         let rows = self.w().editor.grid_text(grid_of(view));
-        let rows: Vec<String> = rows.iter().map(|r| r.chars().skip(skip).collect::<String>().trim_end().to_owned()).collect();
+        let rows: Vec<String> = rows.iter().map(|r| r.chars().skip(skip).collect::<String>().replace(ui::renderer::GUIDE, " ").trim_end().to_owned()).collect();
         rows.join("\n").trim_end().to_owned()
     }
 
@@ -246,7 +246,8 @@ fn two_files_side_by_side_are_resized_and_moved_with_the_mouse() {
     w.click(at);
     w.click(at);
     w.settle();
-    assert!((w.placed()[0].text.width() - w.placed()[1].text.width()).abs() < 3.0);
+    // (The line takes half a column from the left one.)
+    assert!((w.placed()[0].text.width() - w.placed()[1].text.width()).abs() < 8.0);
     // Esc: as it was.
     let line = w.w().splits.lines[0];
     let at = line.from.lerp(line.to, 0.5);
@@ -422,12 +423,105 @@ fn the_wheel_and_the_bar_scroll() {
     let at = w.placed()[0].text.center();
     w.to(at);
     w.event(Ev::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, -2.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Modifiers::NONE });
+    w.until("the text glides", |w| w.scroll_clock.is_some());
     w.until("six lines", |w| w.active().unwrap().top_line == 6);
+    w.until("it is there", |w| w.scroll_clock.is_none());
     assert!(w.text(0).starts_with("line 7\n"), "{}", w.text(0));
     // A click on the bar's track, at its end.
     let end = w.placed()[0].text.right_bottom() - Vec2::new(5.0, 2.0);
     w.click(end);
     w.until("the last line", |w| w.active().unwrap().lines.last().unwrap().number == 299);
+}
+
+#[test]
+fn folding_with_the_mouse() {
+    let code = "// What it does,\n// and why.\nfn main() {\n    if a {\n        b();\n    } else {\n        c();\n    }\n}\n\nstruct A {\n    b: u32,\n}\n";
+    let home = Home::new(&[("work/a.rs", code)]);
+    let mut w = home.open(&["a.rs"]);
+    let view = w.placed()[0].view;
+    w.until("the folds are known", |w| w.active().unwrap().lines[0].fold.is_some());
+    let arrow = |w: &Win, row: usize| {
+        w.cell(0, row, 0) - Vec2::new(2.0 * w.w().renderer.metrics().width, 0.0)
+    };
+    let arrows = |w: &Win| w.w().editor.grid_text(grid_of(view)).iter().filter(|r| ui::renderer::CHEVRONS.iter().any(|c| r.contains(c))).count();
+    assert_eq!(arrows(&w), 0);
+    let place = arrow(&w, 0);
+    w.to(place);
+    w.settle();
+    assert_eq!(arrows(&w), 5);
+    w.click(place);
+    w.until("the comment is folded", |w| w.active().unwrap().lines[1].number == 2);
+    let place = arrow(&w, 2);
+    w.click(place);
+    w.until("the `if` is folded", |w| w.active().unwrap().lines[3].number == 5);
+    w.settle();
+    assert_eq!(w.text(0).lines().take(4).collect::<Vec<_>>(), ["// What it does,  ⋯", "fn main() {", "    if a {  ⋯", "    } else {"]);
+    w.h.snapshot("folds");
+    // A click on the dots opens it, and one elsewhere in that line puts the cursor there.
+    let place = w.cell(0, 0, 17);
+    w.click(place);
+    w.until("the comment is open", |w| w.active().unwrap().lines[1].number == 1);
+    let place = w.cell(0, 4, 4);
+    w.click(place);
+    w.settle();
+    assert_eq!(w.w().active().unwrap().cursors[0].pos, ed_proto::Pos::new(5, 4));
+    w.act(Act::FoldAll);
+    assert_eq!(w.text(0), "// What it does,  ⋯\nfn main() {  ⋯  }\n\nstruct A {  ⋯  }");
+    let place = w.cell(0, 3, 0);
+    w.to(place);
+    w.settle();
+    assert_eq!(arrows(&w), 3);
+    w.act(Act::UnfoldAll);
+    assert_eq!((w.text(0).lines().count(), arrows(&w)), (13, 0));
+    w.key(Key::OpenBracket, Modifiers { alt: true, mac_cmd: true, command: true, ..Modifiers::NONE });
+    w.settle();
+    assert_eq!(w.text(0).lines().nth(2), Some("fn main() {  ⋯  }"));
+}
+
+#[test]
+fn the_block_that_the_mouse_or_the_cursor_is_in_has_an_edge() {
+    let home = Home::new(&[("work/a.rs", "fn one() {\n    if a {\n        b();\n\n        c();\n    }\n    d();\n}\n\nfn two() {\n    e();\n}\n"), ("work/b.rs", "fn b() {\n    x();\n}\n")]);
+    let mut w = home.open(&["b.rs", "a.rs"]);
+    let view = w.placed()[0].view;
+    w.until("the folds are known", |w| w.active().unwrap().scopes.len() == 3);
+    w.settle();
+    // The rows with a line, and the column of the text that it is at.
+    let edges = |w: &Win| {
+        let gutter = w.w().shown[&view].shown.gutter;
+        let rows = w.w().editor.grid_text(grid_of(view));
+        let at = |(row, text): (usize, String)| text.chars().enumerate().filter(|(_, c)| ui::renderer::GUIDE.contains(*c)).map(|(col, _)| (row, col - gutter)).collect::<Vec<_>>();
+        rows.into_iter().enumerate().flat_map(at).collect::<Vec<_>>()
+    };
+    let (one, inner, two) = ((1..7).map(|r| (r, 0)).collect::<Vec<_>>(), [(2, 4), (3, 4), (4, 4)], [(10, 0)]);
+    // The cursor is on the first line of a function, then in the `if`, and on no block's line.
+    assert_eq!(edges(&w), one);
+    w.typed("jj");
+    w.settle();
+    assert_eq!(edges(&w), inner);
+    // The mouse is in the other function, until something is typed.
+    let place = w.cell(0, 10, 6);
+    w.to(place);
+    w.settle();
+    assert_eq!(edges(&w), [&inner[..], &two[..]].concat());
+    w.h.snapshot("scopes");
+    w.typed("j");
+    w.settle();
+    assert_eq!(edges(&w), inner);
+    let place = w.cell(0, 8, 0);
+    w.to(place);
+    w.typed("5j");
+    w.settle();
+    assert_eq!(edges(&w), []);
+    // On the line numbers too.
+    let place = w.cell(0, 6, 0) - Vec2::new(3.0 * w.w().renderer.metrics().width, 0.0);
+    w.to(place);
+    w.settle();
+    assert_eq!(edges(&w), one);
+    // A split without the keyboard has none for its cursor.
+    w.typed("gg");
+    w.act(Act::SplitRight);
+    w.settle();
+    assert_eq!(edges(&w), []);
 }
 
 #[test]

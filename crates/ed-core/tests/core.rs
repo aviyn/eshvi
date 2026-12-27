@@ -768,3 +768,13 @@ fn what_is_selected_on_each_line() {
     core.keys("$");
     assert_eq!(of(&core), [(0, 1, 7), (1, 1, 4), (2, 0, 0), (3, 1, 9)]);
 }
+
+#[test]
+fn keys_that_mean_nothing_do_nothing() {
+    let mut core = Core::new();
+    let file = core.open("/a", "one\n    two\n", None, None);
+    core.keys("<M-[><F5><D-x><C-Left>j<M-d>d<F1>d");
+    assert_eq!(core.text(file), "one");
+    core.keys("A<S-CR>x<M-e>Y<S-BS><C-Up><Esc>");
+    assert_eq!(core.text(file), "one\nx");
+}

@@ -3,8 +3,9 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use ed_proto::{Edit, FileId, Pos, Room};
+use ed_proto::{Edit, FileId, Fold, Pos, Room};
 
+use crate::folds::{self, Closed};
 use crate::marks::moved;
 use crate::options::Indent;
 use crate::text::Text;
@@ -44,6 +45,10 @@ pub struct File {
     pub inserted: Option<Pos>,
     /// Where the cursor was when no split showed it any more.
     pub cursor: Pos,
+    /// And what was folded there.
+    pub closed: Closed,
+    /// What can be folded, as its grammar has it.
+    pub folds: Option<Vec<Fold>>,
     pub indent: Indent,
     /// The state being written, until the engine says how that went.
     pub writing: Option<u64>,
@@ -65,6 +70,8 @@ impl File {
             selected: None,
             inserted: None,
             cursor: Pos::default(),
+            closed: Closed::default(),
+            folds: None,
             indent,
             writing: None,
         }
@@ -152,6 +159,10 @@ impl File {
         }
         self.inserted.iter_mut().for_each(near);
         near(&mut self.cursor);
+        self.closed.edited(edit);
+        if let Some(known) = &mut self.folds {
+            *known = folds::moved(known, edit);
+        }
         lost
     }
 

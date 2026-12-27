@@ -2,12 +2,14 @@
 //! their numbers and in the theme's colors.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use ed_engine::{places, Cells};
-use ed_proto::{Change, Layout, Mode, Pos, Room, Severity, ViewFrame, SEARCH_CURRENT, SEARCH_MATCH, SELECTION};
+use ed_proto::{Change, Folding, Layout, Mode, Pos, Room, Scope, Severity, ViewFrame, SEARCH_CURRENT, SEARCH_MATCH, SELECTION};
 use grid::{CursorShape, Editor, Grid, HlId, LineCell, ModeInfo};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
+use ui::renderer::{CHEVRONS, GUIDE};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::theme::{Style, Theme, LAST_GROUP};
 
@@ -34,13 +36,21 @@ impl Inks {
 }
 
 /// The columns before the text: one at the very edge for what is different from what git has,
-/// one for what is wrong in a line, the line numbers if `view` shows them, and an empty one.
+/// one for what is wrong in a line, the line numbers if `view` shows them, an empty one, one for
+/// the arrow of a line that others belong to, and another empty one.
+/// All but the last have a background of their own (`shade`).
 pub fn gutter(view: &ViewFrame) -> usize {
     MARKS + if view.number || view.relative_number { (view.line_count.max(1).ilog10() as usize + 1).max(3) } else { 0 }
 }
 
 /// The columns of the gutter without the numbers.
-const MARKS: usize = 3;
+const MARKS: usize = 5;
+
+/// How many of the columns before the text have the gutter's background. (A split that is too
+/// narrow has none.)
+pub fn shade(gutter: usize) -> usize {
+    if gutter < MARKS { 0 } else { gutter - 1 }
+}
 
 /// Columns at the right that no text is in: the cursor after a full row's last character is
 /// there.
@@ -57,6 +67,31 @@ pub struct Shown {
     pub rows: Vec<(u32, u32)>,
     /// Where the cursor is on the grid, if it is.
     pub cursor: Option<(usize, usize)>,
+    pub folds: Vec<FoldAt>,
+}
+
+/// Where a line that others belong to can be clicked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FoldAt {
+    pub line: u32,
+    /// The row that has its arrow.
+    row: usize,
+    /// The dots for what is hidden: their row and columns.
+    dots: Option<(usize, Range<usize>)>,
+}
+
+/// What shows only while the mouse or the cursor is there.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Lit {
+    /// The arrows of lines that others belong to and that aren't folded.
+    pub arrows: bool,
+    /// The blocks that have a line at their edge.
+    pub scopes: Vec<Scope>,
+}
+
+/// The innermost block that `line` is in.
+pub fn scope_at(view: &ViewFrame, line: u32) -> Option<Scope> {
+    view.scopes.iter().rev().find(|s| (s.first..=s.last).contains(&line)).copied()
 }
 
 fn room(view: &ViewFrame, columns: usize) -> Room {
@@ -64,7 +99,8 @@ fn room(view: &ViewFrame, columns: usize) -> Room {
 }
 
 /// Put what `view` shows on the grid `id` of this size.
-pub fn fill(editor: &mut Editor, inks: &mut Inks, theme: &Theme, view: &ViewFrame, id: u64, cols: usize, rows: usize) -> Shown {
+#[allow(clippy::too_many_arguments)]
+pub fn fill(editor: &mut Editor, inks: &mut Inks, theme: &Theme, view: &ViewFrame, lit: &Lit, id: u64, cols: usize, rows: usize) -> Shown {
     let gutter = gutter(view).min(cols.saturating_sub(1));
     let columns = cols.saturating_sub(gutter + SPARE).max(1);
     let mut shown = Shown { gutter, columns, ..Shown::default() };
@@ -86,12 +122,19 @@ pub fn fill(editor: &mut Editor, inks: &mut Inks, theme: &Theme, view: &ViewFram
         add(&mut out, 0);
         if skip == 0 {
             number(&mut out[first], view, line.number, cursor, gutter, theme);
+            if let Some(fold) = line.fold.as_ref().filter(|_| gutter >= MARKS) {
+                shown.folds.push(FoldAt { line: line.number, row: first, dots: None });
+                let open = *fold == Folding::Open;
+                if lit.arrows || !open {
+                    out[first][gutter - 2] = Cell { text: CHEVRONS[usize::from(open)].into(), style: Style { fg: theme.ui("line_number").fg, ..Style::default() } };
+                }
+            }
             if let Some(problem) = line.problem.filter(|_| gutter >= MARKS) {
                 out[first][1] = Cell { text: "●".into(), style: sign(theme, problem) };
             }
         }
         let left = if view.wrap { 0 } else { view.left };
-        let mut cells = 0;
+        let (mut cells, mut end) = (0, 0);
         let mut spans = Marks::new(line.spans.iter().map(|s| (s.start, s.end, name(theme, &s.name))).collect());
         let texts = line.text.graphemes(true).map(Some).chain([None]);
         for ((at, row, x), text) in places(&line.text, room(view, columns)).zip(texts) {
@@ -112,6 +155,9 @@ pub fn fill(editor: &mut Editor, inks: &mut Inks, theme: &Theme, view: &ViewFram
             if here.is_some_and(|c| c.byte as usize == at) && x >= left && (x - left) as usize <= columns {
                 shown.cursor = Some((first + row as usize, (gutter + (x - left) as usize).min(cols - 1)));
             }
+            if text.is_none() {
+                end = gutter + x.saturating_sub(left) as usize;
+            }
             let style = spans.at(at as u32);
             if text.is_none() && style == Style::default() {
                 continue;
@@ -129,6 +175,19 @@ pub fn fill(editor: &mut Editor, inks: &mut Inks, theme: &Theme, view: &ViewFram
                 out[first + row as usize][col] = Cell { text, style };
             }
         }
+        if skip == 0 {
+            for scope in lit.scopes.iter().filter(|s| s.first < line.number && line.number <= s.last) {
+                put_guide(&mut out[first], theme, view, &line.text, scope.column, gutter, columns);
+            }
+        }
+        // (Not where the line goes on below the split.)
+        if let Some(Folding::Closed(tail)) = line.fold.as_ref().filter(|_| end > 0) {
+            let row = out.len() - 1;
+            let dots = put_dots(&mut out[row], theme, tail, gutter, end);
+            if let Some(at) = shown.folds.last_mut().filter(|f| f.line == line.number) {
+                at.dots = Some((row, dots));
+            }
+        }
         if let Some(change) = line.change.filter(|_| gutter >= MARKS) {
             // (Lines that aren't there any more were at one edge of this one.)
             let (rows, mark) = match change {
@@ -143,6 +202,43 @@ pub fn fill(editor: &mut Editor, inks: &mut Inks, theme: &Theme, view: &ViewFram
     write(editor, inks, id, cols, &out);
     shown
 }
+
+/// The line at a block's edge, in a row of the block: before its text, or where it has none.
+fn put_guide(row: &mut [Cell], theme: &Theme, view: &ViewFrame, text: &str, column: u32, gutter: usize, columns: usize) {
+    let blanks = text.chars().take_while(|c| matches!(c, ' ' | '\t'));
+    let tab = view.tab.max(1);
+    let indent = blanks.fold(0, |n, c| if c == '\t' { n + tab - n % tab } else { n + 1 });
+    if indent <= column && !text.trim().is_empty() {
+        return;
+    }
+    let left = if view.wrap { 0 } else { view.left };
+    let Some(col) = column.checked_sub(left).map(|c| c as usize).filter(|c| *c < columns) else { return };
+    if let Some(cell) = row.get_mut(gutter + col) {
+        *cell = Cell { text: GUIDE.into(), style: Style { fg: theme.guide().fg, ..cell.style } };
+    }
+}
+
+/// Dots for hidden lines after the text that ends before column `end`, and what ends them. The
+/// columns that they are in.
+fn put_dots(row: &mut [Cell], theme: &Theme, tail: &str, gutter: usize, end: usize) -> Range<usize> {
+    let mut cells: Vec<Cell> = [" ", "⋯", " "].map(|t| Cell { text: t.into(), style: theme.fold() }).into();
+    let style = theme.syntax(if tail.starts_with(|c: char| c.is_alphabetic()) { "keyword" } else { "punctuation" }).unwrap_or_default();
+    let tail: Vec<Cell> = tail.chars().filter(|c| c.width() == Some(1)).take(TAIL).map(|c| Cell { text: c.to_string(), style }).collect();
+    // (Only with room for all of it.)
+    if !tail.is_empty() && end + 1 + cells.len() + 1 + tail.len() <= row.len() {
+        cells.push(Cell::default());
+        cells.extend(tail);
+    }
+    // With no room for the dots either, they are on top of the text's end.
+    cells.truncate(row.len() - gutter);
+    let from = (end + 1).min(row.len() - cells.len());
+    let to = from + cells.len();
+    row[from..to].clone_from_slice(&cells);
+    from..to.min(from + 3)
+}
+
+/// As much is shown of what ends a fold.
+const TAIL: usize = 24;
 
 #[derive(Clone, PartialEq)]
 struct Cell {
@@ -214,12 +310,16 @@ fn number(row: &mut [Cell], view: &ViewFrame, line: u32, cursor: Option<Pos>, gu
         return;
     }
     let current = cursor.is_some_and(|c| c.line == line);
-    let away = cursor.map_or(0, |c| c.line.abs_diff(line));
+    // (Hidden lines don't count, as they don't for `j`.)
+    let place = |line: u32| view.lines.binary_search_by_key(&line, |l| l.number).ok();
+    let away = cursor.map_or(0, |c| match (place(c.line), place(line)) {
+        (Some(a), Some(b)) => a.abs_diff(b) as u32,
+        _ => c.line.abs_diff(line),
+    });
     let n = if view.relative_number && !(current && view.number) { away } else { line + 1 };
     let style = theme.ui(if current { "line_number.current" } else { "line_number" });
     let text = n.to_string();
-    // (A column between them and the text.)
-    let end = gutter.saturating_sub(1);
+    let end = gutter.saturating_sub(3);
     for (i, c) in text.chars().enumerate() {
         if let Some(cell) = (end + i).checked_sub(text.len()).and_then(|col| row.get_mut(col)) {
             *cell = Cell { text: c.to_string(), style };
@@ -257,6 +357,13 @@ pub fn pos_at(view: &ViewFrame, shown: &Shown, row: usize, col: f32) -> Pos {
         if last && x >= end { line.text.len() as u32 } else { byte }
     };
     Pos::new(number, past(byte))
+}
+
+/// The line whose fold a click on this cell is for.
+pub fn fold_at(shown: &Shown, row: usize, col: usize) -> Option<u32> {
+    let arrow = shown.gutter.saturating_sub(2)..shown.gutter;
+    let on = |f: &&FoldAt| (f.row == row && arrow.contains(&col)) || f.dots.as_ref().is_some_and(|(r, cols)| *r == row && cols.contains(&col));
+    shown.folds.iter().find(on).map(|f| f.line)
 }
 
 /// The row and column of the grid that show `pos`, if any do.
@@ -307,7 +414,7 @@ mod tests {
     use super::*;
 
     fn view(lines: &[&str]) -> ViewFrame {
-        let lines: Vec<StyledLine> = lines.iter().enumerate().map(|(i, l)| StyledLine { number: i as u32, text: (*l).into(), spans: vec![], problem: None, change: None }).collect();
+        let lines: Vec<StyledLine> = lines.iter().enumerate().map(|(i, l)| StyledLine { number: i as u32, text: (*l).into(), spans: vec![], problem: None, change: None, fold: None }).collect();
         ViewFrame {
             view: ViewId(1),
             file: FileId(1),
@@ -322,6 +429,7 @@ mod tests {
             number: false,
             relative_number: false,
             cursors: vec![Cursor::default()],
+            scopes: vec![],
             within: vec![],
             lines,
         }
@@ -330,25 +438,25 @@ mod tests {
     /// The rows of a grid of this size, and what is where.
     fn filled(view: &ViewFrame, cols: usize, rows: usize) -> (Vec<String>, Shown, Editor) {
         let mut editor = Editor::new();
-        let shown = fill(&mut editor, &mut Inks::new(), &Theme::own(), view, 7, cols, rows);
+        let shown = fill(&mut editor, &mut Inks::new(), &Theme::own(), view, &Lit::default(), 7, cols, rows);
         (editor.grid_text(7).iter().map(|r| r.trim_end().to_owned()).collect(), shown, editor)
     }
 
     #[test]
     fn long_lines_wrap_as_in_the_engine() {
-        // (Three columns before the text, and one after it.)
+        // (Five columns before the text, and one after it.)
         let mut v = view(&["abcdefgh", "a\tb", "日本語"]);
-        let (text, shown, _) = filled(&v, 8, 7);
-        assert_eq!(text, ["   abcd", "   efgh", "   a", "   b", "   日本", "   語", ""]);
+        let (text, shown, _) = filled(&v, 10, 7);
+        assert_eq!(text, ["     abcd", "     efgh", "     a", "     b", "     日本", "     語", ""]);
         assert_eq!(shown.rows, [(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1)]);
-        assert_eq!((shown.gutter, shown.columns), (3, 4));
+        assert_eq!((shown.gutter, shown.columns), (5, 4));
         // After a row that is full.
         v.cursors[0].pos = Pos::new(0, 8);
-        assert_eq!(filled(&v, 8, 7).1.cursor, Some((1, 7)));
+        assert_eq!(filled(&v, 10, 7).1.cursor, Some((1, 9)));
         // A top line that begins further up.
         v.skipped_rows = 1;
-        let (text, shown, _) = filled(&v, 8, 2);
-        assert_eq!((&text[..], &shown.rows[..]), (&["   efgh".to_owned(), "   a".to_owned()][..], &[(0, 1), (1, 0)][..]));
+        let (text, shown, _) = filled(&v, 10, 2);
+        assert_eq!((&text[..], &shown.rows[..]), (&["     efgh".to_owned(), "     a".to_owned()][..], &[(0, 1), (1, 0)][..]));
     }
 
     #[test]
@@ -356,10 +464,10 @@ mod tests {
         let mut v = view(&["abcdefgh", "日本語", ""]);
         (v.wrap, v.left) = (false, 3);
         v.cursors[0].pos = Pos::new(0, 4);
-        let (text, shown, _) = filled(&v, 8, 3);
-        assert_eq!(text, ["   defgh", "    語", ""]);
-        assert_eq!(shown.cursor, Some((0, 4)));
-        assert_eq!(pos_at(&v, &shown, 0, 4.0), Pos::new(0, 4));
+        let (text, shown, _) = filled(&v, 10, 3);
+        assert_eq!(text, ["     defgh", "      語", ""]);
+        assert_eq!(shown.cursor, Some((0, 6)));
+        assert_eq!(pos_at(&v, &shown, 0, 6.0), Pos::new(0, 4));
     }
 
     #[test]
@@ -367,20 +475,66 @@ mod tests {
         let mut v = view(&["a", "b", "c"]);
         v.number = true;
         v.cursors[0].pos.line = 1;
-        assert_eq!(filled(&v, 10, 3).0, ["    1 a", "    2 b", "    3 c"]);
+        assert_eq!(filled(&v, 11, 3).0, ["    1   a", "    2   b", "    3   c"]);
         v.relative_number = true;
-        assert_eq!(filled(&v, 10, 3).0, ["    1 a", "    2 b", "    1 c"]);
+        assert_eq!(filled(&v, 11, 3).0, ["    1   a", "    2   b", "    1   c"]);
         v.number = false;
-        assert_eq!(filled(&v, 10, 3).0, ["    1 a", "    0 b", "    1 c"]);
+        assert_eq!(filled(&v, 11, 3).0, ["    1   a", "    0   b", "    1   c"]);
         v.line_count = 12345;
-        assert_eq!(gutter(&v), 8);
+        assert_eq!((gutter(&v), shade(10), shade(5), shade(4)), (10, 9, 4, 0));
+    }
+
+    #[test]
+    fn folds() {
+        let mut v = view(&["fn a() {", "x", "y", "abcdefghij"]);
+        v.number = true;
+        v.lines[0].fold = Some(Folding::Closed("}".into()));
+        v.lines[2].fold = Some(Folding::Open);
+        v.lines[3].fold = Some(Folding::Closed("end".into()));
+        v.lines.remove(1);
+        v.cursors[0].pos.line = 2;
+        v.relative_number = true;
+        let (text, shown, _) = filled(&v, 23, 5);
+        let closed = CHEVRONS[0];
+        assert_eq!(text, [format!("    1 {closed} fn a() {{  ⋯  }}"), "    3   y".into(), format!("    1 {closed} abcdefghij  ⋯"), "".into(), "".into()]);
+        for ((row, col), line) in [((0, 6), Some(0)), ((0, 7), Some(0)), ((0, 5), None), ((0, 8), None), ((0, 17), Some(0)), ((0, 19), Some(0)), ((0, 20), None), ((1, 6), Some(2)), ((2, 20), Some(3)), ((3, 6), None)] {
+            assert_eq!(fold_at(&shown, row, col), line, "{row} {col}");
+        }
+        // The other arrows are there while the mouse is on the numbers.
+        let mut editor = Editor::new();
+        fill(&mut editor, &mut Inks::new(), &Theme::own(), &v, &Lit { arrows: true, ..Lit::default() }, 7, 23, 5);
+        assert_eq!(editor.grid_text(7)[1].trim_end(), format!("    3 {} y", CHEVRONS[1]));
+        // With no room after the text, the dots are on top of its end.
+        assert_eq!(filled(&v, 19, 5).0[0], format!("    1 {closed} fn a() {{ ⋯"));
+        assert_eq!(filled(&v, 15, 5).0[..2], [format!("    1 {closed} fn a()"), "         {  ⋯".into()]);
+        assert_eq!(filled(&v, 3, 40).0.len(), 40);
+    }
+
+    #[test]
+    fn a_line_at_the_edge_of_a_block() {
+        let mut v = view(&["  if a {", "    b", "", "\tc\td", " # e  f", "  }"]);
+        v.scopes = vec![Scope { first: 0, last: 5, column: 2 }, Scope { first: 1, last: 2, column: 4 }];
+        assert_eq!([0, 2, 3, 6].map(|l| scope_at(&v, l).map(|s| s.first)), [Some(0), Some(1), Some(0), None]);
+        let rows = |v: &ViewFrame| {
+            let mut editor = Editor::new();
+            let lit = Lit { scopes: vec![v.scopes[0]], ..Lit::default() };
+            fill(&mut editor, &mut Inks::new(), &Theme::own(), v, &lit, 7, 20, 6);
+            (0..6).map(|r| editor.grid_text(7)[r].replace(GUIDE, "|").trim_end().to_owned()).collect::<Vec<_>>()
+        };
+        // Not over text, and not on the lines that begin and end it.
+        assert_eq!(rows(&v), ["       if a {", "       | b", "       |", "       | c   d", "      # e  f", "       }"]);
+        // Moved sideways: it is still at the block's edge, or out of the split.
+        (v.wrap, v.left) = (false, 1);
+        assert_eq!(rows(&v)[1..4], ["      | b", "      |", "      | c   d"]);
+        v.left = 3;
+        assert_eq!(rows(&v)[1..4], ["      b", "", "      c   d"]);
     }
 
     #[test]
     fn a_place_in_the_text_for_every_cell() {
         let v = view(&["abcdefgh", "", "xy"]);
-        let shown = filled(&v, 8, 9).1;
-        for ((row, col), pos) in [((0, 3.4), (0, 0)), ((0, 6.0), (0, 3)), ((0, 7.9), (0, 3)), ((1, 0.0), (0, 4)), ((1, 7.5), (0, 8)), ((2, 5.0), (1, 0)), ((3, 4.0), (2, 1)), ((3, 5.0), (2, 2)), ((7, 1.0), (2, 2))] {
+        let shown = filled(&v, 10, 9).1;
+        for ((row, col), pos) in [((0, 5.4), (0, 0)), ((0, 8.0), (0, 3)), ((0, 9.9), (0, 3)), ((1, 0.0), (0, 4)), ((1, 9.5), (0, 8)), ((2, 7.0), (1, 0)), ((3, 6.0), (2, 1)), ((3, 7.0), (2, 2)), ((7, 1.0), (2, 2))] {
             assert_eq!(pos_at(&v, &shown, row, col), Pos::new(pos.0, pos.1), "{row} {col}");
         }
     }
@@ -391,14 +545,14 @@ mod tests {
         let span = |start, end, name: &str| Span { start, end, name: name.into() };
         v.lines[0].spans = vec![span(0, 2, "keyword"), span(1, 5, SELECTION)];
         v.lines[1].spans = vec![span(0, 1, SELECTION)];
-        let (_, _, editor) = filled(&v, 11, 2);
+        let (_, _, editor) = filled(&v, 13, 2);
         let look = |row: usize, col: usize| {
             let attr = editor.hl_attr(editor.grids[&7].cell(row, col).unwrap().hl_id);
             (attr.foreground, attr.background)
         };
         let (keyword, selection) = (Some(0x9d79d6), Some(0x2b3b51));
-        assert_eq!([3, 4, 5, 7, 8].map(|c| look(0, c)), [(keyword, None), (keyword, selection), (None, selection), (None, selection), (None, None)]);
-        assert_eq!([look(1, 3), look(1, 4)], [(None, selection), (None, None)]);
+        assert_eq!([5, 6, 7, 9, 10].map(|c| look(0, c)), [(keyword, None), (keyword, selection), (None, selection), (None, selection), (None, None)]);
+        assert_eq!([look(1, 5), look(1, 6)], [(None, selection), (None, None)]);
     }
 
     #[test]
@@ -407,14 +561,14 @@ mod tests {
         v.number = true;
         v.lines[0].problem = Some(Severity::Warning);
         v.lines[0].spans = [(4, 5, "diagnostic.warning"), (0, 3, ed_proto::UNUSED)].map(|(start, end, name)| Span { start, end, name: name.into() }).to_vec();
-        let (text, _, editor) = filled(&v, 14, 2);
-        assert_eq!(text, [" ●  1 let x", "    2 ok"]);
+        let (text, _, editor) = filled(&v, 15, 2);
+        assert_eq!(text, [" ●  1   let x", "    2   ok"]);
         let look = |col: usize| editor.hl_attr(editor.grids[&7].cell(0, col).unwrap().hl_id).clone();
         assert_eq!((look(1).foreground, look(1).underline), (Some(0xdbc074), grid::Underline::None));
-        assert_eq!((look(10).special, look(10).underline, look(10).foreground), (Some(0xdbc074), grid::Underline::Curl, None));
-        assert_eq!((look(6).foreground, look(6).underline), (Some(0x738091), grid::Underline::None));
+        assert_eq!((look(12).special, look(12).underline, look(12).foreground), (Some(0xdbc074), grid::Underline::Curl, None));
+        assert_eq!((look(8).foreground, look(8).underline), (Some(0x738091), grid::Underline::None));
         v.number = false;
-        assert_eq!(filled(&v, 14, 2).0, [" ● let x", "   ok"]);
+        assert_eq!(filled(&v, 15, 2).0, [" ●   let x", "     ok"]);
     }
 
     #[test]
@@ -424,13 +578,13 @@ mod tests {
         let changes = [Some(Change::Modified), Some(Change::Added), None, Some(Change::RemovedBelow)];
         v.lines.iter_mut().zip(changes).for_each(|(l, c)| l.change = c);
         v.lines[1].problem = Some(Severity::Error);
-        let (text, _, editor) = filled(&v, 11, 5);
-        assert_eq!(text, ["▎   1 abcd", "▎     efgh", "▎●  2 b", "    3 c", "▁   4 d"]);
+        let (text, _, editor) = filled(&v, 13, 5);
+        assert_eq!(text, ["▎   1   abcd", "▎       efgh", "▎●  2   b", "    3   c", "▁   4   d"]);
         let color = |row: usize, col: usize| editor.hl_attr(editor.grids[&7].cell(row, col).unwrap().hl_id).foreground;
         assert_eq!([color(0, 0), color(1, 0), color(2, 0), color(4, 0)], [Some(0x719cd6), Some(0x719cd6), Some(0x81b29a), Some(0xc94f6d)]);
         v.lines[0].change = Some(Change::RemovedAbove);
         v.number = false;
-        assert_eq!(filled(&v, 8, 5).0, ["▔  abcd", "   efgh", "▎● b", "   c", "▁  d"]);
+        assert_eq!(filled(&v, 10, 5).0, ["▔    abcd", "     efgh", "▎●   b", "     c", "▁    d"]);
         // There is no room for them.
         assert_eq!(filled(&v, 3, 5).0[0], "  a");
     }
@@ -438,36 +592,36 @@ mod tests {
     #[test]
     fn a_cell_for_every_place_that_shows() {
         let mut v = view(&["abcdefgh", "a\tb"]);
-        let shown = filled(&v, 8, 3).1;
-        for ((line, byte), cell) in [((0, 0), Some((0, 3))), ((0, 5), Some((1, 4))), ((0, 8), Some((1, 7))), ((1, 1), Some((2, 4))), ((1, 2), None), ((2, 0), None)] {
+        let shown = filled(&v, 10, 3).1;
+        for ((line, byte), cell) in [((0, 0), Some((0, 5))), ((0, 5), Some((1, 6))), ((0, 8), Some((1, 9))), ((1, 1), Some((2, 6))), ((1, 2), None), ((2, 0), None)] {
             assert_eq!(cell_of(&v, &shown, Pos::new(line, byte)), cell, "{line} {byte}");
         }
         (v.wrap, v.left) = (false, 3);
-        let shown = filled(&v, 8, 3).1;
-        assert_eq!([2, 3, 5, 8].map(|b| cell_of(&v, &shown, Pos::new(0, b))), [None, Some((0, 3)), Some((0, 5)), None]);
+        let shown = filled(&v, 10, 3).1;
+        assert_eq!([2, 3, 5, 8].map(|b| cell_of(&v, &shown, Pos::new(0, b))), [None, Some((0, 5)), Some((0, 7)), None]);
     }
 
     #[test]
     fn rows_that_stay_the_same_are_left_alone() {
         let (mut editor, mut inks, theme) = (Editor::new(), Inks::new(), Theme::own());
         let mut v = view(&["one", "two"]);
-        let a = fill(&mut editor, &mut inks, &theme, &v, 7, 9, 2);
+        let a = fill(&mut editor, &mut inks, &theme, &v, &Lit::default(), 7, 10, 2);
         let versions = |e: &Editor| [0, 1].map(|r| e.grids[&7].row_version(r));
         let before = versions(&editor);
         v.lines[1].text = "2".into();
-        let b = fill(&mut editor, &mut inks, &theme, &v, 7, 9, 2);
+        let b = fill(&mut editor, &mut inks, &theme, &v, &Lit::default(), 7, 10, 2);
         let after = versions(&editor);
         assert!(before[0] == after[0] && before[1] != after[1]);
         assert_eq!(moved(&a, &b), 0);
         // One line further down.
         v.lines.remove(0);
         v.top_line = 1;
-        let c = fill(&mut editor, &mut inks, &theme, &v, 7, 9, 2);
+        let c = fill(&mut editor, &mut inks, &theme, &v, &Lit::default(), 7, 10, 2);
         assert_eq!((moved(&b, &c), moved(&c, &b)), (1, -1));
     }
 
     #[test]
     fn control_characters_have_a_sign() {
-        assert_eq!(filled(&view(&["a\x1b\r\x7f"]), 9, 1).0, ["   a␛␍␡"]);
+        assert_eq!(filled(&view(&["a\x1b\r\x7f"]), 10, 1).0, ["     a␛␍␡"]);
     }
 }

@@ -8,6 +8,7 @@ cursor = { fg = "#f6f2ee", bg = "#3d2b5a" }
 selection = "#d3c7bb"
 "search.match" = { bg = "#a4c1c2" }
 "search.current" = { fg = "#f6f2ee", bg = "#955f61" }
+gutter = "#ebe5df"
 "line_number" = "#8b7f8a"
 "line_number.current" = "#ac5402"
 popup = { fg = "#3d2b5a", bg = "#e4dcd4" }

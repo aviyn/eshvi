@@ -207,7 +207,7 @@ impl State {
             self.events.push(Event::CommandLine(line));
         }
         self.show_help();
-        self.colors.look(&self.core);
+        self.colors.look(&mut self.core);
         self.changes.look(&self.core);
         let frame = frame::frame(&self.core, &self.colors, &self.changes, &self.help);
         if self.frame.as_ref() != Some(&frame) {
@@ -252,6 +252,9 @@ impl State {
             self.kinds.insert(file, Kind { path, generation, language: language.as_deref().map(Arc::from), indent });
             let comment = language.as_deref().and_then(|l| self.languages.comment(l));
             self.lua.set_language(file, language.as_deref().map(|l| (l.to_owned(), comment)));
+            if new {
+                self.core.set_folds(file, None);
+            }
             self.colors.set_language(file, language);
         }
     }
@@ -293,6 +296,7 @@ impl State {
             Command::Do(what) => self.act(what),
             Command::Pointer { view, pos, press } => self.core.pointer(view, pos, press),
             Command::Scroll { view, lines, columns } => self.core.scroll(view, lines, columns),
+            Command::ToggleFold { view, line } => self.core.toggle_fold(view, line as usize),
             Command::ScrollTo { view, line } => self.core.scroll_to(view, line as usize),
             Command::ViewSize { view, rows, columns } => self.core.resize(view, rows, columns),
             Command::Open { path, at, beside } => {
@@ -436,6 +440,15 @@ impl State {
             }
             Do::SplitRight => self.core.split_view(view, Side::Right),
             Do::SplitDown => self.core.split_view(view, Side::Down),
+            Do::Fold | Do::Unfold | Do::FoldAll | Do::UnfoldAll => {
+                self.back_to_normal();
+                self.core.keys(match what {
+                    Do::Fold => "zc",
+                    Do::Unfold => "zo",
+                    Do::FoldAll => "zM",
+                    _ => "zR",
+                });
+            }
             Do::Definition => self.asked(Ask::Definition, view, file, self.cursor()),
             Do::References => self.asked(Ask::References, view, file, self.cursor()),
             Do::NextProblem => self.asked(Ask::NextDiagnostic, view, file, self.cursor()),

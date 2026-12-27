@@ -119,6 +119,7 @@ impl Window {
         }
         self.send_keys(&mut keys);
         if typed {
+            self.pointing = false;
             // (Lists and the like stay until a key.)
             self.messages.on_input(&mut self.editor);
         }

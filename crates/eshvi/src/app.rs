@@ -40,7 +40,7 @@ use crate::menu::{Act, ItemState, MenuBar};
 use crate::preview::Previews;
 use crate::setup::{News, Setup};
 use crate::splits::Splits;
-use crate::text::{self, Inks, Shown};
+use crate::text::{self, Inks, Lit, Shown};
 use crate::theme::{Colors, Theme};
 use crate::Opening;
 
@@ -105,6 +105,11 @@ pub struct Window {
     inks: Inks,
     /// The grids are to be filled again.
     stale: bool,
+    /// The split whose line numbers the mouse is on.
+    on_gutter: Option<ViewId>,
+    /// The line that the mouse is on, from when it moves until something is typed.
+    pointed: Option<(ViewId, u32)>,
+    pointing: bool,
     splits: Splits,
     /// Where the splits are.
     room: Rect,
@@ -154,6 +159,7 @@ pub struct Window {
 struct OnGrid {
     file: FileId,
     size: (usize, usize),
+    lit: Lit,
     shown: Shown,
 }
 
@@ -212,6 +218,9 @@ impl Window {
             editor,
             inks: Inks::new(),
             stale: true,
+            on_gutter: None,
+            pointed: None,
+            pointing: false,
             splits: Splits::default(),
             room: Rect::ZERO,
             shown: HashMap::new(),
@@ -524,6 +533,10 @@ impl Window {
             Act::PreviousProblem => self.send(doing(Do::PreviousProblem)),
             Act::NextTab => self.send(doing(Do::NextTab)),
             Act::PreviousTab => self.send(doing(Do::PreviousTab)),
+            Act::Fold => self.send(doing(Do::Fold)),
+            Act::Unfold => self.send(doing(Do::Unfold)),
+            Act::FoldAll => self.send(doing(Do::FoldAll)),
+            Act::UnfoldAll => self.send(doing(Do::UnfoldAll)),
             Act::SplitRight => self.send(doing(Do::SplitRight)),
             Act::SplitDown => self.send(doing(Do::SplitDown)),
             Act::EqualSplits => self.send(Command::BalanceSplits(None)),

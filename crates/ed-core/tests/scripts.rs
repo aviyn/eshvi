@@ -139,6 +139,11 @@ fn mine() -> (Rc<Mine>, Vec<Bound>) {
             core.put(pos(0, 0)..pos(0, 0), "# saved\n");
             Ok(None)
         }),
+        // 10: a key with Option goes to the second line.
+        Box::new(|core, _| {
+            core.place_cursor(pos(1, 4));
+            Ok(None)
+        }),
     ];
     let bind = |what, modes: &str, notation: &str, id| Bound { what, modes: modes.into(), keys: keys(notation), id };
     let bound = vec![
@@ -150,6 +155,7 @@ fn mine() -> (Rc<Mine>, Vec<Bound>) {
         bind(Kind::Object, "", "iz", 4),
         bind(Kind::Object, "", "aq", 5),
         bind(Kind::Function, "n", "gl", 6),
+        bind(Kind::Function, "n", "<M-p>", 10),
     ];
     let commands: Vec<(&'static str, Lines, Function)> = vec![
         ("Upper", Lines::All, Box::new(|core, call| {
@@ -203,6 +209,37 @@ fn typed(text: &str, keys: &str) -> (String, (u32, u32)) {
 }
 
 // Operators.
+
+#[test]
+fn hidden_lines_are_a_plugins_too() {
+    // (The first three lines are a fold, and the fifth and sixth.)
+    let lines = "a:\n    b\n    c\nd\ne:\n    f\ng\n";
+    for (keys, upper) in [
+        ("zMgzz", "ABC"),
+        ("zM2gzz", "ABCD"),
+        ("zMgzj", "ABCD"),
+        ("zMjgzk", "ABCD"),
+        ("zMVgz", "ABC"),
+        ("zMVjgz", "ABCD"),
+        // As many that show.
+        ("zMgzzjj.", "ABCEF"),
+        ("zMgzzu", ""),
+        ("zM:1Upper<CR>", "ABC"),
+        ("zMjgzw", "D"),
+        // An operator of Eshvi's own after one of those.
+        ("zMgzzjjg~~.", "ABC"),
+    ] {
+        let expected: String = lines.chars().map(|c| if upper.contains(c.to_ascii_uppercase()) { c.to_ascii_uppercase() } else { c }).collect();
+        assert_eq!(typed(lines, keys).0, expected.trim_end(), "{keys}");
+    }
+    // Where one puts the cursor is shown, and its key can be any.
+    let (mut core, ..) = with(lines);
+    core.keys("zMG<M-p>");
+    assert_eq!((at(&core), core.shown(core.active())[0].clone()), ((1, 4), 0..5));
+    core.keys("d<M-p>d<M-q><F5>");
+    assert_eq!(said(&mut core), [""; 0]);
+    assert_eq!(core.text(core.here()), "a:\n    c\nd\ne:\n    f\ng");
+}
 
 #[test]
 fn an_operator_takes_any_motion() {

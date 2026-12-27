@@ -67,7 +67,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Options {
-        Options { indent: Indent::default(), look: Look::default(), ignorecase: false, smartcase: false, hlsearch: true, plugintimeout: 200 }
+        Options { indent: Indent::default(), look: Look::default(), ignorecase: false, smartcase: false, hlsearch: true, plugintimeout: 1000 }
     }
 }
 

@@ -46,6 +46,7 @@ impl Core {
                 self.put_cursor(at);
             }
         }
+        self.uncover();
         self.sync();
         self.reveal(self.active);
     }
@@ -112,7 +113,8 @@ impl Core {
     /// Move what `view` shows. The cursor stays on a line that shows.
     pub fn scroll(&mut self, id: ViewId, lines: i32, columns: i32) {
         let Some(view) = self.views.get(&id) else { return };
-        let top = (view.top as i64 + i64::from(lines)).max(0) as usize;
+        let last = self.get(view.file).map_or(0, |f| f.text.last_line());
+        let top = view.closed.away(view.top, lines.unsigned_abs() as usize, lines < 0, last);
         if columns != 0 && !view.look.wrap {
             let most = self.widest(id).saturating_sub(1);
             let view = self.views.get_mut(&id).expect("it was there");
@@ -134,7 +136,7 @@ impl Core {
     pub fn scroll_to(&mut self, id: ViewId, line: usize) {
         let Some(view) = self.views.get(&id) else { return };
         let Some(file) = self.get(view.file) else { return };
-        let top = line.min(file.text.last_line());
+        let top = view.closed.first(line.min(file.text.last_line()));
         let bottom = self.bottom(view, top);
         let view = self.views.get_mut(&id).expect("it was there");
         (view.top, view.skip) = (top, 0);
@@ -146,13 +148,13 @@ impl Core {
         }
     }
 
-    fn line_in(&self, id: ViewId) -> usize {
+    pub(crate) fn line_in(&self, id: ViewId) -> usize {
         let view = &self.views[&id];
         self.get(view.file).map_or(0, |f| f.text.line_of(view.cursor))
     }
 
     /// Put the cursor of `id` on `line`: in the column it was in, or in column `x`.
-    fn put_in_view(&mut self, id: ViewId, line: usize, x: Option<u32>) {
+    pub(crate) fn put_in_view(&mut self, id: ViewId, line: usize, x: Option<u32>) {
         // (Its file may be another than the active split's.)
         let active = std::mem::replace(&mut self.active, id);
         self.keys.column = x.map_or_else(|| self.column(), |x| x as f32);
