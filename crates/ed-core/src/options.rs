@@ -61,11 +61,13 @@ pub struct Options {
     pub ignorecase: bool,
     pub smartcase: bool,
     pub hlsearch: bool,
+    /// How long a plugin may run, in milliseconds.
+    pub plugintimeout: u32,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { indent: Indent::default(), look: Look::default(), ignorecase: false, smartcase: false, hlsearch: true }
+        Options { indent: Indent::default(), look: Look::default(), ignorecase: false, smartcase: false, hlsearch: true, plugintimeout: 200 }
     }
 }
 
@@ -79,6 +81,7 @@ const NAMES: &[(&str, &str)] = &[
     ("ignorecase", "ic"),
     ("smartcase", "scs"),
     ("hlsearch", "hls"),
+    ("plugintimeout", "pto"),
 ];
 
 enum Value<'a> {
@@ -97,6 +100,7 @@ impl Options {
             "expandtab" => Value::Flag(&mut self.indent.expandtab),
             "ignorecase" => Value::Flag(&mut self.ignorecase),
             "smartcase" => Value::Flag(&mut self.smartcase),
+            "plugintimeout" => Value::Number(&mut self.plugintimeout),
             _ => Value::Flag(&mut self.hlsearch),
         }
     }
@@ -119,7 +123,9 @@ impl Options {
             (Value::Flag(flag), "") => *flag = !off,
             (Value::Number(number), _) if !off => {
                 let new = rest.strip_prefix(['=', ':']).and_then(|n| n.parse().ok()).ok_or_else(wrong)?;
-                if new > 100 || (new == 0 && name == "tabstop") {
+                // (A minute is long enough to think that Eshvi hangs.)
+                let most = if name == "plugintimeout" { 60_000 } else { 100 };
+                if new > most || (new == 0 && matches!(name, "tabstop" | "plugintimeout")) {
                     return Err(wrong());
                 }
                 *number = new;
@@ -144,6 +150,8 @@ mod tests {
         assert_eq!(options.look, Look { number: false, relativenumber: false, wrap: false });
         assert_eq!(options.set("ts?"), Ok(Some("tabstop=4".into())));
         assert_eq!(options.set("wrap?"), Ok(Some("nowrap".into())));
+        assert_eq!((options.set("plugintimeout=5000"), options.plugintimeout), (Ok(None), 5000));
+        assert!(options.set("pto=0").is_err() && options.set("pto=100000").is_err());
         for arg in ["spell", "ts=0", "ts=x", "nots", "wrap=1", "=", ""] {
             assert!(options.set(arg).is_err(), "{arg}");
         }

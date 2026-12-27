@@ -247,3 +247,30 @@ one two|:s/two/\u&/<CR>
 a/b/c|:s#/#-#g<CR>
 one two\nthree|:s/one/X/<CR>j:s/three/one/<CR>u
 one two three\nfour|w<C-v>j$d
+a b c\na b c\na b c|qa:s/b/x/<CR>jq@a
+a b c\na b c\na b c|qa:s/z/x/<BS><BS><BS><BS>b/yy/<CR>jq2@a
+foo bar\nbar foo\nfoo foo|qa/foo<CR>xq@a
+foo bar\nbar foo\nfoo foo|qad/foo<CR>q@a
+foo bar\nbar foo\nfoo foo|qa?bar<CR>rXq@a
+one two three\nfour five|qaciwab<BS>cd<Esc>wq@a@@
+one two three\nfour five|qacwab cd<C-w>x<Esc>wq2@a
+one two three\nfour five|qaviwdwq@a
+one two three\nfour five|qaviwcx<Esc>wq@a
+one two three\nfour five|qavawq@ad
+one two\nthree four\nfive six|qaA,<CR>- <Esc>jq@a
+one two\nthree four\nfive six|qaA<BS><BS>x<Esc>jq2@a
+one two\nthree four\nfive six|qaA<Left>x<Esc>jq2@a
+one two\nthree four\nfive six|qa3<Esc>xd<Esc>jq2@a
+one two\nthree four\nfive six|qadfzxjq2@a
+one two\nthree four\nfive six|qaV:s/e/E/g<CR>jq2@a
+one two\nthree four\nfive six|qa2:s/e/E/<CR>q
+one two\nthree four\nfive six|qayiwq"byiwqcA<C-r>b<Esc>jq2@c
+one two\nthree four\nfive six|qaxjqqb@a.q@bu
+one two\nthree four\nfive six|qaIx <Esc>jq2@auu
+a\nb\nc\nd\ne\nf|qaA!<Esc>jqqb@aA?<Esc>q@b2@b
+a\nb\nc\nd\ne\nf|qaA!<Esc>:+1<CR>q3@a
+a b c d e f g|qadwq2@au.
+x1\nx2\nx3\nx4|qa<C-a>jq2@a
+x1\nx2\nx3\nx4|qaRyy<BS>z<Esc>jq2@a
+x1\nx2\nx3\nx4|qa<C-v>jIab<Esc>jq@a
+x1\nx2\nx3\nx4|qaddpq@a

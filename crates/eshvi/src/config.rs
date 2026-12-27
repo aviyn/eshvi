@@ -92,6 +92,13 @@ pub const NEW: &str = r##"# Eshvi's looks. What is commented out is what there i
 # preview = "auto"              # or "beside", "under"
 "##;
 
+/// The plugins that come with Eshvi: the files' names, and what is in them.
+pub const PLUGINS: &[(&str, &str)] = &[
+    ("align.lua", include_str!("../plugins/align.lua")),
+    ("comment.lua", include_str!("../plugins/comment.lua")),
+    ("sort.lua", include_str!("../plugins/sort.lua")),
+];
+
 /// What a new `init.lua` says.
 pub const NEW_INIT: &str = r##"-- How Eshvi edits. (Its looks are in config.toml beside this file.)
 
@@ -100,6 +107,10 @@ pub const NEW_INIT: &str = r##"-- How Eshvi edits. (Its looks are in config.toml
 -- set.relativenumber = true
 
 -- keymap("n", "<Space>ff", ":PickFiles")
+
+-- Plugins are Lua files in the folder plugins beside this one. Three come with Eshvi: sort,
+-- for :SortLines; comment, for gc and a motion; align, for :Align and for gA and a motion.
+-- plugin.disable("align")
 
 -- What a language needs to have colors (its grammar) comes with Eshvi, or is downloaded and
 -- compiled when you first open a file in it. List those to have at once, for code in Markdown
@@ -215,6 +226,7 @@ mod tests {
         let used: Vec<&str> = NEW_INIT.lines().map(|l| l.strip_prefix("-- ").filter(|l| l.contains(['(', '{', '=']) || l.starts_with([' ', '}'])).unwrap_or(l)).filter(|l| !l.starts_with(|c: char| c.is_uppercase())).collect();
         let (init, error) = ed_lua::init(nowhere, &used.join("\n"), |_| false);
         assert_eq!((error, init.set.len(), init.keymaps.len(), init.languages.len()), (None, 3, 1, 2));
+        assert_eq!(init.disabled, ["align"]);
     }
 
     #[test]

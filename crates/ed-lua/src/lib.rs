@@ -1,5 +1,5 @@
-//! Eshvi's Lua. For now that is `init.lua` with `set`, `keymap`, `treesitter.install`,
-//! `language.add` and `lsp.server`; plugins and macros are to come.
+//! Eshvi's Lua: `init.lua` (here), and the files of plugins and macros (`script.rs`), which work
+//! on the text by `ed` (`ed.rs`). None of it knows the engine: that is behind the trait `Ed`.
 //!
 //! Lua code gets no files, programs, network or clock. `init.lua` may name languages and
 //! servers, which the app then installs or starts; it can't do either itself. All it can ask of
@@ -10,12 +10,20 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use mlua::{HookTriggers, Lua, LuaOptions, StdLib, Value, VmState};
+use mlua::{Lua, Value};
 use serde_json::Value as Json;
 
-/// How long `init.lua` may take, and how much memory.
+mod ed;
+mod sandbox;
+mod script;
+
+pub use ed::Ed;
+pub use script::{run_code, source, summary, Adds, Macro, Plugin, Run};
+
+use sandbox::{wrong, Sandbox};
+
+/// How long `init.lua` may take.
 const TIME: Duration = Duration::from_secs(2);
-const MEMORY: usize = 64 << 20;
 
 /// What `init.lua` asks for.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -32,6 +40,9 @@ pub struct Init {
     pub languages: Vec<Language>,
     /// `lsp.server`, in order.
     pub servers: Vec<Server>,
+    /// `plugin.disable("align")`: the plugins that aren't to be loaded, by their files' names
+    /// without `.lua`.
+    pub disabled: Vec<String>,
 }
 
 /// `lsp.server("rust_analyzer", { cmd = { "rust-analyzer" }, filetypes = { "rust" }, … })`:
@@ -97,18 +108,15 @@ pub fn init(path: &Path, without: &str, is_program: fn(&str) -> bool) -> (Init, 
 
 fn run(code: &[u8], time: Duration, is_program: fn(&str) -> bool) -> (Init, Option<String>) {
     let init = Rc::new(RefCell::new(Init::default()));
-    let error = evaluate(code, time, is_program, &init).err().map(|e| message(&e));
-    (init.take(), error)
+    let result = Sandbox::new("init.lua").map_err(|e| e.to_string()).and_then(|sandbox| {
+        let run = |lua: &Lua| evaluate(lua, sandbox.load(code), is_program, &init);
+        sandbox.run(Instant::now() + time, run).map_err(|stopped| stopped.text)
+    });
+    (init.take(), result.err())
 }
 
-fn evaluate(code: &[u8], time: Duration, is_program: fn(&str) -> bool, init: &Rc<RefCell<Init>>) -> mlua::Result<()> {
-    let lua = Lua::new_with(StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8, LuaOptions::default())?;
-    lua.set_memory_limit(MEMORY)?;
+fn evaluate(lua: &Lua, code: mlua::Result<mlua::Function>, is_program: fn(&str) -> bool, init: &Rc<RefCell<Init>>) -> mlua::Result<()> {
     let globals = lua.globals();
-    // (Lua's own ways to read files and run text.)
-    for name in ["dofile", "loadfile", "load"] {
-        globals.set(name, Value::Nil)?;
-    }
     let treesitter = lua.create_table()?;
     let asked = init.clone();
     treesitter.set("install", lua.create_function(move |lua, names: Value| {
@@ -142,9 +150,7 @@ fn evaluate(code: &[u8], time: Duration, is_program: fn(&str) -> bool, init: &Rc
     globals.set("set", set)?;
     let asked = init.clone();
     globals.set("keymap", lua.create_function(move |lua, (modes, keys, to): (Value, Value, Value)| {
-        // (Several modes: "nv", or { "n", "v" }.)
-        let modes = strings(&modes).map(|m| m.concat()).filter(|m| !m.is_empty() && m.chars().all(|c| "nivx".contains(c)));
-        let (Some(modes), Some(keys), Some(to)) = (modes, text(&keys), text(&to)) else {
+        let (Some(modes), Some(keys), Some(to)) = (crate::modes(&modes), text(&keys), text(&to)) else {
             return Err(wrong(lua, "keymap takes the modes (n, i, v), the keys, and what they do, as in keymap(\"n\", \"<Space>ff\", \":PickFiles\")"));
         };
         asked.borrow_mut().keymaps.push([modes, keys, to]);
@@ -170,17 +176,15 @@ fn evaluate(code: &[u8], time: Duration, is_program: fn(&str) -> bool, init: &Rc
         let name = text(&name).ok_or_else(|| wrong(lua, "executable takes a program's name, as in executable(\"clangd\")"))?;
         Ok(is_program(&name))
     })?)?;
-    let end = Instant::now() + time;
-    lua.set_hook(HookTriggers::new().every_nth_instruction(10_000), move |lua, _| {
-        if Instant::now() < end {
-            return Ok(VmState::Continue);
-        }
-        // (At every instruction from now on: a `pcall` in a loop catches this one, and would
-        // the next, but not one between two calls of it.)
-        lua.set_hook(HookTriggers::new().every_nth_instruction(1), |lua, _| Err(late(lua)))?;
-        Err(late(lua))
-    })?;
-    let result = lua.load(code).set_name("@init.lua").set_mode(mlua::chunk::ChunkMode::Text).exec();
+    let plugin = lua.create_table()?;
+    let asked = init.clone();
+    plugin.set("disable", lua.create_function(move |lua, names: Value| {
+        let names = script::names(&names).ok_or_else(|| wrong(lua, "plugin.disable takes the name of a file in plugins without its .lua, as in plugin.disable(\"align\")"))?;
+        asked.borrow_mut().disabled.extend(names);
+        Ok(())
+    })?)?;
+    globals.set("plugin", plugin)?;
+    let result = code.and_then(|code| code.call::<()>(()));
     // (What was set before an error counts.)
     match treesitter.raw_get("auto_install")? {
         Value::Nil => {}
@@ -315,29 +319,9 @@ fn strings(value: &Value) -> Option<Vec<String>> {
     }
 }
 
-fn late(lua: &Lua) -> mlua::Error {
-    wrong(lua, "it takes too long, and was stopped")
-}
-
-/// An error at the line that Lua is at.
-fn wrong(lua: &Lua, what: &str) -> mlua::Error {
-    let line = (0..).map_while(|level| lua.inspect_stack(level, |d| d.current_line())).flatten().next();
-    mlua::Error::runtime(match line {
-        Some(line) => format!("init.lua:{line}: {what}"),
-        None => what.to_owned(),
-    })
-}
-
-/// An error in one line, without Lua's stack.
-fn message(error: &mlua::Error) -> String {
-    let text = match error {
-        mlua::Error::CallbackError { cause, .. } => return message(cause),
-        mlua::Error::RuntimeError(text) => text.clone(),
-        mlua::Error::SyntaxError { message, .. } => message.clone(),
-        mlua::Error::MemoryError(_) => "init.lua takes too much memory, and was stopped".into(),
-        other => format!("init.lua: {other}"),
-    };
-    text.split("\nstack traceback:").next().unwrap_or(&text).trim().to_owned()
+/// The modes that keys are for: `"nv"`, or `{ "n", "v" }`.
+fn modes(value: &Value) -> Option<String> {
+    strings(value).map(|m| m.concat()).filter(|m| !m.is_empty() && m.chars().all(|c| "nivx".contains(c)))
 }
 
 #[cfg(test)]
@@ -373,6 +357,13 @@ mod tests {
             let (init, error) = run(format!("\n{bad}").as_bytes(), TIME, none);
             assert!(init == Init::default() && error.as_deref().is_some_and(|e| e.starts_with("init.lua:2: ")), "{bad}: {error:?}");
         }
+    }
+
+    #[test]
+    fn plugins_are_disabled() {
+        let (init, error) = run(b"plugin.disable('align')\nplugin.disable { 'a', 'b' }\nplugin.disable()", TIME, none);
+        assert_eq!(init.disabled, ["align", "a", "b"]);
+        assert!(error.unwrap().starts_with("init.lua:3: plugin.disable takes"));
     }
 
     #[test]

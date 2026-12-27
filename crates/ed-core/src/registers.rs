@@ -53,6 +53,13 @@ impl Name {
     }
 }
 
+pub struct Kept {
+    deleted: Option<Register>,
+    yanked: Option<Register>,
+    letters: BTreeMap<char, Register>,
+    last: Name,
+}
+
 pub struct Registers {
     /// The last text deleted without a register's name.
     deleted: Option<Register>,
@@ -88,6 +95,15 @@ impl Registers {
                 Some(Register::from_text(text, shape))
             }
         }
+    }
+
+    /// What is in them, to put it back (`restore`). What went to the system's clipboard stays.
+    pub fn kept(&self) -> Kept {
+        Kept { deleted: self.deleted.clone(), yanked: self.yanked.clone(), letters: self.letters.clone(), last: self.last }
+    }
+
+    pub fn restore(&mut self, kept: Kept) {
+        (self.deleted, self.yanked, self.letters, self.last) = (kept.deleted, kept.yanked, kept.letters, kept.last);
     }
 
     pub fn yank(&mut self, name: Name, text: Register) {

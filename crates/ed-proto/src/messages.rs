@@ -50,6 +50,11 @@ pub enum Command {
     Workspace(Vec<PathBuf>),
     /// What `init.lua` sets: the arguments of `:set`, and keys.
     Configure { set: Vec<String>, keymaps: Vec<Keymap> },
+    /// Load the plugins again, but for these (`plugin.disable` in `init.lua`). There are none
+    /// before the first of this.
+    Plugins { disabled: Vec<String> },
+    /// The answer to `MacroExists`: write over it.
+    SaveMacro { from: char, to: String },
     /// A language can be colored now that couldn't be before, or is another one.
     LanguagesChanged,
     /// The language servers that `init.lua` adds. Those that are as before go on.
@@ -149,6 +154,10 @@ pub enum Event {
     Languages { what: Languages, names: Vec<String> },
     /// `:PickFiles`
     PickFiles,
+    /// `:ConfigReload`: run `init.lua` again, and read `config.toml`.
+    ConfigReload,
+    /// `:macro save to`, where there is a macro of that name.
+    MacroExists { from: char, to: String },
     /// Choose one of these places.
     Pick(Picker),
     /// What there is for the `PickerQuery` with this number.

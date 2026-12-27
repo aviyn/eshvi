@@ -8,7 +8,7 @@ use ed_proto::{Edit, FileId, Pos, Room};
 use crate::marks::moved;
 use crate::options::Indent;
 use crate::text::Text;
-use crate::undo::{Change, History};
+use crate::undo::{Change, History, Mark};
 
 /// What was selected last, for `gv` and `'<,'>`.
 #[derive(Clone, Copy, Debug)]
@@ -16,6 +16,13 @@ pub struct Selected {
     pub anchor: Pos,
     pub cursor: Pos,
     pub shape: vimlet::Shape,
+}
+
+/// Places in a file that a user or a command set.
+pub struct Places {
+    marks: BTreeMap<char, Pos>,
+    selected: Option<Selected>,
+    inserted: Option<Pos>,
 }
 
 pub struct File {
@@ -92,6 +99,28 @@ impl File {
         let lost = self.keep_places(&edit);
         self.history.lost(lost);
         edit
+    }
+
+    /// Undo what was changed since `mark`, as if it had never been.
+    pub fn roll_back(&mut self, mark: Mark) -> Vec<Edit> {
+        let (changes, lost) = self.history.roll_back(mark);
+        let mut edits = Vec::new();
+        for change in changes {
+            let edit = self.replace(change.at..change.at + change.inserted.len(), &change.removed);
+            self.keep_places(&edit);
+            edits.push(edit);
+        }
+        self.marks.extend(lost);
+        edits
+    }
+
+    /// The marks and the like, to put them back (`set_places`).
+    pub fn places(&self) -> Places {
+        Places { marks: self.marks.clone(), selected: self.selected, inserted: self.inserted }
+    }
+
+    pub fn set_places(&mut self, places: Places) {
+        (self.marks, self.selected, self.inserted) = (places.marks, places.selected, places.inserted);
     }
 
     fn replace(&mut self, range: Range<usize>, text: &str) -> Edit {
@@ -200,6 +229,40 @@ mod tests {
         assert_eq!(file.contents(), "hello\n");
         file.undo(false);
         assert_eq!(file.contents(), "");
+    }
+
+    #[test]
+    fn what_goes_wrong_was_never_there() {
+        let mut file = file("one\ntwo\nthree\n");
+        file.marks.insert('a', Pos::new(1, 1));
+        file.change(0..0, "x", Pos::default());
+        file.history.close();
+        file.change(1..1, "y", Pos::default());
+        file.history.close();
+        file.undo(false).unwrap();
+        let state = file.history.state();
+        // With nothing open: there is no step then, and there is still something to redo.
+        let mark = file.history.mark();
+        file.change(1..1, "z", Pos::default());
+        file.change(6..10, "", Pos::default());
+        let inner = file.history.mark();
+        file.change(0..0, "q", Pos::default());
+        assert_eq!(file.roll_back(inner).len(), 1);
+        assert_eq!(file.text.to_text(), "xzone\nthree");
+        assert_eq!(file.roll_back(mark).len(), 2);
+        assert_eq!((file.text.to_text().as_str(), file.history.state()), ("xone\ntwo\nthree", state));
+        assert_eq!(file.marks[&'a'], Pos::new(1, 1));
+        file.undo(true).unwrap();
+        assert_eq!(file.text.to_text(), "xyone\ntwo\nthree");
+        // In a step that goes on, only what came after the mark.
+        file.change(2..2, "a", Pos::default());
+        let mark = file.history.mark();
+        file.change(3..3, "b", Pos::default());
+        file.roll_back(mark);
+        file.change(3..3, "c", Pos::default());
+        assert_eq!(file.text.to_text(), "xyacone\ntwo\nthree");
+        file.undo(false).unwrap();
+        assert_eq!(file.text.to_text(), "xyone\ntwo\nthree");
     }
 
     #[test]

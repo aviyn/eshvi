@@ -7,9 +7,11 @@ mod colors;
 mod completion;
 mod disk;
 mod engine;
+mod files;
 mod frame;
 mod keymaps;
 mod recovery;
+mod scripts;
 
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -31,6 +33,12 @@ pub struct Start {
     pub recovery: PathBuf,
     /// Where each language server's log is.
     pub logs: PathBuf,
+    /// The plugins that the app has: the files' names, and what is in them. One of the same name
+    /// in `plugins` is used instead.
+    pub shipped: &'static [(&'static str, &'static str)],
+    /// Where plugins are, and macros: a file each.
+    pub plugins: PathBuf,
+    pub macros: PathBuf,
     pub clipboard: Box<dyn Clipboard>,
     pub layout: Box<dyn Layout>,
     /// Which languages there are. The GUI has the same ones.
@@ -62,7 +70,8 @@ impl Engine {
     pub fn start(start: Start) -> Engine {
         let (commands, inbox) = channel();
         let (outbox, events) = channel();
-        let thread = std::thread::Builder::new().name("engine".into()).spawn({
+        // (Macros and plugins can run each other: the stack is for that.)
+        let thread = std::thread::Builder::new().name("engine".into()).stack_size(32 << 20).spawn({
             let commands = commands.clone();
             move || engine::run(start, commands, inbox, outbox)
         });

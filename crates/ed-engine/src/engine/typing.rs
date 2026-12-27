@@ -18,6 +18,7 @@ impl State {
         if free && self.menu_key(&key) {
             return;
         }
+        self.begin();
         self.core.key(key.clone());
         self.carry_out();
         if self.core.mode() != Mode::Insert {

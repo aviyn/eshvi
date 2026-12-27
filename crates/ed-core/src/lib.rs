@@ -20,8 +20,10 @@ mod objects;
 mod ops;
 mod options;
 mod pointer;
+mod record;
 mod registers;
 mod screen;
+mod scripts;
 mod search;
 mod splits;
 mod substitute;
@@ -31,14 +33,17 @@ mod view;
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
+use std::rc::Rc;
 
 use ed_proto::{Area, Cursor, Edit, FileId, Layout, Mode, Pos, Selection, Shape, ViewId};
 
 pub use cells::{places, Cells};
+pub use commands::new_name;
 pub use options::{Indent, Look, Options};
 pub use registers::{Clipboard, Private};
+pub use scripts::{Bound, Call, Kind, Scripts};
 pub use search::Style;
-pub use ed_proto::{Languages, Side};
+pub use ed_proto::{Covered, Languages, Lines, Side, Step, Stopped};
 
 use file::File;
 use registers::{Name, Registers};
@@ -59,16 +64,30 @@ pub enum Out {
     Open { path: String, split: Option<Side>, at: Option<Pos> },
     /// Read the file again (`Core::reload`).
     Read { file: FileId },
+    /// `Scripts::do_now` did one of these three already: this is where that was, by its own number.
+    Did(u64),
     /// For the language servers.
     Ask { what: Ask, view: ViewId, file: FileId, pos: Pos },
     /// `:TSInstall` and its like, with the languages it names.
     Languages { what: Languages, names: Vec<String> },
     /// `:PickFiles`
     PickFiles,
+    /// `:macro`, for what isn't only playing one.
+    Macro(Macro),
+    /// `:ConfigReload`
+    ConfigReload,
     /// The file isn't open any more.
     Closed { file: FileId },
     /// The last file was closed, or `:qa`.
     Quit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Macro {
+    /// Give the macro of a letter a name. One that has the name is written over by `force`.
+    Save { from: char, to: String, force: bool },
+    Edit(String),
+    List,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -137,6 +156,13 @@ pub struct Core {
     /// Splits to close once their file is written (`:wq`).
     closing: HashMap<FileId, ViewId>,
     out: Vec<Out>,
+    /// Whether `out` has a `Write`, `Open` or `Read` that wasn't there before.
+    for_files: bool,
+    /// Who keeps and runs macros and plugins, and the keys that those have.
+    scripts: Rc<dyn Scripts>,
+    bound: Vec<Bound>,
+    /// The pattern that a script looked for last.
+    found: Option<(String, search::Pattern)>,
 }
 
 #[derive(Clone, Debug)]
@@ -175,12 +201,24 @@ impl Core {
             confirm: None,
             closing: HashMap::new(),
             out: Vec::new(),
+            for_files: false,
+            scripts: Rc::new(scripts::Kept::default()),
+            bound: Vec::new(),
+            found: None,
         }
     }
 
     /// What there is to tell or do since the last time.
     pub fn take(&mut self) -> Vec<Out> {
+        self.for_files = false;
         std::mem::take(&mut self.out)
+    }
+
+    /// Only what changed files, and what there is to say. The rest stays for `take`.
+    pub fn take_edits(&mut self) -> Vec<Out> {
+        let (edits, rest) = std::mem::take(&mut self.out).into_iter().partition(|o| matches!(o, Out::Edited { .. } | Out::Message { .. }));
+        self.out = rest;
+        edits
     }
 
     fn view(&self) -> &View {

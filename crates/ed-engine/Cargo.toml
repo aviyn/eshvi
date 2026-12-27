@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 ed-core.workspace = true
 ed-lsp.workspace = true
+ed-lua.workspace = true
 ed-proto.workspace = true
 ed-syntax.workspace = true
 arboard.workspace = true

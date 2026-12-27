@@ -13,7 +13,7 @@ use crate::config::NEW_INIT;
 #[derive(Debug, PartialEq)]
 pub enum News {
     /// What `init.lua` sets.
-    Init { set: Vec<String>, keymaps: Vec<Keymap>, servers: Vec<Server> },
+    Init { set: Vec<String>, keymaps: Vec<Keymap>, servers: Vec<Server>, disabled: Vec<String> },
     /// Files can be in other languages now, or have other colors.
     Languages,
     /// Something is wrong, and what.
@@ -98,7 +98,7 @@ impl Setup {
             let folder = path.parent().unwrap_or(Path::new(""));
             languages.add(init.languages.into_iter().map(|l| added(l, folder, &home)).collect());
             say(Heard::Ran { grammars: names.iter().filter_map(|n| languages.name(n)).collect(), others: !init.only_listed });
-            say(Heard::News(News::Init { set: init.set, keymaps, servers: init.servers.into_iter().map(server).collect() }));
+            say(Heard::News(News::Init { set: init.set, keymaps, servers: init.servers.into_iter().map(server).collect(), disabled: init.disabled }));
             say(Heard::News(News::Languages));
             languages.want(&names, false, &|name, state| say(Heard::Language { name: name.to_owned(), state, asked: false }));
         });
@@ -278,8 +278,8 @@ mod tests {
         let mut setup = dir.setup();
         std::fs::write(dir.0.join("init.lua"), "").unwrap();
         setup.run();
-        assert_eq!(all(&mut setup), [News::Init { set: vec![], keymaps: vec![], servers: vec![] }, News::Languages]);
-        std::fs::write(dir.0.join("init.lua"), "if executable('sh') and not executable('no-such-program') then\nlsp.server('a', { cmd = 'sh', filetypes = 'rust', settings = { b = 1 } }) end set.shiftwidth = 2\nkeymap('n', 'Q', ':q')\ntreesitter.install { 'rust', 'klingon' }\nnonsense()").unwrap();
+        assert_eq!(all(&mut setup), [News::Init { set: vec![], keymaps: vec![], servers: vec![], disabled: vec![] }, News::Languages]);
+        std::fs::write(dir.0.join("init.lua"), "if executable('sh') and not executable('no-such-program') then\nlsp.server('a', { cmd = 'sh', filetypes = 'rust', settings = { b = 1 } }) end set.shiftwidth = 2\nkeymap('n', 'Q', ':q')\ntreesitter.install { 'rust', 'klingon' } plugin.disable('sort')\nnonsense()").unwrap();
         setup.run();
         let servers = vec![Server { name: "a".into(), cmd: vec!["sh".into()], filetypes: vec!["rust".into()], settings: "{\"b\":1}".into(), ..Server::default() }];
         let keymaps = vec![Keymap { modes: "n".into(), keys: "Q".into(), to: ":q".into() }];
@@ -287,7 +287,7 @@ mod tests {
             all(&mut setup),
             [
                 News::Wrong("init.lua:5: attempt to call a nil value (global 'nonsense')".into()),
-                News::Init { set: vec!["shiftwidth=2".into()], keymaps, servers },
+                News::Init { set: vec!["shiftwidth=2".into()], keymaps, servers, disabled: vec!["sort".into()] },
                 News::Languages,
                 News::Wrong("klingon has no colors: Eshvi has no grammar of this name".into()),
             ]

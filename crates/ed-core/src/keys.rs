@@ -3,14 +3,14 @@
 //! Before a command is complete, what was typed of it is in `Typing` (a register, a count, the
 //! first key of `zz`) or, once vimlet has seen a key of it, in the split's `EditingState`.
 
-use std::rc::Rc;
-
 use ed_proto::{Key, Pos};
 use vimlet::{Action, Binding, BindingContext, Command, Input, InputOrigin, Lifecycle, Mode, Shape, Step, TargetRequest};
 
 use crate::file::Selected;
 use crate::marks::Place;
 use crate::ops::{self, Target};
+use crate::record::{Recorder, State};
+use crate::scripts::{Bound, Call, Kind};
 use crate::registers::Name;
 use ed_proto::Side;
 use crate::{objects, Ask, Core, GlobalMark, Out};
@@ -46,15 +46,6 @@ enum Prefix {
     Bracket { back: bool },
 }
 
-/// Keys being played: a macro, or `:normal`.
-struct Playing {
-    keys: Rc<[Key]>,
-    next: usize,
-    times: usize,
-}
-
-/// No macro plays more keys than this; one that calls itself would never end.
-const MOST_KEYS: usize = 1_000_000;
 const COUNT: usize = 100_000;
 
 #[derive(Default)]
@@ -115,12 +106,37 @@ pub struct Typing {
     /// Whether vimlet pasted, so that what it deleted was the text pasted over.
     pub pasting: bool,
 
-    recording: Option<(char, Vec<Key>)>,
-    macros: std::collections::BTreeMap<char, Rc<[Key]>>,
-    last_macro: Option<char>,
-    playing: Vec<Playing>,
-    /// How many keys were played for the last one typed.
+    recording: Option<Recorder>,
+    /// The macro that was recorded last.
+    recorded: Option<char>,
+    /// That which was played last, for `@@`.
+    pub last_macro: Option<String>,
+    /// The macro to play now, and how often.
+    pub plays: Option<(String, usize)>,
+    /// How many macros and plugins are inside each other.
+    pub depth: usize,
+    /// How many macros were played for the last key typed; 1 for a plugin or a `:normal`.
     pub played: usize,
+    /// The last line that was typed to its end: its sign, and the text.
+    entered: Option<(char, String)>,
+    /// Something was done that a recording can only have as the very keys.
+    exact: bool,
+
+    /// Keys that could become a plugin's.
+    begun: Vec<Key>,
+    /// Text for an insertion is being typed: none of it is a plugin's keys.
+    pub literal: bool,
+    /// The plugin's operator that waits for its motion, and its last key.
+    operator_of: Option<(u64, Key)>,
+    /// The one of the last change, for `.`.
+    changed_by: Option<u64>,
+    /// What an operator is to be run on, once vimlet is through with it.
+    pub call: Option<Call>,
+    /// A plugin runs: it can't leave its file.
+    pub confined: bool,
+    /// It is only asked for a text object.
+    pub reading: bool,
+
     /// How many `:normal`s are inside each other.
     pub normals: usize,
 
@@ -150,11 +166,35 @@ pub struct Typing {
 
 impl Typing {
     pub fn recording(&self) -> Option<char> {
-        self.recording.as_ref().map(|(name, _)| *name)
+        self.recording.as_ref().map(|r| r.name)
+    }
+
+    /// For a plugin that runs in what `self` is doing.
+    pub fn for_plugin(&self, reading: bool) -> Typing {
+        Typing { depth: self.depth + 1, normals: self.normals, played: self.played.max(1), column: self.column, confined: true, reading, ..Typing::default() }
+    }
+
+    pub fn note_operator(&mut self, id: u64) {
+        self.changed_by = Some(id);
+    }
+
+    pub fn note_line(&mut self, sign: char, text: &str) {
+        self.entered = Some((sign, text.to_owned()));
+    }
+
+    /// The macro that `:macro save` is about.
+    pub fn letter(&self) -> Option<char> {
+        let played = || self.last_macro.as_ref().filter(|m| m.len() == 1)?.chars().next();
+        self.recorded.or_else(played)
+    }
+
+    /// The plugin's operator for the change being made.
+    pub fn operates_for(&self) -> Option<u64> {
+        if self.repeating { self.changed_by } else { self.operator_of.as_ref().map(|(id, _)| *id) }
     }
 
     pub fn is_pending(&self) -> bool {
-        self.prefix.is_some() || self.count.is_some() || self.first_count.is_some() || self.register.is_some() || self.inserting_register
+        !self.begun.is_empty() || self.prefix.is_some() || self.count.is_some() || self.first_count.is_some() || self.register.is_some() || self.inserting_register
     }
 
     fn take_count(&mut self) -> Option<usize> {
@@ -164,34 +204,55 @@ impl Typing {
         };
         count.map(|c| c.min(COUNT))
     }
-
-    /// The next key to play.
-    fn next(&mut self) -> Option<Key> {
-        let playing = self.playing.last_mut()?;
-        let key = playing.keys[playing.next].clone();
-        playing.next += 1;
-        if playing.next == playing.keys.len() {
-            playing.next = 0;
-            playing.times -= 1;
-            if playing.times == 0 {
-                self.playing.pop();
-            }
-        }
-        Some(key)
-    }
 }
 
 impl Core {
     /// A key was typed.
     pub fn key(&mut self, key: Key) {
-        if let Some((_, keys)) = &mut self.keys.recording {
-            keys.push(key.clone());
+        let before = self.keys.recording.is_some().then(|| self.record_state());
+        if let (Some(before), Some(recorder)) = (&before, &mut self.keys.recording) {
+            recorder.settle(before);
         }
-        self.keys.played = 0;
-        self.press(key);
-        self.play_from(0);
+        (self.keys.played, self.keys.exact, self.keys.entered) = (0, false, None);
+        // (`@@` in a macro would mean that macro itself.)
+        let again = key == Key::Char('@') && self.keys.prefix == Some(Prefix::Play);
+        let last = self.keys.last_macro.as_ref().filter(|m| again && m.len() == 1).and_then(|m| m.chars().next());
+        self.press(key.clone());
+        let played = self.play_next();
+        self.report(played);
+        if let Some(before) = before {
+            let after = self.record_state();
+            let (entered, exact) = (self.keys.entered.take(), self.keys.exact);
+            if let Some(recorder) = &mut self.keys.recording {
+                recorder.key(last.map_or(key, Key::Char), &before, &after, entered, exact);
+            }
+        }
         self.sync();
         self.reveal(self.active);
+    }
+
+    /// Typed keys that could become a plugin's are taken as they are: nothing followed.
+    pub fn give_up_keys(&mut self) {
+        self.flush_bound();
+        let played = self.play_next();
+        self.report(played);
+        self.sync();
+        self.reveal(self.active);
+    }
+
+    /// Whether typed text waits for the next key, which could make it a plugin's.
+    pub fn holds_text(&self) -> bool {
+        !self.keys.begun.is_empty() && self.is_inserting()
+    }
+
+    fn record_state(&self) -> State {
+        let mode = self.view().state.mode();
+        State {
+            line: self.line.as_ref().map(|l| l.edit.text().to_owned()),
+            inserting: self.is_inserting(),
+            selecting: mode.is_visual(),
+            at_rest: mode == Mode::Normal && self.line.is_none() && self.confirm.is_none() && !self.is_pending(),
+        }
     }
 
     /// The core waits for a key: what was changed since the last is a step to undo, unless
@@ -203,39 +264,17 @@ impl Core {
         }
     }
 
-    /// Play keys until only the first `depth` of what is being played are left. Whether all
-    /// commands could be done; one that couldn't ends it.
-    fn play_from(&mut self, depth: usize) -> bool {
-        while self.keys.playing.len() > depth {
-            let Some(key) = self.keys.next() else { break };
-            self.keys.played += 1;
-            let endless = self.keys.played > MOST_KEYS;
-            if endless {
-                self.complain("The macro was stopped: it played a million keys");
-            }
-            if endless || !self.press(key) {
-                self.keys.playing.truncate(depth);
-                return false;
-            }
-        }
-        true
-    }
-
     /// `:normal`: type `keys`, and end what they leave open.
-    pub(crate) fn play_normal(&mut self, keys: &Rc<[Key]>) {
-        if keys.is_empty() {
-            return;
+    pub(crate) fn play_normal(&mut self, keys: &[Key]) {
+        self.keys.played = self.keys.played.max(1);
+        // (A command that can't be done ends it, which isn't said, as in Vim.)
+        let mut played = self.type_keys(keys).and_then(|()| self.play_next());
+        self.keys.plays = None;
+        if played.as_ref().is_err_and(|stopped| stopped.expected) {
+            played = Ok(());
         }
-        let depth = self.keys.playing.len();
-        self.keys.playing.push(Playing { keys: keys.clone(), next: 0, times: 1 });
-        // (Its last key takes it off the list, with what it started still to be played.)
-        self.play_from(depth);
-        for _ in 0..3 {
-            if self.line.is_some() || self.confirm.is_some() || self.keys.prefix.is_some() || self.view().state.owns_escape() {
-                self.press(Key::Esc);
-            }
-        }
-        self.clear_command();
+        self.report(played);
+        self.end_open();
     }
 
     /// One key, typed or played. Whether what it completed could be done.
@@ -259,14 +298,112 @@ impl Core {
                 key
             }
         };
+        // Plugins' keys: where a command starts, or in inserted text.
+        let waiting = !self.keys.begun.is_empty();
+        if waiting || (!self.bound.is_empty() && !self.keys.literal && self.begins_command()) {
+            self.keys.begun.push(key);
+            return self.take_bound(false);
+        }
+        self.do_key(key)
+    }
+
+    /// A key that isn't a plugin's.
+    fn do_key(&mut self, key: Key) -> bool {
         let did = if self.line.is_some() {
             self.line_key(key)
-        } else if inserting {
+        } else if self.is_inserting() {
             self.insert_key(key)
         } else {
             self.command_key(key)
         };
-        self.finish(did)
+        let done = self.finish(did);
+        match self.keys.call.take() {
+            Some(call) => self.call(&call),
+            None => done,
+        }
+    }
+
+    /// Run something of a plugin's, and say what goes wrong.
+    fn call(&mut self, call: &Call) -> bool {
+        let result = self.run_script(call);
+        if let Err(stopped) = &result {
+            self.complain(stopped.text.clone());
+        }
+        self.finish(Did::when(result.is_ok()))
+    }
+
+    /// Whether the next key is the first of a command, but for its count and register.
+    fn begins_command(&self) -> bool {
+        self.line.is_none() && self.confirm.is_none() && self.keys.prefix.is_none() && !self.view().state.has_pending_input()
+    }
+
+    /// Do what was begun: a plugin's keys, or else these keys themselves. `all`: nothing follows
+    /// that could make them more.
+    fn take_bound(&mut self, all: bool) -> bool {
+        while !self.keys.begun.is_empty() {
+            let mode = match self.view().state.mode() {
+                Mode::Normal => 'n',
+                Mode::Insert | Mode::Replace => 'i',
+                _ => 'v',
+            };
+            let begun = &self.keys.begun;
+            let of = || self.bound.iter().filter(|b| b.what != Kind::Object && !b.keys.is_empty() && b.modes.contains(mode));
+            let first = self.begins_command();
+            if !all && first && of().any(|b| b.keys.len() > begun.len() && b.keys.starts_with(begun)) {
+                return true;
+            }
+            let found = of().filter(|b| first && begun.starts_with(&b.keys)).max_by_key(|b| b.keys.len()).cloned();
+            let done = match found {
+                Some(bound) => {
+                    self.keys.begun.drain(..bound.keys.len());
+                    let rest = std::mem::take(&mut self.keys.begun);
+                    let done = self.bound_keys(&bound);
+                    self.keys.begun = rest;
+                    done
+                }
+                None => {
+                    let key = self.keys.begun.remove(0);
+                    let rest = std::mem::take(&mut self.keys.begun);
+                    let done = self.do_key(key);
+                    self.keys.begun = rest;
+                    done
+                }
+            };
+            if !done {
+                self.keys.begun.clear();
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn flush_bound(&mut self) {
+        self.take_bound(true);
+    }
+
+    fn bound_keys(&mut self, bound: &Bound) -> bool {
+        match bound.what {
+            Kind::Operator => {
+                let last = bound.keys.last().cloned().unwrap_or(Key::Esc);
+                self.keys.operating = false;
+                self.view_mut().x = None;
+                self.keys.column = self.column();
+                self.set_operator(if let Key::Char(c) = last { c } else { '\0' });
+                self.keys.operator_of = Some((bound.id, last));
+                // (vimlet knows one that does nothing itself, as this.)
+                let did = self.feed_g('q');
+                let done = self.finish(did);
+                match self.keys.call.take() {
+                    Some(call) => self.call(&call),
+                    None => done,
+                }
+            }
+            _ => {
+                self.keys.exact |= self.is_inserting();
+                let count = self.keys.take_count();
+                self.call(&Call::Function { id: bound.id, count })
+            }
+        }
     }
 
     /// Clean up after a complete command.
@@ -304,7 +441,13 @@ impl Core {
         keys.inserting_register = false;
         (keys.prefix, keys.count, keys.first_count, keys.register) = (None, None, None, None);
         (keys.repeating, keys.operating, keys.jump) = (false, false, None);
-        keys.operator = None;
+        (keys.operator, keys.operator_of) = (None, None);
+    }
+
+    /// The text object of a plugin's for these keys.
+    fn object_of(&self, first: Option<char>, key: &Key) -> Option<u64> {
+        let first = first.filter(|c| matches!(c, 'i' | 'a'))?;
+        self.bound.iter().rev().find(|b| b.what == Kind::Object && matches!(&b.keys[..], [f, k] if *f == Key::Char(first) && k == key)).map(|b| b.id)
     }
 
     /// A key in normal or visual mode.
@@ -323,6 +466,10 @@ impl Core {
         match state.binding_context() {
             // Whatever it is belongs to the key before it, such as `f` or `i`.
             BindingContext::Literal => match (state.target_prefix(), &key) {
+                (first, _) if self.object_of(first, &key).is_some() => {
+                    let id = ops::OBJECTS + self.object_of(first, &key).expect("it was found");
+                    self.input(key, Binding::Command(Command::new(Action::Target(TargetRequest::Syntax { id }), 0)))
+                }
                 (Some('i'), Key::Char(c)) if objects::brackets(*c).is_some() => {
                     let target = match objects::brackets(*c) {
                         Some(('(', _)) => Target::InRound,
@@ -387,7 +534,14 @@ impl Core {
                     Key::Char('^') => self.view().cursor == self.on_character(self.file().text.first_non_blank(self.pos().line as usize)),
                     _ => false,
                 };
+                let last = self.keys.operator_of.as_ref().map(|(_, last)| last.clone());
                 let did = match key {
+                    // A plugin's: its last key again is for whole lines.
+                    _ if !after_g && last.as_ref() == Some(&key) => self.feed(Key::Char('q')),
+                    Key::Char('q') if last.is_some() => {
+                        self.feed(Key::Esc);
+                        Did::Failed
+                    }
                     // (There is no word before.)
                     Key::Char('e' | 'E') if after_g && self.view().cursor == 0 => {
                         self.feed(Key::Esc);
@@ -465,9 +619,13 @@ impl Core {
             Key::Ctrl('w') => Prefix::Window(None),
             Key::Char('q') => match self.keys.recording.take() {
                 // (Ended by the `q` typed now, which isn't part of it.)
-                Some((name, mut keys)) => {
-                    keys.pop();
-                    self.keys.macros.insert(name, keys.into());
+                Some(recorder) => {
+                    let name = recorder.name;
+                    self.keys.recorded = Some(name);
+                    let scripts = self.scripts.clone();
+                    if let Err(error) = scripts.record(name, recorder.end()) {
+                        self.complain(error);
+                    }
                     return Did::Done;
                 }
                 None => Prefix::Record,
@@ -638,8 +796,8 @@ impl Core {
                     return Did::Failed;
                 }
                 // (One that is being played can't be told from what is typed.)
-                if self.keys.playing.is_empty() {
-                    self.keys.recording = Some((c, Vec::new()));
+                if self.keys.played == 0 {
+                    self.keys.recording = Some(Recorder::new(c, self.view().state.mode().is_visual()));
                 }
                 Did::Done
             }
@@ -706,6 +864,7 @@ impl Core {
             'r' => self.ask(Ask::References),
             'I' => self.ask(Ask::Implementation),
             'l' => self.ask(Ask::Diagnostic),
+            't' | 'T' if !self.may("go to another file") => Did::Failed,
             't' => {
                 let to = self.keys.take_count();
                 Did::when(self.go_to_tab(to, 1))
@@ -727,6 +886,9 @@ impl Core {
 
     /// After `Ctrl-w`.
     fn window_key(&mut self, c: char, count: Option<usize>) -> Did {
+        if !self.may("change the splits") {
+            return Did::Failed;
+        }
         let side = |c: char| match c.to_ascii_lowercase() {
             'h' => Side::Left,
             'j' => Side::Down,
@@ -790,6 +952,9 @@ impl Core {
     }
 
     pub(crate) fn ask(&mut self, what: Ask) -> Did {
+        if !self.may("ask a language server") {
+            return Did::Failed;
+        }
         let (view, file, pos) = (self.active, self.view().file, self.pos());
         self.out.push(Out::Ask { what, view, file, pos });
         Did::Done
@@ -797,19 +962,25 @@ impl Core {
 
     fn play(&mut self, name: char) -> Did {
         let count = self.keys.take_count().unwrap_or(1);
-        let Some(name) = (if name == '@' { self.keys.last_macro } else { Some(name) }) else { return Did::Failed };
-        match self.keys.macros.get(&name).filter(|m| !m.is_empty()) {
-            None => {
-                self.complain(format!("There is no macro {name}"));
+        let name = if name == '@' { self.keys.last_macro.clone() } else { Some(name.to_string()) };
+        let Some(name) = name else { return Did::Failed };
+        match self.play_macro(&name, count) {
+            Ok(()) => Did::Done,
+            Err(error) => {
+                self.complain(error);
                 Did::Failed
             }
-            Some(keys) => {
-                let playing = Playing { keys: keys.clone(), next: 0, times: count };
-                self.keys.playing.push(playing);
-                self.keys.last_macro = Some(name);
-                Did::Done
-            }
         }
+    }
+
+    /// Have a macro played once this command is through.
+    pub(crate) fn play_macro(&mut self, name: &str, times: usize) -> Result<(), String> {
+        if !self.scripts.has_macro(name) {
+            return Err(format!("There is no macro {name}"));
+        }
+        self.keys.last_macro = Some(name.to_owned());
+        self.keys.plays = Some((name.to_owned(), times));
+        Ok(())
     }
 
     // Marks and jumps.
@@ -854,6 +1025,9 @@ impl Core {
     /// Go to a mark that is in another file. Whether it is.
     pub(crate) fn go_to_other_file(&mut self, name: char, line: bool) -> bool {
         let Some(mark) = self.global_marks.get(&name).cloned() else { return false };
+        if mark.file != Some(self.view().file) && !self.may("go to another file") {
+            return false;
+        }
         let pos = if line { Pos::new(mark.pos.line, 0) } else { mark.pos };
         match (mark.file, mark.path) {
             (Some(file), _) if file == self.view().file => return false,
@@ -863,7 +1037,7 @@ impl Core {
                 self.view_mut().jumps.leave(from);
                 self.jump_to(pos);
             }
-            (None, Some(path)) => self.out.push(Out::Open { path, split: None, at: Some(pos) }),
+            (None, Some(path)) => self.ask_for(Out::Open { path, split: None, at: Some(pos) }),
             (None, None) => return false,
         }
         true
@@ -873,6 +1047,9 @@ impl Core {
     fn go_back(&mut self, by: isize) -> Did {
         let count = self.keys.take_count().unwrap_or(1) as isize;
         let here = self.place();
+        if !self.may("go to another place that you were at") {
+            return Did::Failed;
+        }
         let Some(place) = self.view_mut().jumps.go(by * count, here) else { return Did::Failed };
         self.show(place.file);
         self.jump_to(place.pos);
@@ -1041,7 +1218,7 @@ impl Core {
         if !std::mem::take(&mut self.keys.nowhere) || did == Did::More || self.file().version != version {
             return did;
         }
-        if self.view().state.mode() == Mode::Normal && matches!(self.keys.operator, Some(('c', _))) {
+        if self.view().state.mode() == Mode::Normal && self.keys.operator_of.is_none() && matches!(self.keys.operator, Some(('c', _))) {
             return self.feed(Key::Char('i'));
         }
         Did::Done

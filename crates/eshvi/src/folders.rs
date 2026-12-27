@@ -57,6 +57,16 @@ impl Folders {
         self.config.join("themes")
     }
 
+    /// The user's own plugins: a file each.
+    pub fn plugins(&self) -> PathBuf {
+        self.config.join("plugins")
+    }
+
+    /// The macros that were recorded: a file each.
+    pub fn macros(&self) -> PathBuf {
+        self.config.join("macros")
+    }
+
     /// Copies of text that isn't saved.
     pub fn recovery(&self) -> PathBuf {
         self.state.join("recovery")
@@ -75,10 +85,17 @@ impl Folders {
         &self.home
     }
 
-    /// Make the settings' files where there are none: `init.lua` first (`eshvi_ns`).
+    /// Make the settings' files where there are none: `init.lua` first (`eshvi_ns`). The app's
+    /// plugins are put there to be read and changed, if there is no folder for them.
     pub fn make_settings(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.config)?;
-        for (path, text) in [(self.init_lua(), crate::config::NEW_INIT), (self.config_toml(), crate::config::NEW)] {
+        let mut files = vec![(self.init_lua(), crate::config::NEW_INIT), (self.config_toml(), crate::config::NEW)];
+        let plugins = self.plugins();
+        if plugins.symlink_metadata().is_err() {
+            std::fs::create_dir(&plugins)?;
+            files.extend(crate::config::PLUGINS.iter().map(|(name, text)| (plugins.join(name), *text)));
+        }
+        for (path, text) in files {
             match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
                 Ok(mut file) => std::io::Write::write_all(&mut file, text.as_bytes())?,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -181,6 +198,12 @@ mod tests {
         folders.make_settings().unwrap();
         assert_eq!(std::fs::read_to_string(folders.config_toml()).unwrap(), "theme = \"day\"");
         assert_eq!(std::fs::read_to_string(folders.init_lua()).unwrap(), crate::config::NEW_INIT);
+        // (One that was thrown away doesn't come back as a file.)
+        let sort = folders.plugins().join("sort.lua");
+        assert!(std::fs::read_to_string(&sort).unwrap().contains("SortLines"));
+        std::fs::remove_file(&sort).unwrap();
+        folders.make_settings().unwrap();
+        assert!(!sort.exists() && folders.plugins().join("align.lua").exists());
     }
 
     #[test]

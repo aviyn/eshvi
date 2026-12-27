@@ -367,3 +367,11 @@ $<C-v>jA;<Esc>
 <C-v>jA;<Esc>jl.
 <C-v>$jy2P
 <C-v>jlylp
+qc:s/o/xy/<CR>q@c
+qcciwab<BS>c<Esc>wq2@c
+qcviwUwq@c
+qcA<CR>x<Esc>q@c
+qcA<C-w>x<Esc>q@c
+qcfoxq@c
+qcd/o<CR>q@c
+qcVyPjq@c

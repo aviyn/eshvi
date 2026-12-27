@@ -26,6 +26,8 @@ pub fn kind_badge(kind: &str) -> Option<(&'static str, Color32)> {
     let grey = Color32::from_rgb(0x9a, 0xa0, 0xa6);
     Some(match kind {
         "Function" | "f" => ("fn", purple),
+        // (Eshvi's own, for the list of them.)
+        "Macro" => ("@", purple),
         "Method" | "m" => ("m", purple),
         "Constructor" => ("new", purple),
         "Field" | "Property" => ("fd", blue),

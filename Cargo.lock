@@ -1327,6 +1327,7 @@ dependencies = [
  "arboard",
  "ed-core",
  "ed-lsp",
+ "ed-lua",
  "ed-proto",
  "ed-syntax",
  "log",
@@ -1351,6 +1352,7 @@ dependencies = [
 name = "ed-lua"
 version = "0.2.0"
 dependencies = [
+ "ed-proto",
  "mlua",
  "serde_json",
 ]

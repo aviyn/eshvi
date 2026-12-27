@@ -45,6 +45,7 @@ impl Core {
         match line.edit.handle(ops::key(key)) {
             PromptOutcome::Accepted(text) => {
                 self.line = None;
+                self.keys.note_line(sign, &text);
                 if !text.is_empty() {
                     let history = self.history(sign);
                     history.retain(|h| *h != text);

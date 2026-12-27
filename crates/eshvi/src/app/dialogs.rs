@@ -17,6 +17,8 @@ pub enum Question {
     Unsaved { files: Vec<Tab>, closing: Option<FileId> },
     /// Unsaved text of `file` was left by an Eshvi that ended without saving.
     Recover { file: FileId, name: String, time: SystemTime, changed: bool },
+    /// There is a macro `to`: write the one of the letter `from` over it?
+    Macro { from: char, to: String },
 }
 
 /// Files that are saved so that something can close.
@@ -103,6 +105,7 @@ impl Window {
                 }
                 (format!("Restore the unsaved text of {}?", Path::new(name).file_name().map_or(name.clone(), |n| n.to_string_lossy().into_owned())), text, "Restore", "Discard", false)
             }
+            Question::Macro { from, to } => (format!("Replace the macro {to}?"), format!("The macro {from} is stored in its place."), "Replace", "Keep", false),
         };
         let shown = dialog(ctx, egui::Id::unique("eshvi-question"), &theme, 380.0, |ui| {
             dialog_title(ui, &theme, &title);
@@ -128,7 +131,7 @@ impl Window {
             Some(answer) => answer,
             None if pressed(egui::Key::Enter) => Answer::Yes,
             // (Unsaved text isn't thrown away by a key that closes things.)
-            None if cancel && pressed(egui::Key::Escape) => Answer::Cancel,
+            None if (cancel || matches!(question, Question::Macro { .. })) && pressed(egui::Key::Escape) => Answer::Cancel,
             None => return,
         };
         let question = self.questions.pop_front().expect("it was shown");
@@ -139,7 +142,8 @@ impl Window {
     fn answer(&mut self, question: Question, answer: Answer) {
         match (question, answer) {
             (Question::Recover { file, .. }, answer) => self.send(Command::Recover { file, restore: answer == Answer::Yes }),
-            (Question::Unsaved { .. }, Answer::Cancel) => {}
+            (Question::Macro { from, to }, Answer::Yes) => self.send(Command::SaveMacro { from, to }),
+            (Question::Macro { .. } | Question::Unsaved { .. }, Answer::Cancel) | (Question::Macro { .. }, Answer::No) => {}
             (Question::Unsaved { closing, .. }, Answer::No) => self.send(close(closing, Unsaved::Discard)),
             (Question::Unsaved { files, closing }, Answer::Yes) => {
                 let nameless = files.iter().filter(|t| t.path.is_none()).map(|t| t.file).collect();

@@ -5,23 +5,27 @@
 pub mod servers;
 mod typing;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ed_core::{Ask, Core, Indent, Options, Out};
-use ed_proto::{keys, Command, CommandLine, Do, Event, FileId, Frame, Key, Mode, Pos, Side, Tab, Unsaved};
+use ed_core::{Ask, Core, Indent, Macro, Options, Out};
+use ed_proto::{keys, Command, CommandLine, Do, Event, FileId, Frame, Key, Listed, Mode, PickerItem, Pos, Side, Tab, Unsaved};
 
 use ed_syntax::Languages;
 
 use crate::changes::Changes;
 use crate::colors::{Colors, LARGEST};
 use crate::disk::{self, Now, Stamp};
+use crate::files::{self, Did};
 use crate::frame;
 use crate::keymaps::Keymaps;
 use crate::recovery::{Found, Store};
+use crate::scripts::Lua;
 use crate::{In, Start};
 use servers::Help;
 
@@ -67,7 +71,9 @@ struct State {
     keymaps: Keymaps,
     /// When keys that wait for more are given up.
     keys_until: Option<Instant>,
-    store: Store,
+    /// Macros and plugins.
+    lua: Rc<Lua>,
+    store: Rc<RefCell<Store>>,
     disk: HashMap<FileId, OnDisk>,
     look_at: Instant,
     events: Vec<Event>,
@@ -79,7 +85,10 @@ struct State {
 }
 
 pub fn run(start: Start, itself: Sender<In>, inbox: Receiver<In>, outbox: Sender<Vec<Event>>) {
-    let core = Core::with(Options::default(), start.clipboard, start.layout);
+    let mut core = Core::with(Options::default(), start.clipboard, start.layout);
+    let store = Rc::new(RefCell::new(Store::new(start.recovery)));
+    let lua = Rc::new(Lua::new(start.shipped, start.plugins, start.macros, store.clone()));
+    core.set_scripts(lua.clone());
     let (waker, changed) = (itself.clone(), itself.clone());
     let mut state = State {
         core,
@@ -91,7 +100,8 @@ pub fn run(start: Start, itself: Sender<In>, inbox: Receiver<In>, outbox: Sender
         folders: vec![start.folder],
         keymaps: Keymaps::default(),
         keys_until: None,
-        store: Store::new(start.recovery),
+        lua,
+        store,
         disk: HashMap::new(),
         look_at: Instant::now() + LOOK,
         events: Vec::new(),
@@ -138,6 +148,7 @@ pub fn run(start: Start, itself: Sender<In>, inbox: Receiver<In>, outbox: Sender
 impl State {
     /// An error in Eshvi itself must not take the text along.
     fn guarded(&mut self, f: impl FnOnce(&mut State)) {
+        self.begin();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             f(self);
             self.carry_out();
@@ -148,6 +159,12 @@ impl State {
             self.complain("Something went wrong in Eshvi itself. Save your files and start it again.");
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.copy_all()));
         }
+    }
+
+    /// Before something is typed or done: what macros and plugins have to know.
+    fn begin(&mut self) {
+        let stamps = self.disk.iter().filter_map(|(file, d)| Some((*file, d.stamp?))).collect();
+        self.lua.begin(&self.folders[0], stamps);
     }
 
     /// When to do something without a command.
@@ -162,6 +179,9 @@ impl State {
             self.keys_until = None;
             let keys = self.keymaps.give_up(self.core.mode());
             keys.into_iter().for_each(|k| self.type_key(k));
+            if self.core.holds_text() {
+                self.core.give_up_keys();
+            }
         }
         self.hear_servers();
         let due = |d: &OnDisk| d.changed.is_some_and(|(first, last)| (last + QUIET).min(first + STEADY) <= now);
@@ -230,6 +250,8 @@ impl State {
                 _ => self.help.servers.close(file),
             }
             self.kinds.insert(file, Kind { path, generation, language: language.as_deref().map(Arc::from), indent });
+            let comment = language.as_deref().and_then(|l| self.languages.comment(l));
+            self.lua.set_language(file, language.as_deref().map(|l| (l.to_owned(), comment)));
             self.colors.set_language(file, language);
         }
     }
@@ -303,6 +325,13 @@ impl State {
             // (The servers' languages can have other names now.)
             Command::LanguagesChanged => self.set_servers(None),
             Command::Servers(servers) => self.set_servers(Some(servers)),
+            Command::Plugins { disabled } => {
+                let time = Duration::from_millis(self.core.options().plugintimeout.into());
+                let (bound, wrong) = self.lua.load(&disabled, time);
+                self.core.bind(bound);
+                wrong.into_iter().for_each(|w| self.complain(w));
+            }
+            Command::SaveMacro { from, to } => self.save_macro(from, &to),
             Command::Complete(item) => self.complete(item),
             Command::PickerQuery { id, text } => self.look_for_symbols(id, text),
             Command::Configure { set, keymaps } => {
@@ -333,8 +362,41 @@ impl State {
         let mode = self.core.mode();
         let free = !self.core.is_pending();
         let keys = self.keymaps.key(key, mode, free);
-        self.keys_until = self.keymaps.is_waiting().then(|| Instant::now() + KEYS);
         keys.into_iter().for_each(|k| self.type_key(k));
+        let waits = self.keymaps.is_waiting() || self.core.holds_text();
+        self.keys_until = waits.then(|| Instant::now() + KEYS);
+    }
+
+    // Macros.
+
+    fn macros(&mut self, what: Macro) {
+        match what {
+            Macro::Save { from, to, force } => {
+                if !force && self.lua.path(&to).is_some_and(|p| p.symlink_metadata().is_ok()) {
+                    return self.events.push(Event::MacroExists { from, to });
+                }
+                self.save_macro(from, &to);
+            }
+            Macro::Edit(name) => match self.lua.path(&name) {
+                Some(path) => self.open(&path, None, None),
+                None => self.complain(format!("There is no macro {name}")),
+            },
+            Macro::List => {
+                let item = |(name, path, steps): (String, PathBuf, String)| PickerItem { path, pos: Pos::default(), what: Listed::Symbol { name, kind: "Macro", depth: 0, of: steps } };
+                let items: Vec<PickerItem> = self.lua.all().into_iter().map(item).collect();
+                if items.is_empty() {
+                    return self.say("There are no macros yet: qa records one, and q ends it");
+                }
+                self.pick("Macros", items, false, 0);
+            }
+        }
+    }
+
+    fn save_macro(&mut self, from: char, to: &str) {
+        match self.lua.save(from, to) {
+            Ok(()) => self.say(format!("The macro {from} is :{to} now")),
+            Err(why) => self.complain(why),
+        }
     }
 
     fn act(&mut self, what: Do) {
@@ -422,14 +484,25 @@ impl State {
                         self.core.written(file, result.as_deref().map_err(Clone::clone));
                     }
                     Out::Open { path, split, at } => self.open(Path::new(&path), split, at),
-                    Out::Read { file } => self.read_again(file),
+                    Out::Read { file } => {
+                        let did = files::read_again(&mut self.core, file);
+                        self.note(did);
+                    }
+                    // (A macro's; it said why, where it couldn't be done.)
+                    Out::Did(number) => {
+                        let did = self.lua.did(number);
+                        self.note(Ok(did));
+                    }
                     Out::Ask { what, view, file, pos } => self.asked(what, view, file, pos),
                     Out::Languages { what, names } => self.events.push(Event::Languages { what, names }),
                     Out::PickFiles => self.events.push(Event::PickFiles),
+                    Out::Macro(what) => self.macros(what),
+                    Out::ConfigReload => self.events.push(Event::ConfigReload),
                     Out::Closed { file } => {
-                        self.store.drop(file);
+                        self.store.borrow_mut().drop(file);
                         self.disk.remove(&file);
                         self.kinds.remove(&file);
+                        self.lua.set_language(file, None);
                         self.colors.closed(file);
                         self.changes.closed(file);
                         self.help.closed(file);
@@ -442,7 +515,7 @@ impl State {
 
     /// Nothing that is unsaved is wanted any more.
     fn end(&mut self) {
-        self.core.files().into_iter().for_each(|f| self.store.drop(f));
+        self.core.files().into_iter().for_each(|f| self.store.borrow_mut().drop(f));
         self.ended = true;
         self.events.push(Event::Exited);
     }
@@ -491,26 +564,28 @@ impl State {
     }
 
     fn opened(&self, path: &Path) -> Option<FileId> {
-        self.core.files().into_iter().find(|f| self.path(*f).is_some_and(|p| disk::same(&p, path)))
+        files::opened(&self.core, path)
     }
 
     fn open(&mut self, path: &Path, split: Option<Side>, at: Option<Pos>) {
-        let path = disk::absolute(path, self.folder());
-        let Some(name) = path.to_str() else {
-            return self.complain(format!("{} can't be opened: its name isn't text in UTF-8", path.display()));
-        };
-        if let Some(open) = self.opened(&path) {
-            let path = self.core.path(open).expect("it was found by its path").to_owned();
-            self.core.open(&path, "", split, at);
-            return;
+        let did = files::open(&mut self.core, &self.folders[0], path, split, at);
+        self.note(did);
+    }
+
+    fn note(&mut self, did: Result<Option<Did>, String>) {
+        match did {
+            Ok(None) => {}
+            Ok(Some(Did::Opened { file, stamp })) => self.is_new(file, stamp),
+            Ok(Some(Did::ReadAgain { file, stamp })) => self.is_as_on_disk(file, Some(stamp)),
+            Ok(Some(Did::Written { file, path, stamp })) => {
+                let disk = self.disk.entry(file).or_default();
+                (disk.stamp, disk.other, disk.changed) = (Some(stamp), None, None);
+                self.store.borrow_mut().drop(file);
+                self.help.servers.saved(file);
+                self.events.push(Event::Saved(path));
+            }
+            Err(why) => self.complain(why),
         }
-        let (text, stamp) = match disk::read(&path) {
-            Ok(Some((text, stamp))) => (text, Some(stamp)),
-            Ok(None) => (String::new(), None),
-            Err(why) => return self.complain(format!("{name} can't be opened: {why}")),
-        };
-        let file = self.core.open(name, &text, split, at);
-        self.is_new(file, stamp);
     }
 
     /// Open a file that was read, and show nothing of that but its tab.
@@ -526,22 +601,16 @@ impl State {
         self.look_for_copy(file);
     }
 
-    /// `:e!`
-    fn read_again(&mut self, file: FileId) {
-        let Some(path) = self.path(file) else { return };
-        match disk::read(&path) {
-            Ok(Some((text, stamp))) => {
-                self.core.reload(file, &text);
-                self.is_as_on_disk(file, Some(stamp));
-            }
-            Ok(None) => self.complain(format!("{} isn't there any more", path.display())),
-            Err(why) => self.complain(format!("{} can't be read: {why}", path.display())),
-        }
+    fn is_as_on_disk(&mut self, file: FileId, stamp: Option<Stamp>) {
+        self.take_edits();
+        let disk = self.disk.entry(file).or_default();
+        (disk.stamp, disk.other, disk.changed) = (stamp, None, None);
+        self.store.borrow_mut().drop(file);
     }
 
-    fn is_as_on_disk(&mut self, file: FileId, stamp: Option<Stamp>) {
-        // (What changed the text until now doesn't need a copy.)
-        for out in self.core.take() {
+    /// Tell the others what changed the text until now, which doesn't need a recovery copy.
+    fn take_edits(&mut self) {
+        for out in self.core.take_edits() {
             match out {
                 Out::Edited { file, version, edits } => {
                     self.help.edited(file, version, &edits);
@@ -552,56 +621,21 @@ impl State {
                 _ => {}
             }
         }
-        let disk = self.disk.entry(file).or_default();
-        (disk.stamp, disk.other, disk.changed) = (stamp, None, None);
-        self.store.drop(file);
     }
 
     /// Write a file to its own path, or a copy of it to `to`. The path it was written to.
     fn write(&mut self, file: FileId, to: Option<&str>, force: bool) -> Result<String, String> {
-        let own = self.path(file);
-        let path = match to {
-            Some(to) => disk::absolute(Path::new(to), self.folder()),
-            None => own.clone().ok_or("This file has no name yet (:w name)")?,
-        };
-        let name = path.to_str().ok_or_else(|| format!("{} isn't a name in UTF-8", path.display()))?.to_owned();
-        let to_own = own.as_deref().is_none_or(|own| disk::same(own, &path));
-        if !force {
-            self.may_write(file, &path, own.is_some() && to_own)?;
-        }
-        if own.is_none() && self.opened(&path).is_some() {
-            return Err(format!("{name} is open in another tab"));
-        }
+        let known = self.disk.get(&file).and_then(|d| d.stamp);
+        let target = files::target(&self.core, &self.folders[0], known, file, to, force)?;
+        self.lua.before_save(&mut self.core, file);
+        self.take_edits();
         // If writing goes wrong halfway, this is what there is.
         if self.core.modified(file) {
             self.copy(file);
         }
-        let stamp = disk::write(&path, &self.core.contents(file)).map_err(|why| format!("{name} wasn't saved: {why}"))?;
-        if !to_own {
-            self.say(format!("Written to {name}"));
-            return Ok(name);
-        }
-        let disk = self.disk.entry(file).or_default();
-        (disk.stamp, disk.other, disk.changed) = (Some(stamp), None, None);
-        self.store.drop(file);
-        self.help.servers.saved(file);
-        self.events.push(Event::Saved(path));
-        // (By the path that the core has: `:w` can name the same file in another way.)
-        Ok(own.and_then(|p| p.to_str().map(str::to_owned)).unwrap_or(name))
-    }
-
-    /// Refuse to write over what the user hasn't seen.
-    fn may_write(&self, file: FileId, path: &Path, own: bool) -> Result<(), String> {
-        let name = path.display();
-        let known = self.disk.get(&file).and_then(|d| d.stamp).filter(|_| own);
-        match known {
-            Some(stamp) => match disk::now(path, stamp) {
-                Now::Changed(..) => Err(format!("{name} was changed on disk since it was read. :w! writes over that, :e! reads it again")),
-                _ => Ok(()),
-            },
-            None if path.exists() => Err(format!("{name} exists already (:w! writes over it)")),
-            None => Ok(()),
-        }
+        let (name, did) = target.write(&mut self.core)?;
+        self.note(Ok(did));
+        Ok(name)
     }
 
     /// From a dialog, which asked whether to write over a file.
@@ -673,14 +707,14 @@ impl State {
     fn copy(&mut self, file: FileId) {
         let changed = self.disk.get_mut(&file).and_then(|d| d.changed.take());
         if !self.core.modified(file) {
-            return self.store.drop(file);
+            return self.store.borrow_mut().drop(file);
         }
-        if changed.is_none() && self.store.has(file) {
+        if changed.is_none() && self.store.borrow().has(file) {
             return;
         }
         let stamp = self.disk.get(&file).and_then(|d| d.stamp);
         let path = self.path(file);
-        if let Err(why) = self.store.keep(file, path.as_deref(), stamp, &self.core.contents(file)) {
+        if let Err(why) = self.store.borrow_mut().keep(file, path.as_deref(), stamp, &self.core.contents(file)) {
             log::warn!("no recovery copy of {path:?}: {why}");
         }
     }
@@ -689,7 +723,8 @@ impl State {
     /// its file is opened.
     fn say_what_was_left(&mut self) {
         let mut names = Vec::new();
-        for found in self.store.found() {
+        let left = self.store.borrow().found();
+        for found in left {
             match &found.path {
                 Some(path) => names.push(path.display().to_string()),
                 None => {
@@ -707,10 +742,10 @@ impl State {
 
     fn look_for_copy(&mut self, file: FileId) {
         let Some(path) = self.path(file) else { return };
-        let Some(found) = self.store.found().into_iter().find(|f| f.path.as_ref().is_some_and(|p| disk::same(p, &path))) else { return };
+        let Some(found) = self.store.borrow().found().into_iter().find(|f| f.path.as_ref().is_some_and(|p| disk::same(p, &path))) else { return };
         // What is on disk already is nothing to ask about.
         if found.text().is_ok_and(|text| text == self.core.contents(file)) {
-            self.store.forget(&found);
+            self.store.borrow().forget(&found);
             return self.look_for_copy(file);
         }
         let changed = match (found.disk, self.disk.get(&file).and_then(|d| d.stamp)) {
@@ -735,14 +770,14 @@ impl State {
                     self.carry_out();
                     // (There is a copy at any time.)
                     self.copy(file);
-                    if self.core.modified(file) && !self.store.has(file) {
+                    if self.core.modified(file) && !self.store.borrow().has(file) {
                         return;
                     }
                 }
                 Err(why) => return self.complain(format!("The unsaved text can't be read: {why}")),
             }
         }
-        self.store.forget(&found);
+        self.store.borrow().forget(&found);
         // There can be an older one.
         if !restore {
             self.look_for_copy(file);

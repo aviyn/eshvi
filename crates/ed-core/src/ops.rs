@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use ed_proto::{FileId, Key, Pos};
+use ed_proto::{Covered, FileId, Key, Pos};
 use vimlet::{
     Action, AppliedEdit, ByteOffset, DocumentVersion, DocumentView, EditTarget, HistoryCommand, HostOperation, HostOutcome, HostResult, InsertStyle, Mode,
     Motion, MotionResolver, OperationKind, Operator, Register, ResolvedRange, Shape, TargetRequest, TerminalGeometry, TextObjectKind,
@@ -12,6 +12,7 @@ use vimlet::{
 use crate::file::{File, Selected};
 use crate::keys::Did;
 use crate::registers::Name;
+use crate::scripts::Call;
 use crate::search::{self, Case, Pattern};
 use crate::text::Text;
 use crate::{objects, Core, Out, Search};
@@ -63,6 +64,16 @@ pub enum Target {
     /// `aw` and `aW` on an empty line.
     AroundEmpty,
     AroundEmptyBig,
+    /// A text object of a plugin's, whichever.
+    Plugins,
+}
+
+/// The text objects of plugins have the numbers from here on.
+pub const OBJECTS: u64 = 1 << 32;
+
+/// The target that vimlet knows by this number.
+fn target_of(id: u64) -> Target {
+    if id >= OBJECTS { Target::Plugins } else { TARGETS[id as usize] }
 }
 
 const TARGETS: [Target; 23] = [
@@ -249,7 +260,7 @@ impl Core {
         self.edited(id, edits);
     }
 
-    fn edited(&mut self, id: FileId, edits: Vec<ed_proto::Edit>) {
+    pub(crate) fn edited(&mut self, id: FileId, edits: Vec<ed_proto::Edit>) {
         if edits.is_empty() {
             return;
         }
@@ -342,6 +353,7 @@ impl Core {
                 let edits = self.edit(changes, cursor.0, *selection, *transaction);
                 applied(self, edits)
             }
+            OperationKind::History { .. } if !self.may("undo, as it is one step itself") => HostOutcome::Rejected,
             OperationKind::History { command, count } => {
                 let cursor = match command {
                     HistoryCommand::Undo => self.undo(false, *count),
@@ -375,13 +387,57 @@ impl Core {
                 None => HostOutcome::Rejected,
             },
             OperationKind::Resolve { request, count } => self.find(*request, *count)?,
-            // (`gq` and `gc`, which Eshvi doesn't have.)
-            OperationKind::Transform { .. } => HostOutcome::Rejected,
+            // (`gq`, which stands for the plugins' operators.)
+            OperationKind::Transform { range, .. } => match self.keys.operates_for() {
+                Some(id) => self.plugins_operator(id, range),
+                None => HostOutcome::Rejected,
+            },
         };
         if outcome == HostOutcome::Rejected {
             self.keys.failed = true;
         }
         Some(self.result(op, outcome))
+    }
+
+    /// The operator is a plugin's: note what it is for, as it can only run once vimlet is through.
+    fn plugins_operator(&mut self, id: u64, range: &ResolvedRange) -> HostOutcome {
+        self.note_register();
+        self.keys.note_operator(id);
+        let text = &self.file().text;
+        let end = text.len();
+        let from = range.ranges.iter().map(|r| r.start.0).min().unwrap_or(0).min(end);
+        let to = range.ranges.iter().map(|r| r.end.0).max().unwrap_or(0).min(end);
+        let shape = match range.shape {
+            Shape::Character => ed_proto::Shape::Chars,
+            Shape::Line => ed_proto::Shape::Lines,
+            Shape::Block { .. } => ed_proto::Shape::Block,
+        };
+        let last = last_line(text, from, to, shape);
+        self.keys.call = Some(Call::Operator { id, on: Covered { from: text.pos(from), to: text.pos(to), last, shape } });
+        let view = self.view_mut();
+        (view.cursor, view.selection, view.want) = (from, None, None);
+        // (As if there had been something to change: only then `.` repeats it.)
+        let nothing = AppliedEdit { range: TextRange::new(from, from), removed: String::new(), inserted: String::new() };
+        HostOutcome::Applied { edits: vec![nothing], changed: false }
+    }
+
+    fn plugins_object(&mut self, id: u64, count: usize) -> HostOutcome {
+        match self.ask_for_object(id, count.max(1)) {
+            Ok(Some(range)) => {
+                let text = &self.file().text;
+                let (from, to) = (text.at(range.start), text.at(range.end));
+                if from >= to {
+                    return HostOutcome::Rejected;
+                }
+                self.keys.object_start = Some(from);
+                HostOutcome::Target(ResolvedRange::character(from, to))
+            }
+            Ok(None) => HostOutcome::Rejected,
+            Err(error) => {
+                self.complain(error);
+                HostOutcome::Rejected
+            }
+        }
     }
 
     /// `.` uses the register of the change it repeats.
@@ -422,7 +478,7 @@ impl Core {
                 self.keys.keep_column = deleting && all_lines;
                 let lines = match target {
                     _ if !by_characters(target) => None,
-                    EditTarget::Host(TargetRequest::Syntax { id }) if !deleting && matches!(TARGETS[id as usize], Target::AroundEmpty | Target::AroundEmptyBig) => None,
+                    EditTarget::Host(TargetRequest::Syntax { id }) if !deleting && matches!(target_of(id), Target::AroundEmpty | Target::AroundEmptyBig) => None,
                     // (On an empty last line there is nothing for `dw`.)
                     _ if deleting && self.view().cursor == text.len() && text.ends_empty() && range.end > text.len() => {
                         (self.keys.text_length, self.keys.nothing) = (text.len(), true);
@@ -433,7 +489,7 @@ impl Core {
                     // (These take the empty line that they end at.)
                     EditTarget::Host(TargetRequest::Syntax { id })
                         if deleting
-                            && matches!(TARGETS[id as usize], Target::AroundEmpty | Target::AroundEmptyBig | Target::BackEnd | Target::BackEndBig)
+                            && matches!(target_of(id), Target::AroundEmpty | Target::AroundEmptyBig | Target::BackEnd | Target::BackEndBig)
                             && range.end == text.start(text.line_of(range.end))
                             && range.start == text.start(text.line_of(range.start)) =>
                     {
@@ -489,7 +545,7 @@ impl Core {
                 }
                 let object = match target {
                     EditTarget::Host(TargetRequest::Syntax { id }) => {
-                        matches!(TARGETS[id as usize], Target::InRound | Target::InCurly | Target::InSquare | Target::InAngle | Target::InTag | Target::Tag | Target::Match | Target::MatchBefore)
+                        matches!(target_of(id), Target::InRound | Target::InCurly | Target::InSquare | Target::InAngle | Target::InTag | Target::Tag | Target::Match | Target::MatchBefore | Target::Plugins)
                     }
                     target => matches!(target, EditTarget::Object(..)),
                 };
@@ -952,9 +1008,11 @@ impl Core {
                 return Some(HostOutcome::Target(block));
             }
             TargetRequest::Geometry { .. } => return Some(HostOutcome::Rejected),
-            TargetRequest::Syntax { id } => TARGETS[id as usize],
+            TargetRequest::Syntax { id } if id >= OBJECTS => return Some(self.plugins_object(id - OBJECTS, count)),
+            TargetRequest::Syntax { id } => target_of(id),
         };
         Some(match target {
+            Target::Plugins => HostOutcome::Rejected,
             Target::Place => {
                 let to = self.keys.to;
                 HostOutcome::Target(ResolvedRange::character(to, to))
@@ -1223,9 +1281,17 @@ fn by_characters(target: EditTarget) -> bool {
             !matches!(motion, Motion::Down | Motion::Up | Motion::FirstLine | Motion::LastLine | Motion::Percent | Motion::NextLineFirstNonBlank)
         }
         EditTarget::Host(TargetRequest::Mark { linewise, .. }) => !linewise,
-        EditTarget::Host(TargetRequest::Syntax { id }) => !matches!(TARGETS[id as usize], Target::Top | Target::Middle | Target::Bottom),
+        EditTarget::Host(TargetRequest::Syntax { id }) => !matches!(target_of(id), Target::Top | Target::Middle | Target::Bottom),
         _ => true,
     }
+}
+
+/// The last line of what is from `from` to `to`, which isn't in it.
+pub fn last_line(text: &Text, from: usize, to: usize, shape: ed_proto::Shape) -> u32 {
+    let line = text.line_of(to);
+    // (It ends where that line starts, unless it is the text's last one, and empty.)
+    let before = to > from && to == text.start(line) && (shape != ed_proto::Shape::Lines || to < text.len());
+    (line - usize::from(before)) as u32
 }
 
 fn no_yank() -> Register {

@@ -3,10 +3,12 @@
 
 mod key;
 mod messages;
+mod scripts;
 mod servers;
 
-pub use key::{keys, Key};
+pub use key::{keys, notation, Key};
 pub use messages::*;
+pub use scripts::*;
 pub use servers::*;
 
 /// A place in a file: its line, and the byte in that line, both from 0. Never a column on the

@@ -27,9 +27,24 @@ pub struct History {
     done: Vec<Step>,
     undone: Vec<Step>,
     open: bool,
+    /// The next change isn't a part of the last one, even if it is right behind it.
+    fresh: bool,
     last_id: u64,
     /// The state (`state`) that is on disk.
     saved: Option<u64>,
+    /// While a plugin runs: what could be redone before it changed something.
+    kept: Option<Vec<Step>>,
+}
+
+/// A point to go back to (`History::mark`).
+#[derive(Clone, Copy, Debug)]
+pub struct Mark {
+    /// How many steps there are, and how many changes the open one has.
+    steps: usize,
+    changes: usize,
+    lost: usize,
+    open: bool,
+    first: bool,
 }
 
 impl History {
@@ -39,7 +54,10 @@ impl History {
     }
 
     pub fn record(&mut self, change: Change, before: Pos) {
-        self.undone.clear();
+        let undone = std::mem::take(&mut self.undone);
+        if let Some(kept) = self.kept.as_mut().filter(|k| k.is_empty()) {
+            *kept = undone;
+        }
         if !self.open {
             self.open = true;
             self.last_id += 1;
@@ -48,12 +66,50 @@ impl History {
         let step = self.done.last_mut().expect("the open step");
         // (Typed text, a character at a time.)
         if let Some(last) = step.changes.last_mut() {
-            if change.removed.is_empty() && last.at + last.inserted.len() == change.at {
+            if !self.fresh && change.removed.is_empty() && last.at + last.inserted.len() == change.at {
                 last.inserted.push_str(&change.inserted);
                 return;
             }
         }
+        self.fresh = false;
         step.changes.push(change);
+    }
+
+    /// From here on it can be undone as if it had never been (`roll_back`), until `keep`.
+    pub fn mark(&mut self) -> Mark {
+        let first = self.kept.is_none();
+        self.kept.get_or_insert_with(Vec::new);
+        // (A change after this isn't part of the one before.)
+        self.fresh = true;
+        let open = self.done.last().filter(|_| self.open);
+        Mark { steps: self.done.len(), changes: open.map_or(0, |s| s.changes.len()), lost: open.map_or(0, |s| s.lost.len()), open: self.open, first }
+    }
+
+    pub fn keep(&mut self, mark: Mark) {
+        self.fresh = false;
+        if mark.first {
+            self.kept = None;
+        }
+    }
+
+    /// Take out what was recorded since `mark`: the changes, the last one first, and the marks
+    /// they deleted.
+    pub fn roll_back(&mut self, mark: Mark) -> (Vec<Change>, Vec<(char, Pos)>) {
+        let (mut changes, mut lost) = (Vec::new(), Vec::new());
+        for step in self.done.drain(mark.steps..).rev() {
+            changes.extend(step.changes.into_iter().rev());
+            lost.extend(step.lost);
+        }
+        if let Some(step) = self.done.last_mut().filter(|_| mark.open) {
+            changes.extend(step.changes.drain(mark.changes..).rev());
+            lost.extend(step.lost.drain(mark.lost..));
+        }
+        self.open = mark.open;
+        if let Some(kept) = self.kept.as_mut().filter(|_| !changes.is_empty() && mark.first) {
+            self.undone = std::mem::take(kept);
+        }
+        self.keep(mark);
+        (changes, lost)
     }
 
     /// The marks that the last change deleted.

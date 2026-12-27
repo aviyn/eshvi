@@ -177,6 +177,9 @@ impl Window {
             folder: opening.folder.clone().unwrap_or_else(|| folders.home().to_owned()),
             recovery: folders.recovery(),
             logs: folders.logs(),
+            shipped: crate::config::PLUGINS,
+            plugins: folders.plugins(),
+            macros: folders.macros(),
             clipboard,
             layout: Box::new(Cells),
             languages: languages.clone(),
@@ -340,8 +343,9 @@ impl Window {
         }
         for news in self.setup.hear() {
             match news {
-                News::Init { set, keymaps, servers } => {
+                News::Init { set, keymaps, servers, disabled } => {
                     self.configure(set, keymaps);
+                    self.send(Command::Plugins { disabled });
                     self.send(Command::Servers(servers));
                 }
                 News::Languages => self.send(Command::LanguagesChanged),
@@ -400,6 +404,12 @@ impl Window {
             Event::RecoveryFound { file, name, time, changed } => self.ask(dialogs::Question::Recover { file, name, time, changed }),
             Event::Languages { what, names } => self.setup.languages(what, names),
             Event::PickFiles => self.pick_files(ctx),
+            Event::ConfigReload => {
+                self.editor.push_message("echo", "The settings and plugins were read again");
+                self.setup.run();
+                self.read_config(ctx);
+            }
+            Event::MacroExists { from, to } => self.ask(dialogs::Question::Macro { from, to }),
             Event::Pick(picker) => self.pick(ctx, picker),
             Event::PickerItems { id, items } => self.found(id, items),
             Event::Popup(popup) => self.help.set_popup(popup),
@@ -419,7 +429,7 @@ impl Window {
 
     fn saved(&mut self, ctx: &egui::Context, path: &Path) {
         let is = |p: PathBuf| p == path || p.canonicalize().is_ok_and(|p| path.canonicalize().is_ok_and(|q| p == q));
-        if is(self.folders.init_lua()) {
+        if is(self.folders.init_lua()) || path.starts_with(self.folders.plugins()) {
             self.setup.run();
         } else if is(self.folders.config_toml()) || path.starts_with(self.folders.themes()) {
             self.read_config(ctx);

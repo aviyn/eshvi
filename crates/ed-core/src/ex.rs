@@ -26,6 +26,9 @@ pub struct Command<'a> {
     pub name: &'a str,
     pub bang: bool,
     pub args: &'a str,
+    /// The same three for a name with digits and `_` in it, which a macro's or a plugin's can
+    /// have: `:s1` is that, or `:s` with `1`.
+    pub long: Option<(&'a str, bool, &'a str)>,
 }
 
 /// An address that `text` starts with, and what is after it.
@@ -86,6 +89,12 @@ pub fn parse(text: &str) -> Result<Command<'_>, String> {
     };
     let rest = rest.trim_start();
     let end = rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len());
+    let long = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
+    let long = (end > 0 && long > end).then(|| {
+        let (name, rest) = rest.split_at(long);
+        let args = rest.strip_prefix('!');
+        (name, args.is_some(), args.unwrap_or(rest).trim_start())
+    });
     let (name, rest) = rest.split_at(end);
     // (`:s!a!b!` has it as its delimiter.)
     let (bang, args) = match rest.strip_prefix('!') {
@@ -95,7 +104,7 @@ pub fn parse(text: &str) -> Result<Command<'_>, String> {
     if name.is_empty() && !args.trim().is_empty() {
         return Err(format!("Not a command: {}", rest.trim()));
     }
-    Ok(Command { from, to, name, bang, args: args.trim_start() })
+    Ok(Command { from, to, name, bang, args: args.trim_start(), long })
 }
 
 #[cfg(test)]
@@ -131,5 +140,7 @@ mod tests {
         assert_eq!(read("s!a!b!"), ("s", false, "!a!b!"));
         assert_eq!(read("m$"), ("m", false, "$"));
         assert_eq!(read("normal Ax "), ("normal", false, "Ax "));
+        assert_eq!(parse("2let_line2! 3").unwrap().long, Some(("let_line2", true, "3")));
+        assert_eq!((parse("d3").unwrap().long, parse("d 3").unwrap().long, parse("3").unwrap().long), (Some(("d3", false, "")), None, None));
     }
 }

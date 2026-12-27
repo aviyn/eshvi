@@ -50,13 +50,21 @@ impl Core {
         self.reveal(self.active);
     }
 
+    /// What was inserted until now is a step to undo, and what follows is another.
+    pub(crate) fn break_insertion(&mut self) {
+        self.put_cursor(self.view().cursor);
+    }
+
     /// Give up what is being typed: a command that isn't complete, or the line after `:`.
     fn cancel(&mut self) {
+        if self.is_inserting() {
+            // (Typed text that could have become a plugin's keys.)
+            self.flush_bound();
+        }
         if self.line.is_some() || self.confirm.is_some() {
             self.press(Key::Esc);
         }
-        let inserting = matches!(self.view().state.mode(), Mode::Insert | Mode::Replace);
-        if !inserting && self.is_pending() {
+        if !self.is_inserting() && self.is_pending() {
             self.end_pending();
         }
     }

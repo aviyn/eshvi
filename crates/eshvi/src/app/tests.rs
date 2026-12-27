@@ -9,6 +9,7 @@ use egui_kittest::Harness;
 use super::*;
 use crate::splits::Placed;
 
+mod scripts;
 mod servers;
 
 /// A home folder of its own, with a folder to work in.

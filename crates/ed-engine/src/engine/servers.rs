@@ -574,7 +574,7 @@ impl State {
         }
     }
 
-    fn pick(&mut self, title: &str, items: Vec<PickerItem>, live: bool, selected: usize) {
+    pub(super) fn pick(&mut self, title: &str, items: Vec<PickerItem>, live: bool, selected: usize) {
         let modified = self.core.files().into_iter().filter(|f| self.core.modified(*f));
         let unsaved = modified.filter_map(|f| Some((self.path(f)?, self.core.rope(f).to_string()))).collect();
         self.events.push(Event::Pick(Picker { title: title.into(), items, live, selected, unsaved }));

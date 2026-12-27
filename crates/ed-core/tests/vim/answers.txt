@@ -247,3 +247,30 @@ one Two|1,1|V:one two\n
 a-b-c|1,1|V:a/b/c\n
 X two\nthree|2,1|V:one two\n
 one \nfour|1,4|v:two three\n
+a x c\na x c\na b c|3,1|V:a b c\n
+a yy c\na yy c\na yy c|3,1|V:a b c\n
+foo bar\nbar oo\noo foo|3,1|v:f
+foo foo|1,1|V:foo\n
+foo Xar\nXar foo\nfoo foo|1,5|V:foo bar\n
+acd acd acd\nfour five|2,1|v:three
+ab x ab x ab x\nfour five|2,1|v:three
+  three\nfour five|1,3|v:two
+x x three\nfour five|1,5|v:two
+one wdtwo three\nfour five|1,6|V:one two three\n
+one two,\n- \nthree four,\n- \nfive six|5,2|V:one two\n
+one tx\nthree fox\nfive sx|3,7|V:one two\n
+one twxo\nthree fouxr\nfive sixx|3,8|V:one two\n
+ne two\nhree four\nive six|3,1|v:f
+ne two\nthree four\nfive six|2,1|v:o
+onE two\nthrEE four\nfivE six|3,1|V:one two\n
+onE two\nthrEe four\nfive six|2,1|V:one two\n
+one twoone\nthree fourone\nfive sixone|3,11|v:one
+ne two\nhree four\nive six|3,1|v:i
+one two\nthree four\nfive six|1,1|V:one two\n
+a!\nb!\nc?!\nd?!\ne?!\nf?|6,2|V:a\n
+a!\nb!\nc!\nd!\ne\nf|5,1|V:a\n
+c d e f g|1,1|v:b 
+x2\nx3\nx4\nx4|4,2|V:x1\n
+yz\nxyz\nxyz\nx4|4,2|V:x1\n
+abx1\nababx2\nabx3\nx4|3,1|V:x1\n
+x2\nx3\nx1\nx4|3,1|V:x1\n

@@ -108,12 +108,50 @@ pub fn keys(notation: &str) -> Vec<Key> {
     keys
 }
 
+/// The other way around: `keys` gives the same keys for it, but for a `Text`, which has no name.
+/// That is written as its characters.
+pub fn notation(keys: &[Key]) -> String {
+    let mut out = String::new();
+    for key in keys {
+        match key {
+            Key::Char('<') => out.push_str("<lt>"),
+            Key::Char(c) => out.push(*c),
+            Key::Ctrl(' ') => out.push_str("<C-Space>"),
+            Key::Ctrl(c) => out.extend(["<C-", c.encode_utf8(&mut [0; 4]), ">"]),
+            Key::Text(text) => out.push_str(&text.replace('<', "<lt>")),
+            Key::Esc => out.push_str("<Esc>"),
+            Key::Enter => out.push_str("<CR>"),
+            Key::Tab => out.push_str("<Tab>"),
+            Key::ShiftTab => out.push_str("<S-Tab>"),
+            Key::Backspace => out.push_str("<BS>"),
+            Key::Delete => out.push_str("<Del>"),
+            Key::Left => out.push_str("<Left>"),
+            Key::Right => out.push_str("<Right>"),
+            Key::Up => out.push_str("<Up>"),
+            Key::Down => out.push_str("<Down>"),
+            Key::Home => out.push_str("<Home>"),
+            Key::End => out.push_str("<End>"),
+            Key::PageUp => out.push_str("<PageUp>"),
+            Key::PageDown => out.push_str("<PageDown>"),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn notation() {
+    fn notation_of_keys() {
+        for text in ["dw", "<C-w>v", "a<lt>b<Esc>", "<Up><S-Tab><PageDown><C-Space><C-\\>", "f <Space>", "\"ayiw", "f<CR><Tab><BS><Del>"] {
+            assert_eq!(keys(&notation(&keys(text))), keys(text), "{text}");
+        }
+        assert_eq!(notation(&keys("d/a<lt>b<cr>")), "d/a<lt>b<CR>");
+    }
+
+    #[test]
+    fn names_of_keys() {
         assert_eq!(keys("<C-w>v"), [Key::Ctrl('w'), Key::Char('v')]);
         assert_eq!(keys("a<lt>b<Esc>"), [Key::Char('a'), Key::Char('<'), Key::Char('b'), Key::Esc]);
         assert_eq!(keys("<C-I><C-[><C-M>"), [Key::Tab, Key::Esc, Key::Enter]);

@@ -1,15 +1,15 @@
 //! The `:` commands.
 
 use std::ops::Range;
-use std::rc::Rc;
 
-use ed_proto::{Key, Pos};
+use ed_proto::{Key, Lines, Pos};
 use vimlet::{Register, Shape};
 
 use crate::ex::{self, Address, Base};
 use crate::registers::Name;
+use crate::scripts::Call;
 use ed_proto::Side;
-use crate::{Ask, Core, Languages, Out};
+use crate::{Ask, Core, Languages, Macro, Out};
 
 /// The names, and the shortest way to write each.
 const NAMES: &[(&str, &str)] = &[
@@ -48,7 +48,30 @@ const NAMES: &[(&str, &str)] = &[
     ("TSInstall", "TSInstall"),
     ("TSUpdate", "TSUpdate"),
     ("TSUninstall", "TSUninstall"),
+    ("lua", "lua"),
+    ("macro", "mac"),
+    ("ConfigReload", "ConfigReload"),
 ];
+
+/// Those that only change the file's text, which is all that a plugin may do.
+const OF_TEXT: &[&str] = &["substitute", "delete", "move", "copy", "t", "sort", "normal", "nohlsearch"];
+
+/// The command that `name` is, or is short for.
+fn built_in(name: &str) -> Option<&'static str> {
+    NAMES.iter().find(|(long, short)| long.starts_with(name) && name.len() >= short.len()).map(|(long, _)| *long)
+}
+
+/// Whether a plugin's command or a macro can have this name, or why not.
+pub fn new_name(name: &str) -> Result<(), String> {
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic()) || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(format!("{name:?} can't be a command's name: that has letters, digits and _, and starts with a letter"));
+    }
+    // (`:d3` is the third line's.)
+    if built_in(name.trim_end_matches(|c: char| c.is_ascii_digit())).is_some() {
+        return Err(format!("Eshvi has a command :{name} itself"));
+    }
+    Ok(())
+}
 
 /// `:normal` in a macro in a `:normal`, and so on.
 const NORMALS: usize = 50;
@@ -56,7 +79,11 @@ const NORMALS: usize = 50;
 impl Core {
     /// Do what was typed after `:`.
     pub(crate) fn execute(&mut self, text: &str) -> Result<(), String> {
-        let command = ex::parse(text)?;
+        let mut command = ex::parse(text)?;
+        let known = |name: &str| self.scripts.command(name).is_some() || (name.len() > 1 && self.scripts.has_macro(name));
+        if let Some((name, bang, args)) = command.long.filter(|(name, ..)| known(name)) {
+            (command.name, command.bang, command.args) = (name, bang, args);
+        }
         let lines = self.lines_of(&command)?;
         if command.name.is_empty() {
             // Only a line's number: go there.
@@ -66,8 +93,10 @@ impl Core {
             }
             return Ok(());
         }
-        let found = NAMES.iter().find(|(long, short)| long.starts_with(command.name) && command.name.len() >= short.len());
-        let Some((name, _)) = found else { return Err(format!("There is no command :{}", command.name)) };
+        let Some(name) = &built_in(command.name) else { return self.scripts_command(&command, lines) };
+        if self.keys.confined && !OF_TEXT.contains(name) {
+            return Err(format!("A plugin can't do :{name}, only what changes its file's text"));
+        }
         let args = command.args;
         let words = args.trim();
         let path = || Some(words.to_owned()).filter(|p| !p.is_empty());
@@ -96,7 +125,7 @@ impl Core {
                 self.out.push(Out::Quit);
             }
             "edit" => match path() {
-                Some(path) => self.out.push(Out::Open { path, split: None, at: None }),
+                Some(path) => self.ask_for(Out::Open { path, split: None, at: None }),
                 None => {
                     if !command.bang {
                         self.keep_changes(file)?;
@@ -104,7 +133,7 @@ impl Core {
                     if self.file().path.is_none() {
                         return Err("This file has no name yet".into());
                     }
-                    self.out.push(Out::Read { file });
+                    self.ask_for(Out::Read { file });
                 }
             },
             "bnext" => drop(self.go_to_tab(None, 1)),
@@ -112,7 +141,7 @@ impl Core {
             "split" | "vsplit" => {
                 let side = if *name == "split" { Side::Up } else { Side::Left };
                 match path() {
-                    Some(path) => self.out.push(Out::Open { path, split: Some(side), at: None }),
+                    Some(path) => self.ask_for(Out::Open { path, split: Some(side), at: None }),
                     None => self.split(side),
                 }
             }
@@ -161,8 +190,68 @@ impl Core {
                 }
                 self.out.push(Out::Languages { what, names });
             }
+            "lua" if words.is_empty() => return Err(":lua needs code".into()),
+            "lua" => return self.run_script(&Call::Code(words.to_owned())).map(drop).map_err(|stopped| stopped.text),
+            "macro" => return self.macros(words, command.bang),
+            "ConfigReload" => self.out.push(Out::ConfigReload),
             _ => unreachable!("a command in the list"),
         }
+        Ok(())
+    }
+
+    /// A plugin's command, or a macro with a name.
+    fn scripts_command(&mut self, command: &ex::Command, lines: Option<(usize, usize)>) -> Result<(), String> {
+        let name = command.name;
+        let last = self.file().text.last_line();
+        if let Some(takes) = self.scripts.command(name) {
+            let here = self.pos().line as usize;
+            let lines = match (lines, takes) {
+                (Some(_), Lines::None) => return Err(format!(":{name} takes no lines")),
+                (Some((0, _)), _) => return Err("There is no line 0".into()),
+                (Some((from, to)), _) => Some((from - 1, to - 1)),
+                (None, Lines::None) => None,
+                (None, Lines::Cursor) => Some((here, here)),
+                (None, Lines::All) => Some((0, last)),
+            };
+            let call = Call::Command { name: name.to_owned(), lines, bang: command.bang, text: command.args.to_owned() };
+            return self.run_script(&call).map(drop).map_err(|stopped| stopped.text);
+        }
+        if name.len() < 2 || !self.scripts.has_macro(name) {
+            return Err(format!("There is no command :{name}"));
+        }
+        if lines.is_some() || !command.args.trim().is_empty() {
+            return Err(format!(":{name} is a macro, and takes nothing"));
+        }
+        self.play_macro(name, 1)
+    }
+
+    /// `:macro save|run|edit|list`
+    fn macros(&mut self, args: &str, bang: bool) -> Result<(), String> {
+        let words: Vec<&str> = args.split_whitespace().collect();
+        let letter = |name: &str| name.len() == 1 && name.starts_with(|c: char| c.is_ascii_lowercase());
+        let what = match &words[..] {
+            ["list"] => Macro::List,
+            ["run", name] => return self.play_macro(name, 1),
+            ["edit", name] if self.scripts.has_macro(name) => Macro::Edit((*name).to_owned()),
+            ["edit", name] => return Err(format!("There is no macro {name}")),
+            [save @ ("save" | "save!"), from @ .., to] if from.len() < 2 && from.iter().all(|f| letter(f)) => {
+                let from = from.first().and_then(|f| f.chars().next()).or_else(|| self.keys.letter());
+                let from = from.ok_or("Which macro? (:macro save a name)")?;
+                if to.len() < 2 {
+                    return Err("The name needs two letters at least: one is for q".into());
+                }
+                new_name(to)?;
+                if self.scripts.command(to).is_some() {
+                    return Err(format!("A plugin has a command :{to}"));
+                }
+                if !self.scripts.has_macro(&from.to_string()) {
+                    return Err(format!("There is no macro {from}"));
+                }
+                Macro::Save { from, to: (*to).to_owned(), force: bang || *save == "save!" }
+            }
+            _ => return Err("It is :macro save name (or save a name), run name, edit name, or list".into()),
+        };
+        self.out.push(Out::Macro(what));
         Ok(())
     }
 
@@ -328,7 +417,7 @@ impl Core {
         if self.keys.normals >= NORMALS {
             return Err(":normal calls itself without an end".into());
         }
-        let keys: Rc<[Key]> = keys.chars().map(Key::typing).collect();
+        let keys: Vec<Key> = keys.chars().map(Key::typing).collect();
         self.keys.normals += 1;
         match lines {
             None => self.play_normal(&keys),
@@ -380,7 +469,7 @@ impl Core {
         }
         of.history.close();
         of.writing = Some(of.history.state());
-        self.out.push(Out::Write { file, path, force });
+        self.ask_for(Out::Write { file, path, force });
         Ok(())
     }
 

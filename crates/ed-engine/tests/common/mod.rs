@@ -9,6 +9,13 @@ use std::time::{Duration, Instant};
 use ed_engine::{Cells, Engine, Private, Start};
 use ed_proto::*;
 
+/// The app's plugins.
+pub const SHIPPED: [(&str, &str); 3] = [
+    ("align.lua", include_str!("../../../eshvi/plugins/align.lua")),
+    ("comment.lua", include_str!("../../../eshvi/plugins/comment.lua")),
+    ("sort.lua", include_str!("../../../eshvi/plugins/sort.lua")),
+];
+
 /// A folder that goes away with the test.
 pub struct Folder(pub PathBuf);
 
@@ -62,6 +69,9 @@ impl App {
             folder: folder.0.join("work"),
             recovery: folder.0.join("recovery"),
             logs: folder.0.join("logs"),
+            shipped: &SHIPPED,
+            plugins: folder.0.join("plugins"),
+            macros: folder.0.join("macros"),
             clipboard: Box::new(Private::default()),
             layout: Box::new(Cells),
             languages: languages.clone(),
