@@ -7,6 +7,8 @@ publish = false
 
 # No Neovim here, nor in what these depend on (`tests/no_neovim.rs`).
 [dependencies]
+ed-lua.workspace = true
+ed-syntax.workspace = true
 grid.workspace = true
 ui.workspace = true
 anyhow.workspace = true

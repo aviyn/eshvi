@@ -238,7 +238,7 @@ fn a_long_line_is_cut_around_its_first_match() {
 /// language syntect doesn't know stays plain.
 #[test]
 fn a_grep_line_is_colored_in_its_files_language() {
-    let theme = syntect::highlighting::ThemeSet::load_defaults().themes["base16-ocean.dark"].clone();
+    let theme = crate::syntect_colors::Theme(syntect::highlighting::ThemeSet::load_defaults().themes["base16-ocean.dark"].clone());
     let fg = Color32::WHITE;
     let colors = snippet_colors("let n = \"text\"; // note", "crates/a/src/lib.rs", &theme, fg);
     let color_of = |word: &str| {

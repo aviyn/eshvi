@@ -29,6 +29,7 @@ use nvim_bridge::gui::{PickerChoice, PickerOpen};
 
 use crate::fonts::GridFonts;
 use crate::icons::{IconTextures, IconTheme};
+use ui::code::CodeColors;
 use crate::popup::{truncate_to_width, mix, PopupTheme};
 use crate::popupmenu::{row_height, MAX_VISIBLE};
 use crate::renderer::CellMetrics;
@@ -1004,14 +1005,14 @@ pub struct Look<'a> {
     /// `[picker] preview`.
     pub preview: PreviewPlacement,
     /// The syntax colors grep's lines are drawn in (the diff view's).
-    pub syntax: Option<&'a syntect::highlighting::Theme>,
+    pub syntax: Option<&'a crate::syntect_colors::Theme>,
 }
 
 /// A grep match's line colored in `path`'s language (by its extension), as
 /// the diff view colors code; none for a language syntect doesn't know.
-pub fn snippet_colors(text: &str, path: &str, theme: &syntect::highlighting::Theme, fg: Color32) -> Vec<(Range<usize>, preview::Style)> {
+pub fn snippet_colors(text: &str, path: &str, theme: &crate::syntect_colors::Theme, fg: Color32) -> Vec<(Range<usize>, preview::Style)> {
     let lang = crate::diff_view::source::language(path);
-    let spans = crate::markdown::spans(&[text.to_owned()], std::slice::from_ref(&(0..1)), lang, theme, fg);
+    let spans = theme.spans(&[text.to_owned()], std::slice::from_ref(&(0..1)), lang, fg);
     let line = spans.and_then(|lines| lines.into_iter().next().flatten()).unwrap_or_default();
     line.into_iter().map(|s| (s.start..s.end, preview::Style { fg: Some(s.color), bold: s.bold, italic: s.italic })).collect()
 }

@@ -600,7 +600,7 @@ fn colors_are_made_again_when_the_theme_changes() {
     let mut v = view(&r, 1);
     settle(&mut v);
     assert!(v.sections[0].loaded.as_ref().unwrap().colors.is_none());
-    let theme = std::sync::Arc::new(syntect::highlighting::ThemeSet::load_defaults().themes["base16-ocean.dark"].clone());
+    let theme = std::sync::Arc::new(crate::syntect_colors::Theme(syntect::highlighting::ThemeSet::load_defaults().themes["base16-ocean.dark"].clone()));
     v.set_coloring(Some(Coloring { theme: theme.clone(), fg: egui::Color32::WHITE }));
     assert!(v.sections[0].stale);
     settle(&mut v);
@@ -724,7 +724,7 @@ fn pic_harness_mode(name: &str, theme: &str, layout: Layout, size: Vec2, mode: M
     // The syntax theme as the app makes it from a colorscheme: here a bundled one.
     let set = syntect::highlighting::ThemeSet::load_defaults();
     let syntax = if theme == "dark" { "base16-ocean.dark" } else { "InspiredGitHub" };
-    view.set_coloring(Some(Coloring { theme: std::sync::Arc::new(set.themes[syntax].clone()), fg: chrome.fg }));
+    view.set_coloring(Some(Coloring { theme: std::sync::Arc::new(crate::syntect_colors::Theme(set.themes[syntax].clone())), fg: chrome.fg }));
     view.viewport_h = size.y;
     settle(&mut view);
     f(&mut view);
@@ -1439,7 +1439,7 @@ fn long_file_view(name: &str, lines: usize) -> (DiffView, Repo) {
     let file = FileSpec { path: "a.rs".into(), ..spec(0) };
     let req = Request { files: Files::List(vec![file]), ..request(&r, 1, None) };
     let mut v = DiffView::new(req, Options::default(), || {});
-    let theme = syntect::highlighting::ThemeSet::load_defaults().themes["base16-ocean.dark"].clone();
+    let theme = crate::syntect_colors::Theme(syntect::highlighting::ThemeSet::load_defaults().themes["base16-ocean.dark"].clone());
     v.set_coloring(Some(Coloring { theme: std::sync::Arc::new(theme), fg: Color32::WHITE }));
     (v, r)
 }

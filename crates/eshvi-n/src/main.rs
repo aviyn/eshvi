@@ -46,6 +46,7 @@ mod side_bar;
 mod state_file;
 #[cfg(test)]
 mod style_check;
+mod syntect_colors;
 mod terminal_view;
 mod trash_can;
 mod tree_view;

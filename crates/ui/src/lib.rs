@@ -3,6 +3,7 @@
 //! neither Neovim nor eshvi's engine: each app fills the grid its own way.
 
 pub mod cmdline;
+pub mod code;
 pub mod fonts;
 pub mod images;
 pub mod markdown;

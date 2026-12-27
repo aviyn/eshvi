@@ -1,0 +1,9 @@
+[package]
+name = "ed-lua"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+mlua.workspace = true

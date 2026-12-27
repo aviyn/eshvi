@@ -88,7 +88,7 @@ pub struct LspPopups {
     /// Rows to scroll the documentation by, for its next frame.
     docs_scroll: i64,
     /// Syntax theme for code in popups, from the colorscheme.
-    syntax: Option<Arc<syntect::highlighting::Theme>>,
+    syntax: Option<Arc<crate::syntect_colors::Theme>>,
     pub limits: PopupLimits,
 }
 
@@ -119,7 +119,7 @@ fn severity_color(editor: &Editor, sev: Severity) -> Color32 {
 
 impl LspPopups {
     /// The code theme from the colorscheme, for markdown in other popups.
-    pub fn syntax(&self) -> Option<Arc<syntect::highlighting::Theme>> {
+    pub fn syntax(&self) -> Option<Arc<crate::syntect_colors::Theme>> {
         self.syntax.clone()
     }
 
@@ -147,7 +147,7 @@ impl LspPopups {
             GuiEvent::Syntax(colors) => {
                 let xml = syntax_theme(&colors);
                 match syntect::highlighting::ThemeSet::load_from_reader(&mut std::io::Cursor::new(xml.as_bytes())) {
-                    Ok(theme) => self.syntax = Some(Arc::new(theme)),
+                    Ok(theme) => self.syntax = Some(Arc::new(crate::syntect_colors::Theme(theme))),
                     Err(e) => log::warn!("syntax theme: {e}"),
                 }
             }
@@ -252,7 +252,7 @@ impl LspPopups {
                         .max_height(inner_h)
                         .auto_shrink([true, true])
                         .vertical_scroll_offset(docs.offset)
-                        .show(ui, |ui| crate::popup::row_bottoms(ui, |ui| docs.markdown.show(ui, syntax.as_deref(), pc.fonts, theme.fg)));
+                        .show(ui, |ui| crate::popup::row_bottoms(ui, |ui| docs.markdown.show(ui, syntax.as_deref().map(|t| t as _), pc.fonts, theme.fg)));
                     docs.rows = out.inner;
                     docs.offset = out.state.clamped_offset().y;
                     docs.max = (out.content_size.y - out.inner_rect.height()).max(0.0);
@@ -349,7 +349,7 @@ impl LspPopups {
                     scroll = scroll.vertical_scroll_offset(0.0);
                 }
                 let markdown = &mut hover.markdown;
-                hover.rows = scroll.show(ui, |ui| crate::popup::row_bottoms(ui, |ui| markdown.show(ui, syntax.as_deref(), pc.fonts, theme.fg))).inner;
+                hover.rows = scroll.show(ui, |ui| crate::popup::row_bottoms(ui, |ui| markdown.show(ui, syntax.as_deref().map(|t| t as _), pc.fonts, theme.fg))).inner;
             });
         });
         self.hover = Some(hover);
@@ -406,7 +406,7 @@ impl LspPopups {
                 ui.label(job);
                 if !doc.is_empty() {
                     ui.separator();
-                    doc.show(ui, syntax.as_deref(), pc.fonts, theme.fg);
+                    doc.show(ui, syntax.as_deref().map(|t| t as _), pc.fonts, theme.fg);
                 }
             });
         });

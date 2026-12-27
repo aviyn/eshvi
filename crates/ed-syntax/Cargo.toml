@@ -1,0 +1,31 @@
+[package]
+name = "ed-syntax"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+# Tree-sitter's one place in eshvi. It gives names (`keyword`), not colors, and knows no GUI.
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+serde.workspace = true
+toml.workspace = true
+tree-sitter.workspace = true
+tree-sitter-language.workspace = true
+# Loading a compiled grammar.
+libloading.workspace = true
+# A published grammar's archive.
+flate2.workspace = true
+sha2.workspace = true
+tar.workspace = true
+# The languages that need no installing.
+tree-sitter-c.workspace = true
+tree-sitter-javascript.workspace = true
+tree-sitter-json.workspace = true
+tree-sitter-lua.workspace = true
+tree-sitter-python.workspace = true
+tree-sitter-rust.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

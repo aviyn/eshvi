@@ -868,11 +868,12 @@ fn a_big_tree_walks_and_ranks_fast_enough_to_type_into() {
 
 /// The syntax colors grep's lines get in the pictures (in the app, the
 /// diff view's, made from the editor's colors).
-fn test_syntax(dark: bool) -> &'static syntect::highlighting::Theme {
-    static THEMES: std::sync::OnceLock<(syntect::highlighting::Theme, syntect::highlighting::Theme)> = std::sync::OnceLock::new();
+fn test_syntax(dark: bool) -> &'static crate::syntect_colors::Theme {
+    use crate::syntect_colors::Theme;
+    static THEMES: std::sync::OnceLock<(Theme, Theme)> = std::sync::OnceLock::new();
     let (dark_theme, light_theme) = THEMES.get_or_init(|| {
         let set = syntect::highlighting::ThemeSet::load_defaults();
-        (set.themes["base16-ocean.dark"].clone(), set.themes["InspiredGitHub"].clone())
+        (Theme(set.themes["base16-ocean.dark"].clone()), Theme(set.themes["InspiredGitHub"].clone()))
     });
     if dark { dark_theme } else { light_theme }
 }

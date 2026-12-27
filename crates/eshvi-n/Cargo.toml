@@ -20,7 +20,7 @@ env_logger.workspace = true
 eframe.workspace = true
 egui.workspace = true
 png.workspace = true
-egui_commonmark.workspace = true
+egui_commonmark = { workspace = true, features = ["better_syntax_highlighting"] }
 # Images in Markdown previews: egui's loaders for local files (web images: `web_images.rs`),
 # raster and SVG (egui_commonmark's versions); SVG text in the system fonts (badges).
 egui_extras = { version = "0.37", default-features = false, features = ["file", "image", "svg", "svg_text", "gif", "webp"] }

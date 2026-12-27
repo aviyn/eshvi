@@ -1,0 +1,197 @@
+# The languages `treesitter.install` knows, each from the crate that publishes its grammar on
+# crates.io: a published version never changes, and `sha256` is checked all the same. Only
+# grammars whose crate has the generated parser (`src/parser.c`) can be here. After changing
+# one: `cargo test -p ed-syntax --test install -- --ignored` installs and tries them all.
+#
+#   also         other names: code fences' and file extensions
+#   dir          where in the crate the grammar is, when it isn't at the top
+#   symbol       when it isn't `tree_sitter_<name>`
+#   highlights   the queries, put together in this order (a later pattern wins); one that starts
+#                with "@" is a compiled-in language's (`builtin.rs`)
+#   extra        patterns of our own, after those
+#   with         languages it needs, installed along with it
+
+[[language]]
+name = "bash"
+also = ["sh", "shell", "shellscript", "zsh"]
+crate = "tree-sitter-bash"
+version = "0.25.1"
+sha256 = "9e5ec769279cc91b561d3df0d8a5deb26b0ad40d183127f409494d6d8fc53062"
+
+[[language]]
+name = "c_sharp"
+also = ["cs", "csharp", "c#"]
+crate = "tree-sitter-c-sharp"
+version = "0.25.1"
+sha256 = "08c32d24994e063f731000657d74dec6910ee6b1bcffa5db3c8f5deba97e3830"
+injections = ["queries/injections.scm"]
+
+[[language]]
+name = "cmake"
+crate = "tree-sitter-cmake"
+version = "0.7.6"
+sha256 = "4af210143be775f7ceede9e5ff6340d348945b42a2bace67a93cb7808c0083f8"
+injections = ["queries/injections.scm"]
+
+[[language]]
+name = "cpp"
+also = ["c++", "cc", "cxx", "hpp", "hh", "hxx"]
+crate = "tree-sitter-cpp"
+version = "0.23.4"
+sha256 = "df2196ea9d47b4ab4a31b9297eaa5a5d19a0b121dceb9f118f6790ad0ab94743"
+highlights = ["@c", "queries/highlights.scm"]
+injections = ["queries/injections.scm"]
+
+[[language]]
+name = "css"
+crate = "tree-sitter-css"
+version = "0.25.0"
+sha256 = "a5cbc5e18f29a2c6d6435891f42569525cf95435a3e01c2f1947abcde178686f"
+
+[[language]]
+name = "diff"
+also = ["patch"]
+crate = "tree-sitter-diff"
+version = "0.1.0"
+sha256 = "dfe1e5ca280a65dfe5ba4205c1bcc84edf486464fed315db53dee6da9a335889"
+
+[[language]]
+name = "go"
+also = ["golang"]
+crate = "tree-sitter-go"
+version = "0.25.0"
+sha256 = "c8560a4d2f835cc0d4d2c2e03cbd0dde2f6114b43bc491164238d333e28b16ea"
+# (Its query has these before the general `(identifier) @variable`.)
+extra = '''
+(call_expression function: (identifier) @function)
+((call_expression function: (identifier) @function.builtin)
+ (#any-of? @function.builtin "append" "cap" "clear" "close" "complex" "copy" "delete" "imag" "len" "make" "max" "min" "new" "panic" "print" "println" "real" "recover"))
+(call_expression function: (selector_expression field: (field_identifier) @function.method))
+(function_declaration name: (identifier) @function)
+(method_declaration name: (field_identifier) @function.method)
+'''
+
+[[language]]
+name = "html"
+also = ["htm"]
+crate = "tree-sitter-html"
+version = "0.23.2"
+sha256 = "261b708e5d92061ede329babaaa427b819329a9d427a1d710abb0f67bbef63ee"
+injections = ["queries/injections.scm"]
+
+[[language]]
+name = "java"
+crate = "tree-sitter-java"
+version = "0.23.5"
+sha256 = "0aa6cbcdc8c679b214e616fd3300da67da0e492e066df01bcf5a5921a71e90d6"
+
+[[language]]
+name = "make"
+also = ["makefile", "mk"]
+crate = "tree-sitter-make"
+version = "1.1.1"
+sha256 = "c5998dc7cbcbdab19fae8aefef982bf2d6544513d8d2e69cc44aec4c63810104"
+
+[[language]]
+name = "markdown"
+also = ["md"]
+crate = "tree-sitter-md"
+version = "0.5.4"
+sha256 = "8ed661bfe3c264961425f77cd89ad2998bf5d629e71ce8bab1e5d7e940d6246e"
+dir = "tree-sitter-markdown"
+highlights = ["tree-sitter-markdown/queries/highlights.scm"]
+injections = ["tree-sitter-markdown/queries/injections.scm"]
+with = ["markdown_inline"]
+
+[[language]]
+name = "markdown_inline"
+crate = "tree-sitter-md"
+version = "0.5.4"
+sha256 = "8ed661bfe3c264961425f77cd89ad2998bf5d629e71ce8bab1e5d7e940d6246e"
+dir = "tree-sitter-markdown-inline"
+highlights = ["tree-sitter-markdown-inline/queries/highlights.scm"]
+injections = ["tree-sitter-markdown-inline/queries/injections.scm"]
+
+[[language]]
+name = "php"
+crate = "tree-sitter-php"
+version = "0.26.0"
+sha256 = "1fe289445372ee2671ec665866ea497f0677826bc1ab3221923d45a44c6b79b5"
+dir = "php"
+injections = ["queries/injections.scm"]
+
+[[language]]
+name = "regex"
+crate = "tree-sitter-regex"
+version = "0.25.0"
+sha256 = "bd8a59be9f0ac131fd8f062eaaba14882b2fa5a6a7882a20134cb1d60df2e625"
+
+[[language]]
+name = "ruby"
+also = ["rb"]
+crate = "tree-sitter-ruby"
+version = "0.23.1"
+sha256 = "be0484ea4ef6bb9c575b4fdabde7e31340a8d2dbc7d52b321ac83da703249f95"
+
+[[language]]
+name = "swift"
+crate = "tree-sitter-swift"
+version = "0.7.4"
+sha256 = "2688c06564afa397313e0db17d140a73e2c6a47f3884794614246167c9dd5dfd"
+injections = ["queries/injections.scm"]
+
+[[language]]
+name = "systemverilog"
+also = ["sv", "svh", "verilog", "v", "vh"]
+crate = "tree-sitter-systemverilog"
+version = "0.5.0"
+sha256 = "6d24502baf857f6e2b075da31a5ac3a4ecf1297224b29c87ab7ddeadf897542f"
+
+[[language]]
+name = "toml"
+crate = "tree-sitter-toml-ng"
+version = "0.7.0"
+sha256 = "e9adc2c898ae49730e857d75be403da3f92bb81d8e37a2f918a08dd10de5ebb1"
+# (Its query names the whole pair a property, and the key a type.)
+extra = "(pair (bare_key) @property)"
+
+[[language]]
+name = "tsx"
+crate = "tree-sitter-typescript"
+version = "0.23.2"
+sha256 = "6c5f76ed8d947a75cc446d5fccd8b602ebf0cde64ccf2ffa434d873d7a575eff"
+dir = "tsx"
+highlights = ["@jsx", "queries/highlights.scm"]
+
+[[language]]
+name = "typescript"
+also = ["ts", "mts", "cts"]
+crate = "tree-sitter-typescript"
+version = "0.23.2"
+sha256 = "6c5f76ed8d947a75cc446d5fccd8b602ebf0cde64ccf2ffa434d873d7a575eff"
+dir = "typescript"
+highlights = ["@javascript", "queries/highlights.scm"]
+
+[[language]]
+name = "xml"
+also = ["svg", "xsd"]
+crate = "tree-sitter-xml"
+version = "0.7.0"
+sha256 = "e670041f591d994f54d597ddcd8f4ebc930e282c4c76a42268743b71f0c8b6b3"
+dir = "xml"
+highlights = ["queries/xml/highlights.scm"]
+
+[[language]]
+name = "yaml"
+also = ["yml"]
+crate = "tree-sitter-yaml"
+version = "0.7.2"
+sha256 = "53c223db85f05e34794f065454843b0668ebc15d240ada63e2b5939f43ce7c97"
+
+[[language]]
+name = "zig"
+crate = "tree-sitter-zig"
+version = "1.1.2"
+sha256 = "ab11fc124851b0db4dd5e55983bbd9631192e93238389dcd44521715e5d53e28"
+injections = ["queries/injections.scm"]
+

@@ -31,7 +31,15 @@ fn eshvi_is_built_without_neovim() {
     assert_eq!(neovims(&tree), Vec::<&str>::new());
 }
 
-/// The check above sees it where it is.
+/// Its one highlighter is `ed-syntax`.
+#[test]
+fn eshvi_is_built_without_eshvi_ns_highlighter() {
+    let has = |package: &str, name: &str| tree(package).lines().any(|l| l.starts_with(&format!("{name} ")));
+    assert!(has("eshvi", "ed-syntax") && !has("eshvi", "syntect"));
+    assert!(has("eshvi-n", "syntect") && !has("eshvi-n", "ed-syntax"));
+}
+
+/// The check for Neovim sees it where it is.
 #[test]
 fn the_check_finds_neovim_in_eshvi_n() {
     let tree = tree("eshvi-n");

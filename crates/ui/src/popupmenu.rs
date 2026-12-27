@@ -174,7 +174,7 @@ impl PopupMenuView {
         m: CellMetrics,
         grid_rect: Rect,
         cmdline: Option<&CmdlineLayout>,
-        syntax: Option<&syntect::highlighting::Theme>,
+        syntax: Option<&dyn crate::code::CodeColors>,
     ) -> (Vec<Rect>, Option<Action>) {
         let theme = PopupTheme::from_editor(editor);
         let (mono, _) = fonts.font_id(false, false);

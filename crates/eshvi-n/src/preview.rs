@@ -15,7 +15,6 @@ use egui::{Color32, FontId, Pos2, Rect, TextStyle, Ui, UiBuilder, Vec2};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use nvim_bridge::gui::PreviewWin;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag};
-use syntect::highlighting::Theme;
 
 use egui::text_selection::LabelSelectionState;
 
@@ -23,6 +22,7 @@ use crate::fonts::GridFonts;
 use crate::html::{self, Align};
 use crate::icons::IconTextures;
 use crate::style::{self, Chrome};
+use crate::syntect_colors::Theme;
 
 /// The room left and right of the text; the scroll bar is in the right one.
 const MARGIN: i8 = 28;
@@ -1102,7 +1102,7 @@ impl Previews {
                             let pending = lang.eq_ignore_ascii_case("mermaid") && matches!(&diagrams[i], crate::mermaid::Poll::Pending);
                             let error = if let crate::mermaid::Poll::Failed(e) = &diagrams[i] { Some(e) } else { None };
                             let job = doc.code[i]
-                                .get_or_insert_with(|| crate::markdown::highlight(text, lang, theme.map(|t| &**t), fonts, fg))
+                                .get_or_insert_with(|| ui::code::highlight(text, lang, theme.map(|t| &**t as _), fonts, fg))
                                 .clone();
                             let fill = code_fill;
                             let rect = egui::Frame::new()

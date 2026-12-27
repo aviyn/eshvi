@@ -26,6 +26,13 @@ impl Folders {
         Some(Self { config: xdg("XDG_CONFIG_HOME", ".config"), data: xdg("XDG_DATA_HOME", ".local/share"), state: xdg("XDG_STATE_HOME", ".local/state"), home })
     }
 
+    /// In a home folder where nothing says otherwise.
+    #[cfg(test)]
+    pub fn under(home: &Path) -> Self {
+        let at = |p: &str| home.join(p).join("eshvi");
+        Self { home: home.to_owned(), config: at(".config"), data: at(".local/share"), state: at(".local/state") }
+    }
+
     /// Whether they hold what Eshvi-n left. The same rule as its `--move-old-folders`
     /// (`eshvi-n/src/old_folders.rs`), so what is found here is what that moves: Neovim's folder,
     /// or settings with no `init.lua` beside them (Eshvi makes that first).
@@ -37,7 +44,21 @@ impl Folders {
         Some(InTheWay { folder: self.show(folder), command: installed.map(|p| format!("{} --move-old-folders", quoted(&p))) })
     }
 
-    fn show(&self, path: &Path) -> String {
+    pub fn init_lua(&self) -> PathBuf {
+        self.config.join("init.lua")
+    }
+
+    /// The user's own languages: a folder each.
+    pub fn languages(&self) -> PathBuf {
+        self.config.join("languages")
+    }
+
+    /// The grammars that were compiled here.
+    pub fn grammars(&self) -> PathBuf {
+        self.data.join("grammars")
+    }
+
+    pub fn show(&self, path: &Path) -> String {
         match path.strip_prefix(&self.home) {
             Ok(rest) => format!("~/{}", rest.display()),
             Err(_) => path.display().to_string(),
@@ -76,8 +97,7 @@ mod tests {
         }
 
         fn found(&self) -> Option<InTheWay> {
-            let at = |p: &str| self.0.join(p).join("eshvi");
-            Folders { home: self.0.clone(), config: at(".config"), data: at(".local/share"), state: at(".local/state") }.eshvi_ns()
+            Folders::under(&self.0).eshvi_ns()
         }
     }
 

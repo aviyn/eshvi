@@ -12,10 +12,11 @@ use std::process::Command;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 
 use egui::Color32;
-use syntect::highlighting::Theme;
+use ui::code::CodeColors;
 
 use super::model::{self, Body, Content, Shown};
 use crate::git::Commit;
+use crate::syntect_colors::Theme;
 
 /// Where one side of a file is read from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,7 +163,7 @@ pub fn read_sides(top: &Path, spec: &FileSpec) -> (Content, Content) {
 }
 
 /// A colored stretch of a line.
-pub type Span = crate::markdown::Span;
+pub type Span = ui::code::Span;
 
 /// The syntax colors of both sides' lines: of those shown, `None` for those not colored
 /// (hidden in a fold when the colors were made).
@@ -261,7 +262,7 @@ pub fn colors(path: &str, body: &Body, coloring: &Coloring, shown: &Shown) -> Op
 }
 
 fn side_colors(path: &str, old: &[String], new: &[String], coloring: &Coloring, shown: &Shown) -> Option<Colors> {
-    let spans = |lines: &[String], ranges: &[Range<usize>]| crate::markdown::spans(lines, ranges, language(path), &coloring.theme, coloring.fg);
+    let spans = |lines: &[String], ranges: &[Range<usize>]| coloring.theme.spans(lines, ranges, language(path), coloring.fg);
     let (old, new) = std::thread::scope(|s| {
         let old = s.spawn(|| spans(old, &shown.0));
         let new = spans(new, &shown.1);
@@ -592,7 +593,7 @@ mod tests {
     }
 
     fn coloring() -> Coloring {
-        let theme = Arc::new(syntect::highlighting::ThemeSet::load_defaults().themes["base16-ocean.dark"].clone());
+        let theme = Arc::new(Theme(syntect::highlighting::ThemeSet::load_defaults().themes["base16-ocean.dark"].clone()));
         Coloring { theme, fg: Color32::WHITE }
     }
 
@@ -650,7 +651,7 @@ mod tests {
     fn a_loaded_file_has_syntax_colors_when_there_is_a_theme() {
         let repo = Repo::new("colors");
         repo.write("a.rs", "fn main() {\n    let x = 1;\n}\n");
-        let theme = Arc::new(syntect::highlighting::ThemeSet::load_defaults().themes["base16-ocean.dark"].clone());
+        let theme = Arc::new(Theme(syntect::highlighting::ThemeSet::load_defaults().themes["base16-ocean.dark"].clone()));
         let coloring = Coloring { theme, fg: Color32::WHITE };
         let mut s = spec(Side::Missing, Side::Disk);
         s.path = "a.rs".into();

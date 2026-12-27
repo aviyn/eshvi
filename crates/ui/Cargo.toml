@@ -14,7 +14,6 @@ egui.workspace = true
 png.workspace = true
 egui_commonmark.workspace = true
 pulldown-cmark.workspace = true
-syntect.workspace = true
 fontique.workspace = true
 ttf-parser.workspace = true
 serde.workspace = true

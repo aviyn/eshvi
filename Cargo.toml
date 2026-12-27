@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/grid", "crates/nvim-bridge", "crates/eshvi", "crates/eshvi-n", "crates/svtrace", "crates/term", "crates/ui"]
+members = ["crates/ed-lua", "crates/ed-syntax", "crates/grid", "crates/nvim-bridge", "crates/eshvi", "crates/eshvi-n", "crates/svtrace", "crates/term", "crates/ui"]
 
 [workspace.package]
 edition = "2021"
@@ -10,6 +10,8 @@ license = "MIT"
 [workspace.dependencies]
 grid = { path = "crates/grid", default-features = false }
 ui = { path = "crates/ui" }
+ed-lua = { path = "crates/ed-lua" }
+ed-syntax = { path = "crates/ed-syntax" }
 nvim-bridge = { path = "crates/nvim-bridge" }
 term = { path = "crates/term" }
 anyhow = "1"
@@ -21,8 +23,8 @@ async-trait = "0.1"
 futures = "0.3"
 eframe = "0.37"
 egui = "0.37"
-egui_commonmark = { version = "0.26", default-features = false, features = ["pulldown_cmark", "better_syntax_highlighting"] }
-# Code in Markdown and diffs (the features egui_commonmark already builds).
+egui_commonmark = { version = "0.26", default-features = false, features = ["pulldown_cmark"] }
+# Eshvi-n: code in Markdown and diffs (the features egui_commonmark builds there).
 syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
 # (egui_commonmark's version.)
 pulldown-cmark = { version = "0.13", default-features = false }
@@ -47,6 +49,21 @@ rfd = "0.17"
 # The event loop that all windows share (`host.rs`; eframe's version).
 winit = "0.30"
 lsp-server = "0.7"
+# Eshvi's highlighting, with the grammars that are compiled in.
+tree-sitter = "0.27"
+tree-sitter-language = "0.1"
+tree-sitter-c = "0.24"
+tree-sitter-javascript = "0.25"
+tree-sitter-json = "0.24"
+tree-sitter-lua = "0.5"
+tree-sitter-python = "0.25"
+tree-sitter-rust = "0.24"
+libloading = "0.8"
+flate2 = "1"
+sha2 = "0.11"
+tar = { version = "0.4", default-features = false }
+# Eshvi's `init.lua`.
+mlua = { version = "0.12", features = ["lua54", "vendored"] }
 
 [profile.dev]
 debug = "line-tables-only"   # keeps file/line numbers in backtraces

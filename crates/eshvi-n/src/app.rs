@@ -1657,7 +1657,7 @@ impl VimApp {
             let syntax = self.lsp.syntax();
             self.pum.bottom = status_top;
             let (r, action) =
-                self.pum.show(&ctx, &self.editor, pm, &self.grid_fonts, m, rect, cmdline.as_ref(), syntax.as_deref());
+                self.pum.show(&ctx, &self.editor, pm, &self.grid_fonts, m, rect, cmdline.as_ref(), syntax.as_deref().map(|t| t as _));
             self.popup_rects.extend(r);
             if let Some(popupmenu::Action::Select(item)) = action {
                 self.bridge.send(UiCommand::SelectPopupmenuItem { item, insert: true, finish: true });
