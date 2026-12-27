@@ -1,0 +1,1218 @@
+//! Keys: which are vimlet's, and the commands it doesn't know.
+//!
+//! Before a command is complete, what was typed of it is in `Typing` (a register, a count, the
+//! first key of `zz`) or, once vimlet has seen a key of it, in the split's `EditingState`.
+
+use std::rc::Rc;
+
+use ed_proto::{Key, Pos};
+use vimlet::{Action, Binding, BindingContext, Command, Input, InputOrigin, Lifecycle, Mode, Shape, Step, TargetRequest};
+
+use crate::file::Selected;
+use crate::marks::Place;
+use crate::ops::{self, Target};
+use crate::registers::Name;
+use crate::splits::Side;
+use crate::{objects, Ask, Core, GlobalMark, Out};
+
+/// How far a key got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Did {
+    /// The command needs more keys.
+    More,
+    Done,
+    /// It couldn't be done, or there is no such command. That ends a macro, as in Vim.
+    Failed,
+}
+
+impl Did {
+    pub fn when(done: bool) -> Did {
+        if done { Did::Done } else { Did::Failed }
+    }
+}
+
+/// The first key of a command that is the core's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Prefix {
+    Register,
+    Mark,
+    Record,
+    Play,
+    Z,
+    G,
+    /// `Ctrl-w`, and a count typed after it.
+    Window(Option<usize>),
+    /// `[` (back) or `]`.
+    Bracket { back: bool },
+}
+
+/// Keys being played: a macro, or `:normal`.
+struct Playing {
+    keys: Rc<[Key]>,
+    next: usize,
+    times: usize,
+}
+
+/// No macro plays more keys than this; one that calls itself would never end.
+const MOST_KEYS: usize = 1_000_000;
+const COUNT: usize = 100_000;
+
+#[derive(Default)]
+pub struct Typing {
+    prefix: Option<Prefix>,
+    count: Option<usize>,
+    /// A count typed before the register's name.
+    first_count: Option<usize>,
+    /// The register typed for this command.
+    pub register: Option<Name>,
+    /// That of the last change, which `.` uses again.
+    pub changed_with: Option<Name>,
+    /// Whether the command is `.`.
+    pub repeating: bool,
+    /// Whether an operator waits for its motion.
+    pub operating: bool,
+    /// Where the cursor was before a command that jumps.
+    jump: Option<Place>,
+    /// An operation of vimlet's that waits for the pattern being typed.
+    pub waiting: Option<vimlet::HostOperation>,
+    /// Whether the last operation of vimlet's couldn't be done.
+    pub failed: bool,
+    /// Where `Target::Place` is.
+    pub to: usize,
+    /// For the operator that waits: its last key, its count, and the one typed after it.
+    operator: Option<(char, usize)>,
+    motion_count: usize,
+    /// `3.` makes this the count of the next `.` as well.
+    pub repeat_count: Option<usize>,
+    /// The text's length when vimlet last changed it or took from it, and from where that was.
+    pub text_length: usize,
+    pub taken_from: Option<usize>,
+    /// What an operator took, as Vim has it: whole lines or not.
+    pub lines: Option<(String, Shape)>,
+    /// Whether there was a selection when the command was completed.
+    pub selected: bool,
+    /// Whether the operator's target is a text object.
+    pub object: bool,
+    /// Whether the operator found nothing to take.
+    pub nothing: bool,
+    /// For `aw`: where the line's indentation ends, if the cursor is after that.
+    pub indent_end: Option<usize>,
+    /// Where the text object that the core found for an operator starts.
+    pub object_start: Option<usize>,
+    /// The operator's motion goes nowhere, which isn't a failure.
+    pub nowhere: bool,
+    /// For `A` in a block: where its first line ends, and how many blanks it needs there.
+    pub pad: Option<(usize, usize)>,
+    /// Where the text object that the core selects ends.
+    pub select_to: Option<usize>,
+    /// The column that the cursor was in before the command. Those that go to another line
+    /// (`G`, `dd`, `Ctrl-d`) keep to it, as in Neovim, where `startofline` is off.
+    pub column: f32,
+    /// Whether the operator deletes lines as such, and so keeps the column.
+    pub keep_column: bool,
+    /// Whether vimlet pasted, so that what it deleted was the text pasted over.
+    pub pasting: bool,
+
+    recording: Option<(char, Vec<Key>)>,
+    macros: std::collections::BTreeMap<char, Rc<[Key]>>,
+    last_macro: Option<char>,
+    playing: Vec<Playing>,
+    /// How many keys were played for the last one typed.
+    pub played: usize,
+    /// How many `:normal`s are inside each other.
+    pub normals: usize,
+
+    /// Where the insertion started, which `Ctrl-w` stops at once.
+    pub insert_start: usize,
+    /// The cursor is after blanks that the core put there, which go if nothing follows them.
+    pub indented: bool,
+    /// Whether the last change was of a block that goes to every line's end, as after `$`.
+    pub changed_to_ends: bool,
+    /// How many lines and columns the last changed block had, for `.`.
+    pub block_size: (usize, usize),
+    /// Whether the last changed selection was of whole lines, for the same.
+    pub changed_lines: bool,
+    /// The block that vimlet asked about last. (For `.` there is no selection to look at.)
+    pub block_asked: Option<vimlet::Selection>,
+    /// For `A` in such a block: the lines after the first, and where the typed text starts.
+    pub append_to: Option<(std::ops::Range<usize>, usize)>,
+    /// Whether this is `c` for a block.
+    pub block: bool,
+    /// For `3o`: the count, and the indentation each line gets.
+    pub opened: Option<(usize, String)>,
+}
+
+impl Typing {
+    pub fn recording(&self) -> Option<char> {
+        self.recording.as_ref().map(|(name, _)| *name)
+    }
+
+    fn take_count(&mut self) -> Option<usize> {
+        let count = match (self.first_count.take(), self.count.take()) {
+            (Some(a), Some(b)) => Some(a.saturating_mul(b)),
+            (a, b) => a.or(b),
+        };
+        count.map(|c| c.min(COUNT))
+    }
+
+    /// The next key to play.
+    fn next(&mut self) -> Option<Key> {
+        let playing = self.playing.last_mut()?;
+        let key = playing.keys[playing.next].clone();
+        playing.next += 1;
+        if playing.next == playing.keys.len() {
+            playing.next = 0;
+            playing.times -= 1;
+            if playing.times == 0 {
+                self.playing.pop();
+            }
+        }
+        Some(key)
+    }
+}
+
+impl Core {
+    /// A key was typed.
+    pub fn key(&mut self, key: Key) {
+        if let Some((_, keys)) = &mut self.keys.recording {
+            keys.push(key.clone());
+        }
+        self.keys.played = 0;
+        self.press(key);
+        self.play_from(0);
+        self.sync();
+        self.reveal(self.active);
+    }
+
+    /// The core waits for a key: what was changed since the last is a step to undo, unless
+    /// that goes on.
+    pub(crate) fn sync(&mut self) {
+        let inserting = matches!(self.view().state.mode(), Mode::Insert | Mode::Replace);
+        if !inserting && self.confirm.is_none() {
+            self.files.iter_mut().for_each(|f| f.history.close());
+        }
+    }
+
+    /// Play keys until only the first `depth` of what is being played are left. Whether all
+    /// commands could be done; one that couldn't ends it.
+    fn play_from(&mut self, depth: usize) -> bool {
+        while self.keys.playing.len() > depth {
+            let Some(key) = self.keys.next() else { break };
+            self.keys.played += 1;
+            let endless = self.keys.played > MOST_KEYS;
+            if endless {
+                self.complain("The macro was stopped: it played a million keys");
+            }
+            if endless || !self.press(key) {
+                self.keys.playing.truncate(depth);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// `:normal`: type `keys`, and end what they leave open.
+    pub(crate) fn play_normal(&mut self, keys: &Rc<[Key]>) {
+        if keys.is_empty() {
+            return;
+        }
+        let depth = self.keys.playing.len();
+        self.keys.playing.push(Playing { keys: keys.clone(), next: 0, times: 1 });
+        // (Its last key takes it off the list, with what it started still to be played.)
+        self.play_from(depth);
+        for _ in 0..3 {
+            if self.line.is_some() || self.confirm.is_some() || self.keys.prefix.is_some() || self.view().state.owns_escape() {
+                self.press(Key::Esc);
+            }
+        }
+        self.clear_command();
+    }
+
+    /// One key, typed or played. Whether what it completed could be done.
+    pub(crate) fn press(&mut self, key: Key) -> bool {
+        if self.confirm.is_some() {
+            self.answer(&key);
+            return true;
+        }
+        let did = if self.line.is_some() {
+            self.line_key(key)
+        } else if matches!(self.view().state.mode(), Mode::Insert | Mode::Replace) {
+            self.insert_key(key)
+        } else {
+            self.command_key(key)
+        };
+        self.finish(did)
+    }
+
+    /// Clean up after a complete command.
+    fn finish(&mut self, did: Did) -> bool {
+        if did == Did::More {
+            return true;
+        }
+        if self.view().state.mode() == Mode::Normal {
+            // (Esc can end a selection that went on to the line break.)
+            let (at, on) = (self.view().cursor, self.on_character(self.view().cursor));
+            if at != on {
+                self.view_mut().cursor = on;
+            }
+        }
+        if let Some(from) = self.keys.jump.take() {
+            let to = self.place();
+            if did == Did::Done && (from.file, from.pos) != (to.file, to.pos) {
+                self.view_mut().jumps.leave(from);
+            }
+        }
+        self.clear_command();
+        did == Did::Done
+    }
+
+    fn clear_command(&mut self) {
+        let keys = &mut self.keys;
+        (keys.prefix, keys.count, keys.first_count, keys.register) = (None, None, None, None);
+        (keys.repeating, keys.operating, keys.jump) = (false, false, None);
+        keys.operator = None;
+    }
+
+    /// A key in normal or visual mode.
+    fn command_key(&mut self, key: Key) -> Did {
+        let key = if key == Key::Ctrl('c') { Key::Esc } else { key };
+        if let Some(prefix) = self.keys.prefix.take() {
+            return self.second_key(prefix, key);
+        }
+        if self.view().state.binding_context() == BindingContext::OperatorPending && self.too_far(&key) {
+            self.feed(Key::Esc);
+            return Did::Failed;
+        }
+        self.keys.object = matches!(self.view().state.target_prefix(), Some('i' | 'a'));
+        let state = &self.view().state;
+        let visual = state.mode().is_visual();
+        match state.binding_context() {
+            // Whatever it is belongs to the key before it, such as `f` or `i`.
+            BindingContext::Literal => match (state.target_prefix(), &key) {
+                (Some('i'), Key::Char(c)) if objects::brackets(*c).is_some() => {
+                    let target = match objects::brackets(*c) {
+                        Some(('(', _)) => Target::InRound,
+                        Some(('{', _)) => Target::InCurly,
+                        Some(('[', _)) => Target::InSquare,
+                        _ => Target::InAngle,
+                    };
+                    let version = self.file().version;
+                    let did = self.target(key, target);
+                    self.go_nowhere(did, version)
+                }
+                (Some('a'), Key::Char(c @ ('w' | 'W'))) if !visual && self.on_empty_line() => {
+                    let target = if *c == 'w' { Target::AroundEmpty } else { Target::AroundEmptyBig };
+                    self.target(key, target)
+                }
+                (Some('a'), Key::Char(c)) if objects::brackets(*c).is_some() => {
+                    let before = (self.view().cursor, self.view().selection);
+                    self.go_into_brackets(*c);
+                    let did = self.feed(key);
+                    if did == Did::Failed {
+                        let view = self.view_mut();
+                        (view.cursor, view.selection) = before;
+                    }
+                    did
+                }
+                (Some('a'), Key::Char('w' | 'W')) => {
+                    let text = &self.file().text;
+                    let first = text.first_non_blank(text.line_of(self.view().cursor));
+                    self.keys.indent_end = Some(first).filter(|f| self.view().cursor >= *f);
+                    let did = self.feed(key);
+                    if let (Some(to), Some(s)) = (self.keys.indent_end.take(), self.view().selection) {
+                        if s.anchor.0 < to && to <= s.cursor.0 {
+                            self.view_mut().selection = Some(vimlet::Selection { anchor: vimlet::ByteOffset(to), ..s });
+                        }
+                    }
+                    did
+                }
+                (Some('a'), Key::Char('p')) if self.no_paragraph() => {
+                    self.with_vimlet(|session, state, _| session.lifecycle(state, Lifecycle::CancelPending));
+                    Did::Failed
+                }
+                (Some('i'), Key::Char('t')) => self.target(key, Target::InTag),
+                (Some('a'), Key::Char('t')) => self.target(key, Target::Tag),
+                (Some('i' | 'a'), Key::Char('p')) if visual => {
+                    let did = self.feed(key);
+                    let text = &self.file().text;
+                    let start = text.start(text.line_of(self.view().cursor));
+                    let view = self.view_mut();
+                    if let Some(selection) = view.selection.as_mut().filter(|s| s.shape == Shape::Line) {
+                        (view.cursor, selection.cursor.0) = (start, start);
+                    }
+                    did
+                }
+                _ => self.feed(key),
+            },
+            BindingContext::OperatorPending => {
+                let after_g = state.target_prefix() == Some('g');
+                self.keys.operating = true;
+                let version = self.file().version;
+                let nowhere = match key {
+                    Key::Char('0') => self.view().cursor == self.file().text.start(self.pos().line as usize),
+                    Key::Char('^') => self.view().cursor == self.on_character(self.file().text.first_non_blank(self.pos().line as usize)),
+                    _ => false,
+                };
+                let did = match key {
+                    // (There is no word before.)
+                    Key::Char('e' | 'E') if after_g && self.view().cursor == 0 => {
+                        self.feed(Key::Esc);
+                        Did::Failed
+                    }
+                    Key::Char('n') if after_g => self.target(key, Target::Match),
+                    Key::Char('N') if after_g => self.target(key, Target::MatchBefore),
+                    Key::Char('j') if after_g => self.target(key, Target::RowDown),
+                    Key::Char('k') if after_g => self.target(key, Target::RowUp),
+                    Key::Char('e') if after_g => self.target(key, Target::BackEnd),
+                    Key::Char('E') if after_g => self.target(key, Target::BackEndBig),
+                    _ if after_g => self.feed(key),
+                    Key::Char('b') => self.target(key, Target::Back),
+                    Key::Char('B') => self.target(key, Target::BackBig),
+                    Key::Char('H') => self.target(key, Target::Top),
+                    Key::Char('M') => self.target(key, Target::Middle),
+                    Key::Char('L') => self.target(key, Target::Bottom),
+                    Key::Char('*') => self.target(key, Target::Word),
+                    Key::Char('#') => self.target(key, Target::WordBefore),
+                    _ => self.feed(key),
+                };
+                self.keys.nowhere |= nowhere;
+                self.go_nowhere(did, version)
+            }
+            _ => self.first_key(key),
+        }
+    }
+
+    /// Whether `key` completes an operator on lines after the last one, as `dj` does there. Vim
+    /// doesn't do that at all, and vimlet would take the lines that there are.
+    fn too_far(&mut self, key: &Key) -> bool {
+        if let Key::Char(c @ '0'..='9') = key {
+            if *c != '0' || self.keys.motion_count > 0 {
+                self.keys.motion_count = (self.keys.motion_count * 10 + (*c as usize - '0' as usize)).min(COUNT);
+                return false;
+            }
+        }
+        let Some((operator, count)) = self.keys.operator else { return false };
+        let several = count.max(1) * self.keys.motion_count.max(1) > 1;
+        let last = self.pos().line as usize == self.file().text.last_line();
+        last && match key {
+            Key::Char('j') => self.view().state.target_prefix().is_none(),
+            Key::Down => true,
+            Key::Char('$') => several,
+            Key::Char(c) => *c == operator && several && self.view().state.target_prefix().is_none(),
+            _ => false,
+        }
+    }
+
+    fn first_key(&mut self, key: Key) -> Did {
+        let visual = self.view().state.mode().is_visual();
+        self.keys.operating = false;
+        if !matches!(key, Key::Char('g' | '0'..='9')) {
+            self.view_mut().x = None;
+        }
+        if matches!(key, Key::Char('^') | Key::Home) || (key == Key::Char('0') && self.keys.count.is_none()) {
+            self.view_mut().want = None;
+        }
+        self.keys.column = self.column();
+        let prefix = match key {
+            Key::Char(c @ '0'..='9') if c != '0' || self.keys.count.is_some() => {
+                let digit = c as usize - '0' as usize;
+                self.keys.count = Some((self.keys.count.unwrap_or(0) * 10 + digit).min(COUNT));
+                return Did::More;
+            }
+            Key::Char('"') => {
+                self.keys.first_count = self.keys.take_count();
+                Prefix::Register
+            }
+            Key::Char('m') => Prefix::Mark,
+            Key::Char('z') => Prefix::Z,
+            Key::Char('g') => Prefix::G,
+            Key::Char('@') => Prefix::Play,
+            Key::Char(c @ ('[' | ']')) => Prefix::Bracket { back: c == '[' },
+            Key::Ctrl('w') => Prefix::Window(None),
+            Key::Char('q') => match self.keys.recording.take() {
+                // (Ended by the `q` typed now, which isn't part of it.)
+                Some((name, mut keys)) => {
+                    keys.pop();
+                    self.keys.macros.insert(name, keys.into());
+                    return Did::Done;
+                }
+                None => Prefix::Record,
+            },
+            Key::Char(':') => {
+                let count = self.keys.take_count();
+                let range = match count {
+                    _ if visual => {
+                        self.end_selection();
+                        self.keys.column = self.column();
+                        "'<,'>".to_owned()
+                    }
+                    Some(1) => ".".to_owned(),
+                    Some(n) => format!(".,.+{}", n - 1),
+                    None => String::new(),
+                };
+                self.open_line(':', &range);
+                return Did::Done;
+            }
+            Key::Esc => {
+                self.clear_command();
+                self.feed(key);
+                return Did::Done;
+            }
+            Key::Text(text) => return self.paste(&text),
+            Key::Char('J') => return self.join(ops::JOIN),
+            Key::Char('j' | 'k') | Key::Down | Key::Up => {
+                let (line, last) = (self.pos().line as usize, self.file().text.last_line());
+                let up = matches!(key, Key::Char('k') | Key::Up);
+                let count = self.keys.take_count().unwrap_or(1).min(if up { line } else { last - line });
+                if count == 0 {
+                    return Did::Failed;
+                }
+                if self.in_block() && self.view().want.is_none_or(|(x, at)| x == f32::MAX || at != self.view().cursor) {
+                    // (vimlet has the block's corners.)
+                    let to_ends = self.block_to_ends();
+                    self.keys.count = Some(count);
+                    let did = self.feed_counted(key);
+                    self.view_mut().want = to_ends.then_some((f32::MAX, self.view().cursor));
+                    return did;
+                }
+                return self.go_to_line(Some(if up { line - count } else { line + count }));
+            }
+            Key::Char('X' | 'Y' | 'R' | 'S') if visual => return self.whole_lines_of_selection(key),
+            Key::Char('D' | 'C') if visual && !self.in_block() => return self.whole_lines_of_selection(key),
+            Key::Char(c @ ('I' | 'A')) if visual && !self.in_block() => {
+                let Some(s) = self.view().selection else { return Did::Failed };
+                let text = &self.file().text;
+                let at = if c == 'I' { text.start(text.line_of(s.anchor.0.min(s.cursor.0))) } else { s.anchor.0.max(s.cursor.0) };
+                self.end_selection();
+                self.move_to(at);
+                return self.feed(Key::Char(if c == 'I' { 'i' } else { 'a' }));
+            }
+            Key::Char('l' | ' ') | Key::Right if visual => return self.right_in_selection(),
+            Key::Char('$') | Key::End if self.keys.count.is_some_and(|c| c > 1) && self.pos().line as usize == self.file().text.last_line() => {
+                return Did::Failed;
+            }
+            Key::Ctrl('v') if !visual && self.keys.column == f32::MAX => {
+                // (After `$` the block goes to every line's end.)
+                self.feed_counted(key);
+                return self.first_key(Key::Char('$'));
+            }
+            Key::Char('$') | Key::End if visual => {
+                let did = self.feed_counted(key);
+                if !self.in_block() {
+                    self.keys.column = f32::MAX;
+                    return self.go_to_line(Some(self.pos().line as usize));
+                }
+                self.view_mut().want = Some((f32::MAX, self.view().cursor));
+                return did;
+            }
+            Key::Char('$') | Key::End => {
+                let did = self.feed_counted(key);
+                self.view_mut().want = Some((f32::MAX, self.view().cursor));
+                return did;
+            }
+            // (Not among Eshvi's commands, except in insert mode.)
+            Key::Enter => return Did::Failed,
+            Key::Char(c @ ('d' | 'c' | 'y' | '<' | '>')) if !visual => {
+                self.set_operator(c);
+                return self.feed_counted(key);
+            }
+            Key::Char('b') => return self.command(Action::Target(Target::Back.request())),
+            Key::Char('B') => return self.command(Action::Target(Target::BackBig.request())),
+            // (On an empty line these do nothing, and that is no failure.)
+            Key::Char('x' | 'D') | Key::Delete if !visual && self.on_empty_line() => return Did::Done,
+            Key::Char('*') => return self.jump_target(Target::Word),
+            Key::Char('#') => return self.jump_target(Target::WordBefore),
+            Key::Char('H') => return self.jump_target(Target::Top),
+            Key::Char('M') => return self.jump_target(Target::Middle),
+            Key::Char('L') => return self.jump_target(Target::Bottom),
+            Key::Ctrl(c @ ('d' | 'u')) => {
+                let count = self.keys.take_count();
+                let to = self.half_page(c == 'u', count);
+                return self.go_to_line(to);
+            }
+            Key::Ctrl('f' | 'b') | Key::PageDown | Key::PageUp => {
+                let count = self.keys.take_count().unwrap_or(1);
+                let to = self.page(matches!(key, Key::Ctrl('b') | Key::PageUp), count);
+                return self.go_to_line(to);
+            }
+            Key::Ctrl('o') => return self.go_back(-1),
+            Key::Tab => return self.go_back(1),
+            Key::Ctrl(c @ ('a' | 'x')) => {
+                let count = self.keys.take_count().unwrap_or(1) as i64;
+                let by = if c == 'a' { count } else { -count };
+                return if visual { self.add_to_lines(by) } else { self.add(c == 'a', count as usize) };
+            }
+            Key::Char('K') => return self.ask(Ask::Hover),
+            // (vimlet's own `U` is a guess at Vim's, and isn't among Eshvi's commands.)
+            Key::Char('U') if !visual => return Did::Failed,
+            Key::Char('G') => {
+                self.keys.jump = Some(self.place());
+                let did = self.feed_counted(key);
+                let line = self.pos().line as usize;
+                return if did == Did::Done { self.go_to_line(Some(line)) } else { did };
+            }
+            Key::Char('%') if self.keys.count.is_some() => {
+                self.keys.jump = Some(self.place());
+                self.feed_counted(key);
+                return self.go_to_line(Some(self.pos().line as usize));
+            }
+            Key::Char('%' | '(' | ')' | '{' | '}' | '/' | '?' | 'n' | 'N' | '\'' | '`') => {
+                self.keys.jump = Some(self.place());
+                return self.feed_counted(key);
+            }
+            Key::Char('.') => {
+                self.keys.repeating = true;
+                self.keys.operating = true;
+                self.keys.register = self.keys.register.or(self.keys.changed_with);
+                self.load_register();
+                let typed = self.keys.take_count();
+                self.keys.repeat_count = typed.or(self.keys.repeat_count);
+                self.keys.count = self.keys.repeat_count;
+                return self.feed_counted(key);
+            }
+            Key::Char('p' | 'P') if !self.load_register() => return Did::Failed,
+            _ => return self.feed_counted(key),
+        };
+        self.keys.prefix = Some(prefix);
+        Did::More
+    }
+
+    fn second_key(&mut self, prefix: Prefix, key: Key) -> Did {
+        if key == Key::Esc {
+            return Did::Done;
+        }
+        let c = match key {
+            Key::Char(c) => c,
+            // `Ctrl-w Ctrl-v` is `Ctrl-w v`.
+            Key::Ctrl(c) if matches!(prefix, Prefix::Window(_)) => c,
+            _ => return Did::Failed,
+        };
+        match prefix {
+            Prefix::Register => match Name::new(c) {
+                Some(name) => {
+                    self.keys.register = Some(name);
+                    Did::More
+                }
+                None => {
+                    self.complain(format!("There is no register \"{c}"));
+                    Did::Failed
+                }
+            },
+            Prefix::Mark => self.set_mark(c),
+            Prefix::Record => {
+                if !c.is_ascii_lowercase() {
+                    return Did::Failed;
+                }
+                // (One that is being played can't be told from what is typed.)
+                if self.keys.playing.is_empty() {
+                    self.keys.recording = Some((c, Vec::new()));
+                }
+                Did::Done
+            }
+            Prefix::Play => self.play(c),
+            Prefix::Z => {
+                if !matches!(c, 'z' | 't' | 'b') {
+                    return Did::Failed;
+                }
+                if let Some(line) = self.keys.take_count() {
+                    self.go_to_line(Some(line - 1));
+                }
+                self.put_line(c);
+                Did::Done
+            }
+            Prefix::G => self.g_key(c),
+            Prefix::Window(count) => {
+                if let Some(digit) = c.to_digit(10) {
+                    self.keys.prefix = Some(Prefix::Window(Some((count.unwrap_or(0) * 10 + digit as usize).min(COUNT))));
+                    return Did::More;
+                }
+                let count = count.or_else(|| self.keys.take_count());
+                self.window_key(c, count)
+            }
+            Prefix::Bracket { back } => match c {
+                'd' => self.ask(if back { Ask::PreviousDiagnostic } else { Ask::NextDiagnostic }),
+                _ => Did::Failed,
+            },
+        }
+    }
+
+    /// After `g`, in normal and visual mode.
+    fn g_key(&mut self, c: char) -> Did {
+        let visual = self.view().state.mode().is_visual();
+        if !matches!(c, 'j' | 'k') {
+            self.view_mut().x = None;
+        }
+        match c {
+            'g' => {
+                self.keys.jump = Some(self.place());
+                let did = self.feed_g(c);
+                let line = self.pos().line as usize;
+                if did == Did::Done { self.go_to_line(Some(line)) } else { did }
+            }
+            'u' | 'U' | '~' if !visual => {
+                self.set_operator(c);
+                self.feed_g(c)
+            }
+            'e' => self.command(Action::Target(Target::BackEnd.request())),
+            'E' => self.command(Action::Target(Target::BackEndBig.request())),
+            'u' | 'U' | '~' => self.feed_g(c),
+            'J' => self.join(ops::JOIN_PLAIN),
+            'j' => self.command(Action::Target(Target::RowDown.request())),
+            'k' => self.command(Action::Target(Target::RowUp.request())),
+            'v' => self.select_again(),
+            'n' | 'N' => {
+                let target = if c == 'n' { Target::Match } else { Target::MatchBefore };
+                let did = self.command(Action::SelectTarget(target.request()));
+                if c == 'N' && did == Did::Done {
+                    return self.command(Action::SwapVisual);
+                }
+                did
+            }
+            'd' => self.ask(Ask::Definition),
+            'r' => self.ask(Ask::References),
+            'I' => self.ask(Ask::Implementation),
+            'l' => self.ask(Ask::Diagnostic),
+            't' => {
+                let to = self.keys.take_count();
+                Did::when(self.go_to_tab(to, 1))
+            }
+            'T' => {
+                let count = self.keys.take_count().unwrap_or(1);
+                Did::when(self.go_to_tab(None, -(count as isize)))
+            }
+            'i' if !visual => {
+                if let Some(pos) = self.file().inserted {
+                    let at = self.file().text.at(pos);
+                    self.view_mut().cursor = at;
+                }
+                self.feed_counted(Key::Char('i'))
+            }
+            _ => Did::Failed,
+        }
+    }
+
+    /// After `Ctrl-w`.
+    fn window_key(&mut self, c: char, count: Option<usize>) -> Did {
+        let side = |c: char| match c.to_ascii_lowercase() {
+            'h' => Side::Left,
+            'j' => Side::Down,
+            'k' => Side::Up,
+            _ => Side::Right,
+        };
+        let view = self.active;
+        match c {
+            // (The new one is above or on the left, as in Vim.)
+            's' => self.split(Side::Up),
+            'v' => self.split(Side::Left),
+            'h' | 'j' | 'k' | 'l' => {
+                let mut moved = false;
+                for _ in 0..count.unwrap_or(1) {
+                    let Some(next) = self.splits.beside(self.active, side(c)) else { break };
+                    self.focus(next);
+                    moved = true;
+                }
+                return Did::when(moved);
+            }
+            'H' | 'J' | 'K' | 'L' => self.splits.move_to(view, side(c)),
+            'q' => {
+                if let Err(error) = self.close(view, false) {
+                    self.complain(error);
+                    return Did::Failed;
+                }
+            }
+            'o' => self.only(),
+            '=' => self.splits.balance(),
+            'z' => {
+                let zoom = (!self.splits.zoomed()).then_some(view);
+                self.splits.zoom(zoom);
+            }
+            '<' | '>' | '+' | '-' => {
+                let across = matches!(c, '<' | '>');
+                let Some((_, area)) = self.splits.areas().into_iter().find(|(v, _)| *v == view) else { return Did::Failed };
+                let shown = self.view();
+                // The window's share that one row or column is.
+                let one = if across { area.width / shown.columns as f32 } else { area.height / shown.rows as f32 };
+                let by = one * count.unwrap_or(1) as f32;
+                self.splits.resize(view, across, if matches!(c, '<' | '-') { -by } else { by });
+            }
+            _ => return Did::Failed,
+        }
+        Did::Done
+    }
+
+    /// What goes on now jumps away from here.
+    pub(crate) fn keys_jump(&mut self) {
+        self.keys.jump = Some(self.place());
+    }
+
+    pub(crate) fn only(&mut self) {
+        let active = self.active;
+        for view in self.splits.views() {
+            if view != active {
+                self.remove_view(view);
+            }
+        }
+    }
+
+    pub(crate) fn ask(&mut self, what: Ask) -> Did {
+        let (view, file, pos) = (self.active, self.view().file, self.pos());
+        self.out.push(Out::Ask { what, view, file, pos });
+        Did::Done
+    }
+
+    fn play(&mut self, name: char) -> Did {
+        let count = self.keys.take_count().unwrap_or(1);
+        let Some(name) = (if name == '@' { self.keys.last_macro } else { Some(name) }) else { return Did::Failed };
+        match self.keys.macros.get(&name).filter(|m| !m.is_empty()) {
+            None => {
+                self.complain(format!("There is no macro {name}"));
+                Did::Failed
+            }
+            Some(keys) => {
+                let playing = Playing { keys: keys.clone(), next: 0, times: count };
+                self.keys.playing.push(playing);
+                self.keys.last_macro = Some(name);
+                Did::Done
+            }
+        }
+    }
+
+    // Marks and jumps.
+
+    fn set_mark(&mut self, name: char) -> Did {
+        let pos = self.pos();
+        match name {
+            'a'..='z' => {
+                self.file_mut().marks.insert(name, pos);
+            }
+            'A'..='Z' => {
+                let file = self.file();
+                let mark = GlobalMark { file: Some(file.id), path: file.path.clone(), pos };
+                self.global_marks.insert(name, mark);
+            }
+            '\'' | '`' => {
+                let place = self.place();
+                self.view_mut().jumps.leave(place);
+            }
+            _ => return Did::Failed,
+        }
+        Did::Done
+    }
+
+    /// Where a mark is in the active file.
+    pub(crate) fn mark(&self, name: char) -> Option<Pos> {
+        let file = self.file();
+        let selected = |first: bool| {
+            let s = file.selected?;
+            let (from, to) = (s.anchor.min(s.cursor), s.anchor.max(s.cursor));
+            Some(if first { from } else { to })
+        };
+        match name {
+            '\'' | '`' => Some(self.view().jumps.previous.filter(|p| p.file == file.id).map_or(Pos::default(), |p| p.pos)),
+            '<' => selected(true),
+            '>' => selected(false),
+            'A'..='Z' => self.global_marks.get(&name).filter(|m| m.file == Some(file.id)).map(|m| m.pos),
+            _ => file.marks.get(&name).copied(),
+        }
+    }
+
+    /// Go to a mark that is in another file. Whether it is.
+    pub(crate) fn go_to_other_file(&mut self, name: char, line: bool) -> bool {
+        let Some(mark) = self.global_marks.get(&name).cloned() else { return false };
+        let pos = if line { Pos::new(mark.pos.line, 0) } else { mark.pos };
+        match (mark.file, mark.path) {
+            (Some(file), _) if file == self.view().file => return false,
+            (Some(file), _) => {
+                let from = self.place();
+                self.show(file);
+                self.view_mut().jumps.leave(from);
+                self.jump_to(pos);
+            }
+            (None, Some(path)) => self.out.push(Out::Open { path, split: None, at: Some(pos) }),
+            (None, None) => return false,
+        }
+        true
+    }
+
+    /// `Ctrl-o` and `Ctrl-i`.
+    fn go_back(&mut self, by: isize) -> Did {
+        let count = self.keys.take_count().unwrap_or(1) as isize;
+        let here = self.place();
+        let Some(place) = self.view_mut().jumps.go(by * count, here) else { return Did::Failed };
+        self.show(place.file);
+        self.jump_to(place.pos);
+        Did::Done
+    }
+
+    /// Put the cursor at `pos`.
+    pub(crate) fn jump_to(&mut self, pos: Pos) {
+        let at = self.file().text.at(pos);
+        self.move_to(at);
+    }
+
+    /// The same, in bytes. A selection goes on to there.
+    pub(crate) fn move_to(&mut self, at: usize) -> Did {
+        self.keys.to = at;
+        self.keys.operating = false;
+        self.command(Action::Target(Target::Place.request()))
+    }
+
+    pub(crate) fn go_to_line(&mut self, line: Option<usize>) -> Did {
+        let Some(line) = line else { return Did::Failed };
+        let at = self.same_column(line);
+        let did = self.move_to(at);
+        let column = self.keys.column;
+        let view = self.view_mut();
+        // (vimlet would keep a selection to the characters.)
+        view.cursor = at;
+        if let Some(selection) = &mut view.selection {
+            selection.cursor.0 = at;
+        }
+        view.want = Some((column, at));
+        did
+    }
+
+    /// The column that a command to another line keeps to. On a tab that is its last one, where
+    /// Vim shows the cursor.
+    pub(crate) fn column(&self) -> f32 {
+        let text = &self.file().text;
+        let (view, line) = (self.view(), self.pos().line as usize);
+        if let Some((x, _)) = view.want.filter(|(_, at)| *at == view.cursor) {
+            return x;
+        }
+        let (content, at) = (text.line(line), view.cursor - text.start(line));
+        let x = |at: usize| self.layout.x_of(&content, at as u32, self.endless()).1;
+        let inserting = matches!(view.state.mode(), Mode::Insert | Mode::Replace);
+        if content[at..].starts_with('\t') && !inserting { x(at + 1) - 1.0 } else { x(at) }
+    }
+
+    /// The character of `line` that is in the column where the command started.
+    pub(crate) fn same_column(&self, line: usize) -> usize {
+        let text = &self.file().text;
+        let line = line.min(text.last_line());
+        let (content, x, room) = (text.line(line), self.keys.column, self.endless());
+        let visual = self.view().state.mode().is_visual();
+        // (A selection can go on to the line's end, with the line break.)
+        if visual && x >= self.layout.x_of(&content, content.len() as u32, room).1 {
+            return text.end(line);
+        }
+        text.start(line) + self.layout.byte_at(&content, 0, x, room) as usize
+    }
+
+    /// Room for a whole line in one row.
+    fn endless(&self) -> ed_proto::Room {
+        ed_proto::Room { width: f32::MAX, tab: self.file().indent.tabstop, wrap: false }
+    }
+
+    // Vimlet.
+
+    /// Give vimlet a key.
+    pub(crate) fn feed(&mut self, key: Key) -> Did {
+        self.input(key, Binding::Default)
+    }
+
+    /// The first key of a command, with the count typed before it.
+    fn feed_counted(&mut self, key: Key) -> Did {
+        self.give_count();
+        let (before, visual) = (self.view().cursor, self.view().state.mode().is_visual());
+        let did = self.feed(key.clone());
+        // vimlet doesn't say when a motion can't go anywhere. In Vim that ends a macro.
+        let moves = matches!(key, Key::Char('h' | 'l' | 'w' | 'W' | 'e' | 'E' | '(' | ')' | '{' | '}' | ' ') | Key::Left | Key::Right | Key::Backspace);
+        if moves && did == Did::Done && !visual && self.view().cursor == before {
+            return Did::Failed;
+        }
+        did
+    }
+
+    fn feed_g(&mut self, c: char) -> Did {
+        self.give_count();
+        match self.feed(Key::Char('g')) {
+            Did::More => self.feed(Key::Char(c)),
+            did => did,
+        }
+    }
+
+    fn set_operator(&mut self, key: char) {
+        let count = self.keys.take_count();
+        self.keys.operator = Some((key, count.unwrap_or(1)));
+        self.keys.motion_count = 0;
+        self.keys.count = count;
+    }
+
+    /// Back to normal mode, with the cursor where the selection starts.
+    fn end_selection(&mut self) {
+        let Some(s) = self.view().selection else { return };
+        self.feed(Key::Esc);
+        let mut to = s.anchor.0.min(s.cursor.0);
+        if s.shape == Shape::Line {
+            to = self.file().text.start(self.file().text.line_of(to));
+        }
+        self.move_to(to);
+    }
+
+    /// Whether the selected block goes to the end of each of its lines, as after `$`.
+    pub(crate) fn block_to_ends(&self) -> bool {
+        if self.keys.repeating {
+            return self.keys.changed_to_ends;
+        }
+        self.in_block() && self.view().want.is_some_and(|(x, at)| x == f32::MAX && at == self.view().cursor)
+    }
+
+    fn in_block(&self) -> bool {
+        self.view().selection.is_some_and(|s| matches!(s.shape, Shape::Block { .. }))
+    }
+
+    /// `X`, `Y`, `S` and the like, which take the lines that the selection is in.
+    fn whole_lines_of_selection(&mut self, key: Key) -> Did {
+        if self.view().selection.is_some_and(|s| s.shape != Shape::Line) {
+            let register = self.keys.register;
+            self.feed(Key::Char('V'));
+            self.keys.register = register;
+        }
+        self.keys.take_count();
+        self.feed(Key::Char(match key {
+            Key::Char('X' | 'D') => 'd',
+            Key::Char('Y') => 'y',
+            _ => 'c',
+        }))
+    }
+
+    /// Outside of any brackets, `da(` takes the next ones, as Neovim does.
+    fn go_into_brackets(&mut self, name: char) {
+        let Some((open, close)) = objects::brackets(name) else { return };
+        let view = self.view();
+        if view.selection.is_some_and(|s| s.anchor != s.cursor) {
+            return;
+        }
+        let text = &self.file().text;
+        let Some(at) = objects::next_brackets(text, view.cursor, open, close) else { return };
+        let view = self.view_mut();
+        view.cursor = at;
+        if let Some(s) = &mut view.selection {
+            (s.anchor.0, s.cursor.0) = (at, at);
+        }
+    }
+
+    /// Whether there are only empty lines from here on, which `ap` needs a paragraph after.
+    fn no_paragraph(&self) -> bool {
+        let text = &self.file().text;
+        let from = text.line_of(self.view().cursor);
+        (from..text.lines()).all(|line| text.start(line) == text.end(line))
+    }
+
+    /// A motion that goes nowhere, such as `d0` at the line's start, is no failure, and `c`
+    /// inserts then. (For vimlet it is one.)
+    pub(crate) fn go_nowhere(&mut self, did: Did, version: u64) -> Did {
+        if !std::mem::take(&mut self.keys.nowhere) || did == Did::More || self.file().version != version {
+            return did;
+        }
+        if self.view().state.mode() == Mode::Normal && matches!(self.keys.operator, Some(('c', _))) {
+            return self.feed(Key::Char('i'));
+        }
+        Did::Done
+    }
+
+    fn on_empty_line(&self) -> bool {
+        self.file().text.line(self.pos().line as usize).is_empty()
+    }
+
+    /// `J` and `gJ`. (vimlet's leaves a selected line alone, where Vim joins the next one to it.)
+    fn join(&mut self, id: u64) -> Did {
+        let mut count = self.keys.take_count().unwrap_or(1);
+        if let Some(s) = self.view().selection {
+            let text = &self.file().text;
+            count = text.line_of(s.anchor.0).abs_diff(text.line_of(s.cursor.0)) + 1;
+            self.end_selection();
+        }
+        self.view_mut().state.set_count(count);
+        self.host_edit(id)
+    }
+
+    /// `l` in visual mode: it can go to the line's end, after the last character.
+    fn right_in_selection(&mut self) -> Did {
+        let count = self.keys.take_count().unwrap_or(1);
+        let text = &self.file().text;
+        let from = self.view().cursor;
+        let end = text.end(text.line_of(from));
+        if from >= end {
+            return Did::Failed;
+        }
+        let mut to = from;
+        for _ in 0..count {
+            to = vimlet::TextSource::next_grapheme(text, to).min(end);
+        }
+        // (vimlet itself would stay on a character. It is told, so that it forgets the column
+        // that `j` keeps to.)
+        self.move_to(to);
+        let view = self.view_mut();
+        view.cursor = to;
+        if let Some(selection) = &mut view.selection {
+            selection.cursor.0 = to;
+        }
+        Did::Done
+    }
+
+    fn give_count(&mut self) {
+        let count = self.keys.take_count().unwrap_or(0);
+        self.view_mut().state.set_count(count);
+    }
+
+    /// `key` is one of the core's own motions or text objects.
+    fn target(&mut self, key: Key, target: Target) -> Did {
+        self.input(key, Binding::Command(Command::new(Action::Target(target.request()), 0)))
+    }
+
+    fn jump_target(&mut self, target: Target) -> Did {
+        self.keys.jump = Some(self.place());
+        self.command(Action::Target(target.request()))
+    }
+
+    /// Have vimlet do a command that has no key of its own.
+    pub(crate) fn command(&mut self, action: Action) -> Did {
+        let count = self.keys.take_count().unwrap_or(0);
+        self.view_mut().state.set_count(count);
+        self.input(Key::Char(' '), Binding::Command(Command::new(action, 0)))
+    }
+
+    /// Select what was selected last (`gv`).
+    fn select_again(&mut self) -> Did {
+        let Some(last) = self.file().selected else { return Did::Failed };
+        if self.view().state.mode().is_visual() {
+            self.feed(Key::Esc);
+        }
+        let text = &self.file().text;
+        let (anchor, cursor) = (text.at(last.anchor), text.at(last.cursor));
+        let view = self.view_mut();
+        view.cursor = cursor;
+        // (vimlet starts a selection where there is one already.)
+        view.selection = Some(vimlet::Selection { anchor: vimlet::ByteOffset(anchor), cursor: vimlet::ByteOffset(cursor), shape: last.shape });
+        self.command(Action::Visual(last.shape))
+    }
+
+    fn input(&mut self, key: Key, binding: Binding) -> Did {
+        // (If this key ends the selection, an edit that it makes moves this along.)
+        if let Some(s) = self.view().selection {
+            let text = &self.file().text;
+            let selected = Selected { anchor: text.pos(s.anchor.0), cursor: text.pos(s.cursor.0), shape: s.shape };
+            self.file_mut().selected = Some(selected);
+        }
+        self.keys.failed = false;
+        self.keys.pasting = false;
+        self.keys.lines = None;
+        self.keys.selected = self.view().selection.is_some();
+        // (For a yank, which is no edit.)
+        self.keys.text_length = self.file().text.len();
+        self.keys.taken_from = Some(self.view().selection.map_or(self.view().cursor, |s| s.anchor.0.min(s.cursor.0)));
+        self.keys.nothing = false;
+        (self.keys.nowhere, self.keys.object_start, self.keys.select_to) = (false, None, None);
+        let written = self.registers_before();
+        let step = {
+            let input = Input { key: ops::key(key.clone()), origin: InputOrigin::Injected, binding };
+            self.with_vimlet(|session, state, view| session.handle(state, input, view))
+        };
+        let did = self.carry_out(step, key == Key::Esc);
+        self.take_registers(written);
+        if did == Did::Failed {
+            self.with_vimlet(|session, state, _| session.lifecycle(state, Lifecycle::CancelPending));
+        }
+        did
+    }
+
+    /// Do what vimlet asks until it asks for nothing more.
+    pub(crate) fn carry_out(&mut self, mut step: Step, mut acted: bool) -> Did {
+        loop {
+            step = match step {
+                Step::HostOperation(op) => {
+                    acted = true;
+                    match self.perform(&op) {
+                        Some(result) => self.with_vimlet(|session, state, view| session.resume(state, result, view)),
+                        None => {
+                            self.keys.waiting = Some(op);
+                            return Did::More;
+                        }
+                    }
+                }
+                Step::AwaitingInput => return Did::More,
+                Step::Consumed if self.view().state.has_pending_input() => return Did::More,
+                Step::Consumed => return Did::when(acted && !self.keys.failed),
+                // (Macros aren't vimlet's here, so there is none for it to replay.)
+                Step::Unhandled | Step::Error(_) | Step::Replay(_) => return Did::Failed,
+            };
+        }
+    }
+
+    pub(crate) fn with_vimlet<T>(&mut self, f: impl FnOnce(&mut vimlet::Session, &mut vimlet::EditingState, vimlet::DocumentView) -> T) -> T {
+        let view = self.views.get_mut(&self.active).expect("the active split");
+        let file = self.files.iter().find(|f| f.id == view.file).expect("a split's file is open");
+        let geometry = vimlet::TerminalGeometry { tabstop: file.indent.tab() };
+        let document = ops::document(file, view.cursor, view.selection, &geometry);
+        f(&mut self.session, &mut view.state, document)
+    }
+
+    /// Paste `text` at the cursor, or over the selection.
+    fn paste(&mut self, text: &str) -> Did {
+        let register = vimlet::Register::from_text(text.replace("\r\n", "\n"), vimlet::Shape::Character);
+        self.keys.register = None;
+        self.session.registers_mut().set('"', register);
+        self.input(Key::Char('P'), Binding::Command(Command::new(Action::Paste { before: true }, 0)))
+    }
+}
+
+/// For a request that vimlet leaves to the core.
+impl Target {
+    pub fn request(self) -> TargetRequest {
+        TargetRequest::Syntax { id: self as u64 }
+    }
+}
+
+impl Core {
+    /// A key in insert or replace mode.
+    fn insert_key(&mut self, key: Key) -> Did {
+        let replacing = self.view().state.mode() == Mode::Replace;
+        match key {
+            Key::Esc | Key::Ctrl('c') => self.feed(Key::Esc),
+            Key::Tab if self.file().indent.expandtab => {
+                let (text, cursor, indent) = (&self.file().text, self.view().cursor, self.file().indent);
+                let start = text.start(text.line_of(cursor));
+                let x = self.layout.x_of(&text.slice(start..cursor), (cursor - start) as u32, self.endless()).1 as usize;
+                self.feed(Key::Text(" ".repeat(indent.tab() - x % indent.tab())))
+            }
+            Key::Up | Key::Down => self.insert_line_away(key),
+            Key::Enter if !replacing => self.new_line(),
+            Key::Ctrl('w') if !replacing => self.host_edit(ops::DELETE_WORD),
+            Key::Ctrl('u') if !replacing => self.host_edit(ops::DELETE_LINE),
+            Key::Ctrl('n') => self.ask(Ask::NextCompletion),
+            Key::Ctrl('p') => self.ask(Ask::PreviousCompletion),
+            Key::Ctrl(' ' | '@') => self.ask(Ask::Complete),
+            Key::Text(text) => self.feed(Key::Text(text.replace("\r\n", "\n"))),
+            _ => {
+                self.feed(key);
+                Did::Done
+            }
+        }
+    }
+
+    /// `Up` and `Down` in insert mode: they can go to a line's end.
+    fn insert_line_away(&mut self, key: Key) -> Did {
+        let text = &self.file().text;
+        let line = self.pos().line as usize;
+        let to = if key == Key::Up { line.checked_sub(1) } else { Some(line + 1).filter(|l| *l < text.lines()) };
+        let Some(to) = to else { return Did::Done };
+        let room = self.endless();
+        let x = self.column();
+        let content = text.line(to);
+        let end = self.layout.x_of(&content, content.len() as u32, room).1;
+        let byte = if x >= end { content.len() } else { self.layout.byte_at(&content, 0, x, room) as usize };
+        let at = text.start(to) + byte;
+        self.feed(key);
+        self.keys.insert_start = at;
+        let view = self.view_mut();
+        (view.cursor, view.want) = (at, Some((x, at)));
+        Did::Done
+    }
+
+    /// Have vimlet ask for an edit that is the core's own, which `.` then repeats.
+    pub(crate) fn host_edit(&mut self, id: u64) -> Did {
+        self.input(Key::Char(' '), Binding::Host(vimlet::HostCommand { id, repeatable: true }))
+    }
+}

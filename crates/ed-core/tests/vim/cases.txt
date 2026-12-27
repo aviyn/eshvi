@@ -1,0 +1,249 @@
+one two three|dw
+one two three|cwhello<Esc>w.
+one two three|wd$
+one two three|2dw
+one two three|d2w
+one two three|wcwX<Esc>u
+foo bar baz|wdbx
+foo(bar, baz) end|fbci(X<Esc>
+foo(bar, baz) end|fbda(
+say "hi there" ok|fhci"yo<Esc>
+say "hi there" ok|da"
+a b c|xp
+a b c|ylP
+one two|yiwwviwp
+one\ntwo\nthree|dd
+one\ntwo\nthree|jddP
+one\ntwo\nthree|yyjp
+one\ntwo\nthree|2dd
+one\ntwo\nthree|ddp
+one\ntwo\nthree|Vjd
+one\ntwo\nthree|vjd
+one\ntwo\nthree|JJ
+one\ntwo\nthree|Gdgg
+one\ntwo\nthree|jcchey<Esc>
+one\ntwo\nthree|onew<Esc>k.
+one\ntwo\nthree|jOnew<Esc>
+one\ntwo\nthree|A!<Esc>j.j.
+one\ntwo\nthree|yyGp
+one\ntwo\n\nthree\nfour|dap
+one\ntwo\n\nthree\nfour|}dd
+one\ntwo\n\nthree\nfour|Gdip
+hello world|~~~
+hello world|gUiw
+hello world|wgUU
+hello world|g~w
+a.b.c.d|dt.;
+a.b.c.d|f.;x
+a.b.c.d|2f.r-
+a.b.c.d|$F.,x
+a.b.c.d|dT.
+foo.bar-baz qux|dW
+foo.bar-baz qux|diw
+foo.bar-baz qux|wwdaw
+foo.bar-baz qux|WBdw
+foo.bar-baz qux|$gex
+if (a) { b }|$%x
+if (a) { b }|f(d%
+{ a { b } c }|fbdi{
+{ a { b } c }|fb2da{
+[1, 2]|f2ci[x<Esc>
+abc|3x
+abc|5x
+abc|lD
+abc|lC!<Esc>
+abc|sX<Esc>.
+abc|SX<Esc>
+abc|rZ
+abcdef|3rZ
+abc|3ix<Esc>
+abc|xxu
+abc|xxuu<C-r>
+abc def|wxbx.
+one two three four|dwdwu.
+"a" "b"|"ayiwP"ap
+one two|"_dwP
+one two|yiwwdiw"0P
+one two|"ayww"byw0"bP"aP
+a\nb\nc|qaA;<Esc>jq@a
+a\nb\nc\nd|qaA;<Esc>jq2@a
+a\nb\nc\nd|qaA;<Esc>jq@a@@
+a\nb|qaA;<Esc>jq9@a
+x y\nx y|vjc!<Esc>
+tab|>>
+  ind|^x
+  ind|0x
+  ind|Ix<Esc>
+one two|vey$p
+one two|vly.
+héllo wörld|wx
+héllo wörld|ee~
+日本語 text|xp
+日本語 text|dw
+one two three|dwwP
+one two three|wdwbP
+one two\nthree four\nfive six|wmajd'a
+one two\nthree four\nfive six|wmaj0d`a
+one two\nthree four\nfive six|wmaggO<Esc>'aD
+one two\nthree four\nfive six|majddG`'x
+one two\nthree four\nfive six|G''x
+one two\nthree four\nfive six|G$ggG<C-o><C-o>x
+one two\nthree four\nfive six|Ggg<C-o><C-o><C-i>x
+one two\nthree four\nfive six|jyyp`[x`]x
+one two\nthree four\nfive six|wiab<Esc>jj0gic<Esc>
+one two\nthree four\nfive six|"ayiwjviw"ap
+one two\nthree four\nfive six|yiwjdiw"0P
+one two\nthree four\nfive six|yiwj"_ddP
+<a><b>one</b> two</a>|fodit
+<a><b>one</b> two</a>|fodat
+<a><b>one</b> two</a>|fovitatd
+<a><b>one</b> two</a>|fwcitX<Esc>
+<p>\ntext\n</p>|jdit
+foo(bar(1, 2), 3)|f1di(
+foo(bar(1, 2), 3)|f12di(
+foo(bar(1, 2), 3)|f1vi(a(d
+foo(bar(1, 2), 3)|di(
+if (a) {\n  b;\n  c;\n}|jdi{
+if (a) {\n  b;\n  c;\n}|jci{x<Esc>
+if (a) {\n  b;\n  c;\n}|jda{
+if (a) {\n  b;\n  c;\n}|jyi{Gp
+if (a) {\n  b;\n  c;\n}|f(d%
+if (a) {\n  b;\n  c;\n}|f{%x
+if (a) {\n  b;\n  c;\n}|j>i{.
+a [1, 2] <x> 'q' `r`|f1di[f<lci<y<Esc>f'da'
+a [1, 2] <x> 'q' `r`|ci`z<Esc>
+One. Two three.  Four!\nFive? Six.|)dis
+One. Two three.  Four!\nFive? Six.|)das
+One. Two three.  Four!\nFive? Six.|)cisX.<Esc>
+aa bb aa cc aa|/aa<CR>cgnX<Esc>.
+aa bb aa cc aa|/aa<CR>gnd
+aa bb aa cc aa|/aa<CR>nNx
+aa bb aa cc aa|$?bb<CR>x
+aa bb aa cc aa|d/cc<CR>
+aa bb aa cc aa|c/cc<CR>X<Esc>
+aa bb aa cc aa|*x
+aa bb aa cc aa|#x
+aa bb aa cc aa|w*x
+aa bb aa cc aa|y/bb<CR>P
+a 7 b -3 0x0f|<C-a>
+a 7 b -3 0x0f|10<C-x>
+a 7 b -3 0x0f|f-l5<C-a>.
+a 7 b -3 0x0f|$<C-a>
+v099 w1.9|<C-a>w<C-a>
+1\n1\n1|VG<C-a>
+one two\nthree|gUiwjg~~
+one two\nthree|wguugU$
+Mixed Case|g~~
+Mixed Case|viwuw~~
+\tone\n  two\nthree|>>j<<j>>
+one\ntwo\nthree\nfour|>jj.
+one\ntwo\nthree\nfour|Vj>.
+one\ntwo\nthree\nfour|Vj2>
+one\ntwo\nthree\nfour|3>>u
+  one\n  two|A<CR>x<Esc>
+  one\n  two|ox<CR><CR>y<Esc>
+  one\n  two|o<Esc>
+  one\n  two|Ox<Esc>
+one|A<Tab>x<C-t>y<C-d><Esc>
+one two|A x y<C-w><C-w>z<Esc>
+one two|Aabc<C-u>z<Esc>
+one two|Rab<BS><BS><BS>x<Esc>
+one two|Rabcdefghij<BS>k<Esc>
+one two|wRxy<Esc>0.
+one two|3iab<Esc>u
+one two|3axy <Esc>w.
+one\ntwo|2ox<Esc>
+one\n  two\n\nthree|J
+one\n  two\n\nthree|4J
+one\n  two\n\nthree|gJ
+foo(\n  a,\n)|JJ
+one\ntwo|rxjr<CR>
+one two|3rx
+one two|10rx
+one two|xu<C-r>
+one two|xxxuu<C-r>x
+one two three|dwdwu.
+a,b,c,d|f,;d,
+a,b,c,d|t,;x
+a,b,c,d|$F,;x
+a,b,c,d|$T,;x
+a,b,c,d|dt,.
+a,b,c,d|2f,D
+a,b,c,d|df,j;x
+one two three|wvey$p
+one two three|wvbd
+one two three|vwhohx
+one two three|vwod
+one two\nthree|v$y$p
+one\ntwo\nthree|Vyjp
+one\ntwo\nthree|VjyGP
+one\ntwo\nthree|vjrx
+one\ntwo\nthree|VjJ
+one\ntwo\nthree|vj~
+one\ntwo\nthree|Vjcx<Esc>
+one\ntwo\nthree|vjX
+one\ntwo\nthree|jVp
+one\ntwo\nthree|yyjVpjp
+one two\nthree|yiwjviwpgvd
+one\ntwo\nthree|vj<Esc>Ggvd
+one\ntwo\nthree|l<C-v>jd
+one\ntwo\nthree|l<C-v>jyP
+one\ntwo\nthree|l<C-v>jyjp
+one\ntwo\nthree|<C-v>jIab<Esc>
+one\ntwo\nthree|<C-v>jlAab<Esc>
+one\ntwo\nthree|<C-v>jcab<Esc>
+one\ntwo\nthree|<C-v>jjrx
+one\ntwo\nthree|<C-v>jj$A;<Esc>
+one\ntwo\nthree|<C-v>jj$A;<Esc>u
+one\ntwo\nthree|$<C-v>jjA;<Esc>
+one\ntwo\nthree|l<C-v>jj$d
+one\ntwo\nthree|l<C-v>jj$cX<Esc>
+one\ntwo\nthree|<C-v>j$A;<Esc>j0.
+one\ntwo\nthree|<C-v>jj$y$p
+one\ntwo\nthree|<C-v>jIab<Esc>j0l.
+one\n\nthree|l<C-v>jjIx<Esc>
+abcd\nab\nabcd|$<C-v>jjAx<Esc>
+abcd\nab\nabcd|$jx
+abcd\nab\nabcd|$hjjx
+abcd\nab\nabcd|lljjx
+a\tb\nabcdefghijk|$jx
+日本語 text\nabcdef|ljx
+日本語 text|xp
+日本語 text|dwP
+one two\nthree\nfour|qaA;<Esc>jq@a
+one two\nthree\nfour|qaA;<Esc>jq2@a
+one two\nthree\nfour|qaxjq@a@@
+one\ntwo\nthree\nfour|:2d<CR>
+one\ntwo\nthree\nfour|:2,3d<CR>p
+one\ntwo\nthree\nfour|:$d<CR>
+one\ntwo\nthree\nfour|:.,+1d<CR>
+one\ntwo\nthree\nfour|:1m$<CR>
+one\ntwo\nthree\nfour|:4m0<CR>
+one\ntwo\nthree\nfour|:2t.<CR>
+one\ntwo\nthree\nfour|:1t$<CR>u
+one\ntwo\nthree\nfour|:3<CR>x
+one\ntwo\nthree\nfour|Vj:d<CR>
+one\ntwo\nthree\nfour|jma:'a,$d<CR>
+one\ntwo\nthree\nfour|:%normal Ax<CR>
+one\ntwo\nthree\nfour|:%normal Ax<CR>u
+one\ntwo\nthree\nfour|:sort<CR>
+one\ntwo\nthree\nfour|:sort!<CR>
+b\na\nB\na|:sort i<CR>
+b\na\nB\na|:sort u<CR>
+b2\na10\nc1|:sort n<CR>
+one two one\none|:s/one/X/<CR>
+one two one\none|:s/one/X/g<CR>
+one two one\none|:%s/one/X/g<CR>
+one two one\none|:%s/one/X/g<CR>u
+one two one\none|:%s/ONE/X/gi<CR>
+one two one\none|:%s/one/[&]/<CR>
+one two one\none|:%s/o/0/g<CR>``x
+one two one\none|:%s/one/X/gc<CR>nyy
+one two one\none|:%s/one/X/gc<CR>a
+one two one\none|:%s/one/X/gc<CR>yq
+one two one\none|:%s/one/X/gc<CR>nl
+one two|:s/two/a\rb/<CR>
+one two|:s/two/\u&/<CR>
+a/b/c|:s#/#-#g<CR>
+one two\nthree|:s/one/X/<CR>j:s/three/one/<CR>u
+one two three\nfour|w<C-v>j$d

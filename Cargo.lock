@@ -1309,11 +1309,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "ed-core"
+version = "0.2.0"
+dependencies = [
+ "ed-proto",
+ "regex",
+ "ropey",
+ "unicode-segmentation",
+ "unicode-width",
+ "vimlet",
+]
+
+[[package]]
 name = "ed-lua"
 version = "0.2.0"
 dependencies = [
  "mlua",
 ]
+
+[[package]]
+name = "ed-proto"
+version = "0.2.0"
 
 [[package]]
 name = "ed-syntax"
@@ -5308,6 +5324,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ropey"
+version = "1.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93411e420bcd1a75ddd1dc3caf18c23155eda2c090631a85af21ba19e97093b5"
+dependencies = [
+ "smallvec",
+ "str_indices",
+]
+
+[[package]]
 name = "roughr-merman"
 version = "0.12.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5855,6 +5881,12 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
+
+[[package]]
+name = "str_indices"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d08889ec5408683408db66ad89e0e1f93dff55c73a4ccc71c427d5b277ee47e6"
 
 [[package]]
 name = "streaming-iterator"
@@ -6837,6 +6869,16 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vimlet"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f1f1cceb93d48c05f15a699766ca64d22a3182a579ac00c85f932e5767b1717"
+dependencies = [
+ "unicode-segmentation",
+ "unicode-width",
+]
 
 [[package]]
 name = "vte"

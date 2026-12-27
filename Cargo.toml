@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ed-lua", "crates/ed-syntax", "crates/grid", "crates/nvim-bridge", "crates/eshvi", "crates/eshvi-n", "crates/svtrace", "crates/term", "crates/ui"]
+members = ["crates/ed-core", "crates/ed-lua", "crates/ed-proto", "crates/ed-syntax", "crates/grid", "crates/nvim-bridge", "crates/eshvi", "crates/eshvi-n", "crates/svtrace", "crates/term", "crates/ui"]
 
 [workspace.package]
 edition = "2021"
@@ -10,7 +10,9 @@ license = "MIT"
 [workspace.dependencies]
 grid = { path = "crates/grid", default-features = false }
 ui = { path = "crates/ui" }
+ed-core = { path = "crates/ed-core" }
 ed-lua = { path = "crates/ed-lua" }
+ed-proto = { path = "crates/ed-proto" }
 ed-syntax = { path = "crates/ed-syntax" }
 nvim-bridge = { path = "crates/nvim-bridge" }
 term = { path = "crates/term" }
@@ -62,6 +64,14 @@ libloading = "0.8"
 flate2 = "1"
 sha2 = "0.11"
 tar = { version = "0.4", default-features = false }
+# Eshvi's text and Vim keys. vimlet stays at this version until the comparison with Vim
+# (`crates/ed-core/tests/vim.rs`) passes with another.
+vimlet = "=0.2.2"
+# (Without its other line breaks: only a line feed ends a line.)
+ropey = { version = "1.6", default-features = false, features = ["simd"] }
+regex = "1.13"
+unicode-segmentation = "1.13"
+unicode-width = "0.2"
 # Eshvi's `init.lua`.
 mlua = { version = "0.12", features = ["lua54", "vendored"] }
 

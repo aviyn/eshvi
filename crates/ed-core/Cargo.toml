@@ -1,0 +1,15 @@
+[package]
+name = "ed-core"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+# Text and Vim keys: no files, programs, Lua, tree-sitter or GUI. vimlet's types stay in here.
+[dependencies]
+ed-proto.workspace = true
+regex.workspace = true
+ropey.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
+vimlet.workspace = true

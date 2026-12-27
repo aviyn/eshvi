@@ -1,0 +1,54 @@
+//! A split: which file it shows, and its cursor there.
+
+use ed_proto::FileId;
+use vimlet::{Capabilities, EditingState, Mode};
+
+use crate::marks::Jumps;
+use crate::options::Look;
+
+pub struct View {
+    pub file: FileId,
+    /// In bytes from the text's start.
+    pub cursor: usize,
+    pub selection: Option<vimlet::Selection>,
+    /// The mode, and the command being typed.
+    pub state: EditingState,
+    /// The first line that is shown.
+    pub top: usize,
+    pub rows: u32,
+    pub columns: u32,
+    pub look: Look,
+    pub jumps: Jumps,
+    /// The column that `j` and `k` keep to, as long as the cursor is still at that byte. After
+    /// `$` it is past every line's end.
+    pub want: Option<(f32, usize)>,
+    /// Where `gj` and `gk` stay, until another command.
+    pub x: Option<f32>,
+    /// How many lines `Ctrl-d` goes, once a count said.
+    pub scroll: Option<u32>,
+}
+
+impl View {
+    pub fn new(file: FileId, look: Look) -> View {
+        let mut jumps = Jumps::default();
+        jumps.shows(file);
+        View {
+            file,
+            cursor: 0,
+            selection: None,
+            state: normal(),
+            top: 0,
+            rows: 24,
+            columns: 80,
+            look,
+            jumps,
+            want: None,
+            x: None,
+            scroll: None,
+        }
+    }
+}
+
+pub fn normal() -> EditingState {
+    EditingState::new(Mode::Normal, Capabilities::default())
+}

@@ -1,0 +1,516 @@
+//! What plain Vim can't answer: files, splits, scrolling, messages, and what the core tells
+//! its user. (`vim.rs` has the editing.)
+
+use std::sync::{Arc, Mutex};
+
+use ed_core::{Ask, Cells, Clipboard, Core, Languages, Options, Out, Side};
+use ed_proto::{FileId, Mode, Pos, Shape};
+
+fn with(text: &str) -> (Core, FileId) {
+    let mut core = Core::new();
+    let file = core.open("/a", text, None, None);
+    core.take();
+    (core, file)
+}
+
+fn at(core: &Core) -> (u32, u32) {
+    let pos = core.cursors(core.active())[0].pos;
+    (pos.line, pos.byte)
+}
+
+/// The messages since the last time.
+fn said(core: &mut Core) -> Vec<String> {
+    core.take().into_iter().filter_map(|o| if let Out::Message { text, .. } = o { Some(text) } else { None }).collect()
+}
+
+fn numbered(lines: usize) -> String {
+    (1..=lines).map(|n| format!("  line {n}\n")).collect()
+}
+
+// What it tells.
+
+#[test]
+fn edits_lead_from_one_text_to_the_next() {
+    let read = |name: &str| std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vim").join(name)).unwrap();
+    let (texts, keys) = (read("random_texts.txt"), read("random_keys.txt"));
+    let (texts, keys): (Vec<&str>, Vec<&str>) = (texts.lines().collect(), keys.lines().filter(|k| !k.is_empty()).collect());
+    let mut random = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut below = |n: usize| {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        (random >> 11) as usize % n
+    };
+    for _ in 0..3000 {
+        let text = texts[below(texts.len())].replace("\\n", "\n").replace("\\t", "\t");
+        let (mut core, file) = with(&text);
+        let start = core.text(file);
+        let (mut copy, mut version, mut typed) = (start.clone(), core.version(file), String::new());
+        for step in 0..8 {
+            let next = if step == 7 { "<Esc><Esc><Esc>999u" } else { keys[below(keys.len())] };
+            typed.push_str(next);
+            core.keys(next);
+            for out in core.take() {
+                let Out::Edited { file: of, version: new, edits } = out else { continue };
+                assert_eq!(of, file);
+                assert!(new > version, "{text:?} {typed}");
+                version = new;
+                for edit in edits {
+                    let place = |pos: Pos, text: &str| text.split_inclusive('\n').take(pos.line as usize).map(str::len).sum::<usize>() + pos.byte as usize;
+                    let old = edit.at..edit.at + edit.removed.len();
+                    assert_eq!(copy.get(old.clone()), Some(edit.removed.as_str()), "{text:?} {typed}");
+                    assert_eq!((place(edit.start, &copy), place(edit.old_end, &copy)), (old.start, old.end), "{text:?} {typed}");
+                    copy.replace_range(old, &edit.inserted);
+                    assert_eq!(place(edit.new_end, &copy), edit.at + edit.inserted.len(), "{text:?} {typed}");
+                }
+            }
+            assert_eq!(copy, core.text(file), "{text:?} {typed}");
+            assert_eq!(version, core.version(file), "{text:?} {typed}");
+            let pos = core.cursors(core.active())[0].pos;
+            let line = core.text_of_line(file, pos.line as usize);
+            assert!((pos.line as usize) < core.line_count(file) && line.is_char_boundary(pos.byte as usize), "{text:?} {typed}: {pos:?}");
+        }
+        assert_eq!(copy, start, "{text:?} {typed}");
+        assert!(!core.modified(file), "{text:?} {typed}");
+    }
+}
+
+#[test]
+fn typing_is_told_as_it_happens() {
+    let (mut core, file) = with("one\n");
+    core.keys("ax");
+    let Some(Out::Edited { version: 1, edits, .. }) = core.take().pop() else { panic!() };
+    assert_eq!((edits.len(), edits[0].start, edits[0].inserted.as_str()), (1, Pos::new(0, 1), "x"));
+    core.keys("y<Esc>");
+    assert_eq!((core.version(file), core.text(file).as_str()), (2, "oxyne"));
+    core.keys("u");
+    assert_eq!((core.version(file), core.text(file).as_str()), (3, "one"));
+}
+
+#[test]
+fn asking_for_what_a_language_server_knows() {
+    let (mut core, file) = with("one two\n");
+    let view = core.active();
+    core.keys("wgdgrgIKgl]d[d");
+    core.keys("i<C-Space><C-n><C-p>");
+    let asked: Vec<Ask> = core
+        .take()
+        .into_iter()
+        .filter_map(|o| match o {
+            Out::Ask { what, view: v, file: f, pos } => {
+                assert_eq!((v, f, pos), (view, file, Pos::new(0, 4)));
+                Some(what)
+            }
+            _ => None,
+        })
+        .collect();
+    use Ask::*;
+    assert_eq!(asked, [Definition, References, Implementation, Hover, Diagnostic, NextDiagnostic, PreviousDiagnostic, Complete, NextCompletion, PreviousCompletion]);
+}
+
+#[test]
+fn languages() {
+    let (mut core, _) = with("");
+    core.keys(":TSInstall zig ada<CR>:TSUpdate<CR>:TSUninstall<CR>");
+    let out = core.take();
+    assert!(out.contains(&Out::Languages { what: Languages::Install, names: vec!["zig".into(), "ada".into()] }));
+    assert!(out.contains(&Out::Languages { what: Languages::Update, names: vec![] }));
+    assert!(matches!(out.last(), Some(Out::Message { error: true, .. })));
+}
+
+// Files.
+
+#[test]
+fn writing() {
+    let (mut core, file) = with("one\r\ntwo\r\n");
+    core.keys("x:w<CR>");
+    assert_eq!(core.take().last(), Some(&Out::Write { file, path: None, force: false }));
+    assert_eq!(core.contents(file), "ne\r\ntwo\r\n");
+    // What is typed while it is being written isn't in the file.
+    core.keys("x");
+    core.written(file, Ok("/a"));
+    assert!(core.modified(file));
+    core.keys("u");
+    assert!(!core.modified(file));
+    core.keys("x:w! /b<CR>");
+    assert_eq!(core.take().last(), Some(&Out::Write { file, path: Some("/b".into()), force: true }));
+    // A copy: this file is still `/a`, and not written.
+    core.written(file, Ok("/b"));
+    assert!(core.modified(file) && core.path(file) == Some("/a"));
+    core.keys(":w<CR>");
+    core.take();
+    core.written(file, Err("The disk is full".into()));
+    assert_eq!(said(&mut core), ["The disk is full"]);
+    assert!(core.modified(file));
+}
+
+#[test]
+fn a_file_without_a_name() {
+    let mut core = Core::new();
+    let file = core.files()[0];
+    core.keys("ihello<Esc>:w<CR>");
+    assert!(said(&mut core)[0].contains("no name"));
+    core.keys(":w /new<CR>");
+    assert_eq!(core.take(), [Out::Write { file, path: Some("/new".into()), force: false }]);
+    core.written(file, Ok("/new"));
+    assert_eq!((core.path(file), core.modified(file)), (Some("/new"), false));
+    assert_eq!(core.contents(file), "hello\n");
+}
+
+#[test]
+fn closing() {
+    let (mut core, a) = with("one\n");
+    let b = core.open("/b", "two\n", None, None);
+    core.keys("x:q<CR>");
+    assert!(said(&mut core)[0].contains("/b has changes"));
+    assert_eq!(core.files(), [a, b]);
+    core.keys(":q!<CR>");
+    assert_eq!((core.files(), core.file_of(core.active())), (vec![a], Some(a)));
+    assert!(core.take().contains(&Out::Closed { file: b }));
+    // `:wq` closes it once it is written.
+    core.keys("x:wq<CR>");
+    assert_eq!(core.take().last(), Some(&Out::Write { file: a, path: None, force: false }));
+    core.written(a, Ok("/a"));
+    assert_eq!(core.take(), [Out::Quit]);
+}
+
+#[test]
+fn closing_that_cannot_be_written_stays_open() {
+    let (mut core, a) = with("one\n");
+    core.keys("x:x<CR>");
+    core.take();
+    core.written(a, Err("No".into()));
+    assert_eq!((said(&mut core), core.files()), (vec!["No".to_owned()], vec![a]));
+    // (Written later, it doesn't close.)
+    core.keys(":w<CR>");
+    core.take();
+    core.written(a, Ok("/a"));
+    assert_eq!((core.take(), core.files()), (vec![], vec![a]));
+}
+
+#[test]
+fn all_files_at_once() {
+    let (mut core, a) = with("one\n");
+    core.keys("x");
+    let b = core.open("/b", "two\n", None, None);
+    core.keys("x:qa<CR>");
+    assert!(said(&mut core)[0].contains("changes"));
+    core.keys(":wa<CR>");
+    let written: Vec<_> = core.take().into_iter().filter_map(|o| if let Out::Write { file, .. } = o { Some(file) } else { None }).collect();
+    assert_eq!(written, [a, b]);
+    core.keys(":qa!<CR>");
+    assert_eq!(core.take(), [Out::Quit]);
+}
+
+#[test]
+fn opening_and_tabs() {
+    let (mut core, a) = with("one\n");
+    core.keys(":e /b<CR>:sp /c<CR>");
+    assert_eq!(
+        core.take(),
+        [Out::Open { path: "/b".into(), split: None, at: None }, Out::Open { path: "/c".into(), split: Some(Side::Up), at: None }]
+    );
+    let b = core.open("/b", "1\n2\n3\n", None, Some(Pos::new(2, 0)));
+    let c = core.open("/c", "", None, None);
+    assert_eq!(core.files(), [a, b, c]);
+    let shown = |core: &Core| core.file_of(core.active()).unwrap();
+    for (keys, file) in [("gt", a), ("gT", c), ("2gt", b), ("gT", a), (":bn<CR>", b), (":bp<CR>", a), ("9gt", a)] {
+        core.keys(keys);
+        assert_eq!(shown(&core), file, "{keys}");
+    }
+    // Each has its cursor where it was; one that is open already is only shown.
+    core.keys("gt");
+    assert_eq!(at(&core), (2, 0));
+    assert_eq!(core.open("/a", "other\n", None, None), a);
+    assert_eq!((shown(&core), core.text(a).as_str()), (a, "one"));
+}
+
+#[test]
+fn reading_again() {
+    let (mut core, a) = with("one\ntwo\nthree\n");
+    core.keys("Gmax:e<CR>");
+    assert!(said(&mut core)[0].contains("changes"));
+    core.keys(":e!<CR>");
+    assert_eq!(core.take(), [Out::Read { file: a }]);
+    core.reload(a, "zero\none\ntwo\nthree\n");
+    assert_eq!((core.text(a).as_str(), core.modified(a)), ("zero\none\ntwo\nthree", false));
+    core.keys("gg'a");
+    assert_eq!(at(&core), (3, 0));
+    core.keys("u");
+    assert_eq!((core.text(a).as_str(), core.modified(a)), ("one\ntwo\nhree", true));
+}
+
+#[test]
+fn marks_across_files() {
+    let (mut core, a) = with("one\ntwo\n");
+    core.keys("jlmA");
+    let b = core.open("/b", "x\n", None, None);
+    core.keys("`A");
+    assert_eq!((core.file_of(core.active()), at(&core)), (Some(a), (1, 1)));
+    core.keys("<C-o>");
+    assert_eq!(core.file_of(core.active()), Some(b));
+    // A closed file has to be opened first.
+    core.close_file(a);
+    core.take();
+    core.keys("'A");
+    assert_eq!(core.take(), [Out::Open { path: "/a".into(), split: None, at: Some(Pos::new(1, 0)) }]);
+}
+
+// Splits.
+
+#[test]
+fn splits_have_their_own_cursors() {
+    let (mut core, file) = with("one\ntwo\nthree\n");
+    let first = core.active();
+    core.keys("G<C-w>v");
+    let second = core.active();
+    assert_ne!(first, second);
+    let x = |core: &Core, view| core.areas().iter().find(|(v, _)| *v == view).unwrap().1.x;
+    assert!(x(&core, second) < x(&core, first));
+    core.keys("ggOzero<Esc>");
+    // The other one's cursor stays on its text.
+    assert_eq!(core.cursors(first)[0].pos, Pos::new(3, 0));
+    assert_eq!(core.text(file), "zero\none\ntwo\nthree");
+    core.keys("<C-w>lx<C-w>hu");
+    assert_eq!((core.active(), core.text(file).as_str()), (second, "zero\none\ntwo\nthree"));
+    core.keys(":q<CR>");
+    assert_eq!((core.active(), core.areas().len(), core.files().len()), (first, 1, 1));
+    core.keys("<C-w>s<C-w>v:only<CR>");
+    assert_eq!((core.areas().len(), core.take().contains(&Out::Quit)), (1, false));
+}
+
+#[test]
+fn splits_resize_and_zoom() {
+    let (mut core, _) = with("one\n");
+    core.keys("<C-w>v");
+    let (view, width) = (core.active(), |core: &Core, view| core.areas().iter().find(|(v, _)| *v == view).map(|(_, a)| a.width));
+    core.resize(view, 20, 40);
+    core.keys("10<C-w>>");
+    assert!((width(&core, view).unwrap() - 0.625).abs() < 0.001);
+    core.keys("<C-w>=");
+    assert_eq!(width(&core, view), Some(0.5));
+    core.keys("<C-w>z");
+    assert_eq!((core.areas().len(), width(&core, view)), (1, Some(1.0)));
+    core.keys("<C-w>z<C-w>J");
+    assert_eq!((core.areas().len(), width(&core, view)), (2, Some(1.0)));
+}
+
+#[test]
+fn a_mode_is_a_splits_own() {
+    let (mut core, _) = with("one two\n");
+    let first = core.active();
+    core.keys("<C-w>vvw");
+    assert_eq!(core.cursors(core.active())[0].selection.unwrap().shape, Shape::Chars);
+    let selecting = core.active();
+    core.focus(first);
+    assert_eq!((core.mode(), core.cursors(selecting)[0].selection), (Mode::Normal, None));
+    core.keys("<C-v>");
+    assert_eq!((core.mode(), core.cursors(first)[0].selection.unwrap().shape), (Mode::VisualBlock, Shape::Block));
+}
+
+// Scrolling and rows.
+
+#[test]
+fn scrolling() {
+    let (mut core, _) = with(&numbered(100));
+    let view = core.active();
+    core.resize(view, 10, 80);
+    for (keys, line, top) in [
+        ("<C-d>", 5, 5),
+        ("<C-u>", 0, 0),
+        ("<C-f>", 8, 8),
+        ("<C-b>", 8, 0),
+        ("50G", 49, 45),
+        ("zt", 49, 49),
+        ("zb", 49, 40),
+        ("H", 40, 40),
+        ("L", 49, 40),
+        ("M", 44, 40),
+        ("3H", 42, 40),
+        ("2L", 48, 40),
+        ("G", 99, 90),
+        ("<C-d>", 99, 90),
+        ("gg", 0, 0),
+        ("12j", 12, 3),
+        ("3<C-d>", 15, 6),
+        ("<C-d>", 18, 9),
+    ] {
+        core.keys(keys);
+        assert_eq!((at(&core).0, core.top(view)), (line, top), "{keys}");
+    }
+}
+
+#[test]
+fn rows_of_a_long_line() {
+    let (mut core, _) = with("abcdefghijklmnopqrstuvwxy\nsecond\n");
+    let view = core.active();
+    core.resize(view, 10, 10);
+    for (keys, place) in [("3lgj", (0, 13)), ("gj", (0, 23)), ("gj", (1, 3)), ("2gk", (0, 13)), ("j", (1, 5)), ("k", (0, 13)), (":set nowrap<CR>gj", (1, 5)), ("gk", (0, 13))] {
+        core.keys(keys);
+        assert_eq!(at(&core), place, "{keys}");
+    }
+    core.keys(":set wrap<CR>0dgj");
+    assert_eq!(core.text_of_line(core.file_of(view).unwrap(), 0), "klmnopqrstuvwxy");
+}
+
+#[test]
+fn the_column_stays() {
+    let (mut core, _) = with("abcdef\nab\n\nabcdef\n\tx\nabcdefghijkl\n");
+    for (keys, place) in [("4ljjj", (3, 4)), ("$kkk", (0, 5)), ("jj", (2, 0)), ("jj", (4, 1)), ("j", (5, 11)), ("03lk", (4, 0)), ("j", (5, 3)), ("G", (5, 3)), ("gg", (0, 3))] {
+        core.keys(keys);
+        assert_eq!(at(&core), place, "{keys}");
+    }
+}
+
+// Searching, messages and options.
+
+#[test]
+fn searching_shows_matches() {
+    let (mut core, _) = with("foo bar\nFoo (x)\n");
+    let view = core.active();
+    let matches = |core: &Core| core.matches(view, 0..9).iter().map(|m| (m.start.line, m.start.byte)).collect::<Vec<_>>();
+    core.keys("/fo");
+    assert_eq!((core.mode(), core.line(), matches(&core)), (Mode::Line, Some(('/', "fo", 2)), vec![(0, 0)]));
+    core.keys(r"o\c");
+    assert_eq!(matches(&core), [(0, 0), (1, 0)]);
+    core.keys("<CR>");
+    assert_eq!((at(&core), matches(&core).len()), ((1, 0), 2));
+    core.keys(":noh<CR>");
+    assert!(matches(&core).is_empty());
+    core.keys("n");
+    assert_eq!((at(&core), matches(&core).len()), ((0, 0), 2));
+    core.keys(":set ic scs<CR>/Foo<CR>");
+    assert_eq!((at(&core), matches(&core)), ((1, 0), vec![(1, 0)]));
+    core.take();
+    core.keys(r"/\(foo\|x\)<CR>");
+    assert!(said(&mut core)[0].contains("(foo|x)"));
+    core.keys("/<Up><Up><CR>");
+    assert_eq!(matches(&core), [(1, 0)]);
+}
+
+#[test]
+fn asking_at_each_match() {
+    let (mut core, file) = with("a b a\na\n");
+    core.keys(":%s/a/X/gc<CR>");
+    assert_eq!((core.mode(), core.asked()), (Mode::Confirm, Some(Pos::new(0, 0)..Pos::new(0, 1))));
+    core.keys("n");
+    assert_eq!(core.asked(), Some(Pos::new(0, 4)..Pos::new(0, 5)));
+    core.keys("yy");
+    assert_eq!((core.mode(), core.asked(), core.text(file).as_str()), (Mode::Normal, None, "a b X\nX"));
+    core.keys("u");
+    assert_eq!(core.text(file), "a b a\na");
+}
+
+#[test]
+fn commands_that_make_no_sense() {
+    let (mut core, file) = with("one\ntwo\n");
+    for keys in [":nothing<CR>", ":9d<CR>", ":2,1d<CR>", ":'zd<CR>", ":set spell<CR>", ":%s/[/x/<CR>", ":%s/zzz/x/<CR>", ":m<CR>", ":sort x<CR>", ":3w<CR>", "/zzz<CR>", "@z", "\"&"] {
+        core.keys(keys);
+        assert_eq!(said(&mut core).len(), 1, "{keys}");
+        assert_eq!((core.mode(), core.text(file).as_str(), core.modified(file)), (Mode::Normal, "one\ntwo", false), "{keys}");
+    }
+}
+
+#[test]
+fn options_are_for_the_file_and_split() {
+    let (mut core, a) = with("one\n");
+    let first = core.active();
+    core.keys(":set nu sw=2 et<CR>>>");
+    assert_eq!((core.text(a).as_str(), core.look(first).number), ("  one", true));
+    core.keys("<C-w>v:set nonu<CR>");
+    assert_eq!((core.look(first).number, core.look(core.active()).number), (true, false));
+    core.take();
+    core.keys(":set sw?<CR>");
+    assert_eq!(said(&mut core), ["shiftwidth=2"]);
+    core.set_indent(a, ed_core::Indent { tabstop: 4, shiftwidth: 4, expandtab: false });
+    core.keys(">>");
+    assert_eq!(core.text(a), "\t  one");
+}
+
+// The clipboard and macros.
+
+#[derive(Clone, Default)]
+struct System(Arc<Mutex<Option<String>>>);
+
+impl Clipboard for System {
+    fn get(&mut self) -> Option<String> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn set(&mut self, text: &str) {
+        *self.0.lock().unwrap() = Some(text.to_owned());
+    }
+}
+
+#[test]
+fn the_systems_clipboard() {
+    let system = System::default();
+    let mut core = Core::with(Options::default(), Box::new(system.clone()), Box::new(Cells));
+    let file = core.open("/a", "one two\nthree\n", None, None);
+    core.keys("yiw");
+    assert_eq!(*system.0.lock().unwrap(), None);
+    core.keys("\"+yy");
+    assert_eq!(system.0.lock().unwrap().as_deref(), Some("one two\n"));
+    core.keys("j\"*p");
+    assert_eq!(core.text(file), "one two\nthree\none two");
+    *system.0.lock().unwrap() = Some("a\r\nb".into());
+    core.keys("gg\"+P");
+    assert_eq!(core.text(file), "a\nbone two\nthree\none two");
+    assert_eq!(core.register('0'), Some(("one".into(), false)));
+}
+
+#[test]
+fn pasting_from_the_menu() {
+    let (mut core, file) = with("one\n");
+    core.key(ed_proto::Key::Text("a\nb".into()));
+    assert_eq!(core.text(file), "a\nbone");
+    core.keys("Go");
+    core.key(ed_proto::Key::Text("x<Esc>".into()));
+    core.keys("<Esc>u");
+    assert_eq!(core.text(file), "a\nbone");
+    core.keys("gg:");
+    core.key(ed_proto::Key::Text("s/a/z/".into()));
+    core.keys("<CR>");
+    assert_eq!(core.text(file), "z\nbone");
+}
+
+#[test]
+fn macros() {
+    let (mut core, file) = with(&"a b\n".repeat(5));
+    core.keys("qx");
+    assert_eq!(core.recording(), Some('x'));
+    core.keys("wiz<Esc>0jq");
+    assert_eq!(core.recording(), None);
+    // It ends at the last line, where `j` fails, and is one step to undo.
+    core.keys("99@x");
+    assert_eq!(core.text(file), ["a zb"; 5].join("\n"));
+    core.keys("u");
+    assert_eq!(core.text(file), "a zb\na b\na b\na b\na b");
+    // One that plays itself ends too.
+    core.keys("ggqyq qyA!<Esc>j@yq@y");
+    assert!(core.text(file).ends_with("a b!"));
+}
+
+// Speed.
+
+#[test]
+fn a_large_file() {
+    let text = "    let value = compute(first, second) + 1;\n".repeat(200_000);
+    let (mut core, file) = with(&text);
+    let start = std::time::Instant::now();
+    core.keys("100000Goanother line<Esc>k.jddup/zzz<CR>ggG50%");
+    assert_eq!(core.line_count(file), 200_003);
+    // (In a debug build. Released it is some 20 times faster.)
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+}
+
+/// Only this crate may see vimlet, so that it can be replaced.
+#[test]
+fn nothing_else_uses_vimlet() {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    for entry in std::fs::read_dir(crates).unwrap() {
+        let path = entry.unwrap().path();
+        let manifest = std::fs::read_to_string(path.join("Cargo.toml")).unwrap_or_default();
+        assert!(path.ends_with("ed-core") || !manifest.contains("vimlet"), "{}", path.display());
+    }
+}

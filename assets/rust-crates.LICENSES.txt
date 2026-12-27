@@ -1,11 +1,11 @@
-Made from Cargo.lock a12d0316a2bdefb9 by scripts/rust-notices.sh.
+Made from Cargo.lock 48784d5c4f0ee85b by scripts/rust-notices.sh.
 
 The Rust crates built into Eshvi-n (eshvi-n and svtrace), grouped by the license
 Eshvi-n uses them under, with the text of each license. Each crate's source is
 on crates.io, and at the address given beside it.
 
 Overview:
-  MIT License: 418
+  MIT License: 421
   Unicode License v3: 19
   Apache License 2.0: 14
   BSD 3-Clause "New" or "Revised" License: 8
@@ -3365,6 +3365,32 @@ DEALINGS IN THE SOFTWARE.
 ===== MIT License =====
 
 Used by:
+  ropey 1.6.1 (https://github.com/cessen/ropey)
+
+Copyright (c) 2017 Nathan Vegdahl
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+===== MIT License =====
+
+Used by:
   keyboard-types 0.8.3 (https://github.com/rust-windowing/keyboard-types)
 
 Copyright (c) 2017 Pyfisch
@@ -6039,6 +6065,33 @@ SOFTWARE.
 ===== MIT License =====
 
 Used by:
+  vimlet 0.2.2 (https://github.com/codersauce/vimlet)
+
+MIT License
+
+Copyright (c) 2024 Felipe Coury
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+===== MIT License =====
+
+Used by:
   core_maths 0.1.1 (https://github.com/robertbastian/core_maths)
 
 MIT License
@@ -6496,6 +6549,7 @@ Used by:
   color 0.3.3 (https://github.com/linebender/color)
   half 2.7.1 (https://github.com/VoidStarKat/half-rs)
   linebender_resource_handle 0.1.1 (https://github.com/linebender/raw_resource_handle)
+  str_indices 0.4.4 (https://github.com/cessen/str_indices)
 
 MIT License
 

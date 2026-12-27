@@ -1,0 +1,249 @@
+two three|1,1|v:one 
+hello hello three|1,11|v:two
+one |1,4|v:two three
+three|1,1|v:one two 
+three|1,1|v:one two 
+one two three|1,5|v:two
+ar baz|1,1|v:b
+foo(X) end|1,5|v:bar, baz
+foo end|1,4|v:(bar, baz)
+say "yo" ok|1,7|v:hi there
+say ok|1,5|v:"hi there" 
+ ab c|1,2|v:a
+aa b c|1,1|v:a
+one one|1,7|v:two
+two\nthree|1,1|V:one\n
+one\ntwo\nthree|2,1|V:two\n
+one\ntwo\none\nthree|3,1|V:one\n
+three|1,1|V:one\ntwo\n
+two\none\nthree|2,1|V:one\n
+three|1,1|V:one\ntwo\n
+wo\nthree|1,1|v:one\nt
+one two three|1,8|V:one\n
+|1,1|V:one\ntwo\nthree\n
+one\nhey\nthree|2,3|V:two\n
+one\nnew\nnew\ntwo\nthree|2,3|V:one\n
+one\nnew\ntwo\nthree|2,3|V:one\n
+one!\ntwo!\nthree!|3,6|V:one\n
+one\ntwo\nthree\none|4,1|V:one\n
+three\nfour|1,1|V:one\ntwo\n\n
+one\ntwo\nthree\nfour|3,1|V:\n
+one\ntwo\n|3,1|V:three\nfour\n
+HELlo world|1,4|V:hello world\n
+HELLO world|1,1|V:hello world\n
+HELLO WORLD|1,1|V:hello world\n
+HELLO world|1,1|V:hello world\n
+.b.c.d|1,2|v:a
+a.bc.d|1,4|v:.
+a.b-c.d|1,4|V:a.b.c.d\n
+a.b.cd|1,6|v:.
+a.b.c.d|1,1|V:a.b.c.d\n
+qux|1,1|v:foo.bar-baz 
+.bar-baz qux|1,1|v:foo
+foo.-baz qux|1,5|v:bar
+.bar-baz qux|1,1|v:foo
+foo.bar-ba qux|1,11|v:z
+if (a)  b }|1,8|v:{
+if  { b }|1,4|v:(a)
+{ a {} c }|1,6|v: b 
+|1,1|v:{ a { b } c }
+[x]|1,2|v:1, 2
+|1,1|v:abc
+|1,1|v:abc
+a|1,1|v:bc
+a!|1,2|v:bc
+Xbc|1,1|v:X
+X|1,1|V:abc\n
+Zbc|1,1|V:abc\n
+ZZZdef|1,3|V:abcdef\n
+xxxabc|1,3|V:abc\n
+bc|1,1|v:b
+bc|1,1|v:b
+c ef|1,1|v:b
+three four|1,1|v:two 
+"""a" "b"|1,2|v:"
+one two\ntwo|1,1|V:one two\n
+oneone |1,6|v:two
+twone oone two|1,6|v:two
+a;\nb;\nc|3,1|V:a\n
+a;\nb;\nc;\nd|4,1|V:a\n
+a;\nb;\nc;\nd|4,1|V:a\n
+a;\nb;|2,2|V:a\n
+! y|1,1|v:x y\nx
+\ttab|1,1|V:tab\n
+  nd|1,3|v:i
+ ind|1,1|v: 
+  xind|1,3|V:  ind\n
+one twoone|1,10|v:one
+one two|1,1|v:on
+héllo örld|1,8|v:w
+héllo wörlD|1,13|V:héllo wörld\n
+本日語 text|1,4|v:日
+text|1,1|v:日本語 
+two one three|1,8|v:one 
+two one three|1,4|v:two 
+five six|1,5|V:one two\nthree four\n
+one \nthree four\nfive six|1,4|v:two
+\n\nthree four\nfive six|2,1|v:one two
+ne two\nfive six|1,1|v:o
+ne two\nthree four\nfive six|1,1|v:o
+one tw\nthree four\nfive six|1,6|v:o
+ne two\nthree four\nfive six|1,1|v:o
+one two\nthree four\nree four\nfive six|3,1|v:h
+one abctwo\nthree four\nfive six|1,7|V:one two\n
+one two\none four\nfive six|2,3|v:three
+one two\none four\nfive six|2,3|v:three
+one two\nonefive six|2,3|v:one
+<a><b></b> two</a>|1,7|v:one
+<a> two</a>|1,4|v:<b>one</b>
+<a> two</a>|1,4|v:<b>one</b>
+<a>X</a>|1,4|v:<b>one</b> two
+<p></p>|1,4|v:\ntext\n
+foo(bar(), 3)|1,9|v:1, 2
+foo()|1,5|v:bar(1, 2), 3
+foo(bar, 3)|1,8|v:(1, 2)
+foo()|1,5|v:bar(1, 2), 3
+if (a) {\n}|2,1|V:  b;\n  c;\n
+if (a) {\n  x\n}|2,3|V:  b;\n  c;\n
+if (a) |1,7|v:{\n  b;\n  c;\n}
+if (a) {\n  b;\n  c;\n}\n  b;\n  c;|5,3|V:  b;\n  c;\n
+if  {\n  b;\n  c;\n}|1,4|v:(a)
+if (a) {\n  b;\n  c;\n|4,1|v:}
+if (a) {\n\t\t  b;\n\t\t  c;\n}|2,1|V:if (a) {\n
+a [] <y> `r`|1,10|v:'q' 
+a [1, 2] <x> 'q' `z`|1,19|v:r
+One.   Four!\nFive? Six.|1,6|v:Two three.
+One. Four!\nFive? Six.|1,6|v:Two three.  
+One. X.  Four!\nFive? Six.|1,7|v:Two three.
+aa bb X cc X|1,12|v:aa
+aa bb  cc aa|1,7|v:aa
+aa bb a cc aa|1,7|v:a
+aa b aa cc aa|1,4|v:b
+cc aa|1,1|v:aa bb aa 
+Xcc aa|1,1|v:aa bb aa 
+aa bb a cc aa|1,7|v:a
+aa bb aa cc a|1,13|v:a
+aa b aa cc aa|1,4|v:b
+aa aa bb aa cc aa|1,3|v:aa 
+a 8 b -3 0x0f|1,3|V:a 7 b -3 0x0f\n
+a -3 b -3 0x0f|1,4|V:a 7 b -3 0x0f\n
+a 7 b 7 0x0f|1,7|V:a 7 b -3 0x0f\n
+a 7 b -3 0x10|1,13|V:a 7 b -3 0x0f\n
+v100 w2.9|1,7|V:v099 w1.9\n
+2\n2\n2|1,1|V:1\n
+ONE two\nTHREE|2,1|V:one two\n
+ONE TWO\nthree|1,1|V:one two\n
+mIXED cASE|1,1|V:Mixed Case\n
+mixed cAse|1,9|V:Mixed Case\n
+\t\tone\ntwo\n\tthree|3,1|V:\tone\n
+\tone\n\t\ttwo\n\tthree\nfour|2,1|V:one\n
+\t\tone\n\t\ttwo\nthree\nfour|1,1|V:one\n
+\t\tone\n\t\ttwo\nthree\nfour|1,1|V:one\n
+one\ntwo\nthree\nfour|1,1|V:one\n
+  one\n  x\n  two|2,3|V:  one\n
+  one\n  x\n\n  y\n  two|4,3|V:  one\n
+  one\n\n  two|2,1|V:  one\n
+  x\n  one\n  two|1,3|V:  one\n
+one\txy|1,6|V:one\n
+one two z|1,9|V:one two\n
+one twoz|1,8|V:one two\n
+xne two|1,1|V:one two\n
+abcdefghik|1,10|V:one two\n
+xye xyo|1,2|V:one two\n
+one two|1,1|V:one two\n
+oxy xy xy nxy xy xy e two|1,20|V:one two\n
+one\nx\nx\ntwo|3,1|V:one\n
+one two\n\nthree|1,4|V:one\n
+one two three|1,8|V:one\n
+one  two\n\nthree|1,4|V:one\n
+foo( a,)|1,8|V:foo(\n
+xne\n\nwo|3,1|V:one\n
+xxx two|1,3|V:one two\n
+one two|1,1|V:one two\n
+ne two|1,1|v:o
+ two|1,1|v:e
+three|1,1|v:two 
+a,c,d|1,2|v:,b
+a,,c,d|1,3|v:b
+a,bc,d|1,4|v:,
+a,b,,d|1,5|v:c
+,c,d|1,1|v:,b
+a,b|1,3|v:,c,d
+bc,d|1,2|v:,
+one two threetwo|1,16|v:two
+wo three|1,1|v:one t
+two three|1,1|v:one 
+wo three|1,1|v:one t
+one twoone two\n\nthree|1,8|v:one two\n
+one\ntwo\none\nthree|3,1|V:one\n
+one\ntwo\none\ntwo\nthree|3,1|V:one\ntwo\n
+xxx\nxwo\nthree|1,1|V:one\n
+one two\nthree|1,4|V:one\n
+ONE\nTwo\nthree|1,1|V:one\n
+x\nthree|1,1|V:one\ntwo\n
+three|1,1|V:one\ntwo\n
+one\none\nthree|2,1|V:two\n
+one\none\nthree\ntwo|4,1|V:two\n
+one two\n|2,1|v:one
+wo\nthree|1,1|v:one\nt
+oe\nto\nthree|1,2|v:n\nw
+onne\ntwwo\nthree|1,2|v:n\nw
+one\ntwno\nthwree|2,3|v:n\nw
+abone\nabtwo\nthree|1,1|V:one\n
+onabe\ntwabo\nthree|1,1|V:one\n
+abne\nabwo\nthree|1,2|v:o\nt
+xne\nxwo\nxhree|1,1|V:one\n
+one;\ntwo;\nthree;|1,1|V:one\n
+one\ntwo\nthree|1,3|V:one\n
+one;\ntwo;\nthree;|1,3|V:one\n
+o\nt\nt|1,1|v:ne\nwo\nhree
+oX\ntX\ntX|1,2|v:ne\nwo\nhree
+one;\ntwo;;\nthree;|2,1|V:one\n
+oneone\ntwotwo\nthrthreeee|1,4|v:one\ntwo\nthree
+abone\naabbtwo\ntabhree|2,2|V:one\n
+oxne\n\ntxhree|1,2|V:one\n
+abcdx\nabx\nabcdx|1,4|V:abcd\n
+abcd\na\nabcd|2,1|v:b
+abcd\nab\nabd|3,3|v:c
+abcd\nab\nabd|3,3|v:c
+a\tb\nabcdefghij|2,10|v:k
+日本語 text\nabdef|2,3|v:c
+本日語 text|1,4|v:日
+日本語 text|1,10|v:日本語 
+one two;\nthree;\nfour|3,4|V:one two\n
+one two;\nthree;\nfour;|3,5|V:one two\n
+ne two\nhree\nour|3,1|v:f
+one\nthree\nfour|2,1|V:two\n
+one\nfour\ntwo\nthree|3,1|V:two\nthree\n
+one\ntwo\nthree|3,1|V:four\n
+three\nfour|1,1|V:one\ntwo\n
+two\nthree\nfour\none|4,1|V:one\n
+four\none\ntwo\nthree|1,1|V:one\n
+one\ntwo\ntwo\nthree\nfour|2,1|V:one\n
+one\ntwo\nthree\nfour|4,1|V:one\n
+one\ntwo\nhree\nfour|3,1|v:t
+three\nfour|1,1|V:one\ntwo\n
+one|1,1|V:two\nthree\nfour\n
+onex\ntwox\nthreex\nfourx|4,5|V:one\n
+one\ntwo\nthree\nfour|1,3|V:one\n
+four\none\nthree\ntwo|1,1|V:one\n
+two\nthree\none\nfour|1,1|V:one\n
+a\na\nb\nB|1,1|V:b\n
+B\na\nb|1,1|V:b\n
+c1\nb2\na10|1,1|V:b2\n
+X two one\none|1,1|V:one two one\n
+X two X\none|1,1|V:one two one\n
+X two X\nX|2,1|V:one two one\n
+one two one\none|1,1|V:one two one\n
+X two X\nX|2,1|V:one two one\n
+[one] two one\n[one]|2,1|V:one two one\n
+ne tw0 0ne\n0ne|1,1|v:0
+one two X\nX|2,1|V:one two one\n
+X two X\nX|2,1|V:one two one\n
+X two one\none|1,7|V:one two one\n
+one two X\none|1,1|V:one two one\n
+one a\nb|2,1|V:one two\n
+one Two|1,1|V:one two\n
+a-b-c|1,1|V:a/b/c\n
+X two\nthree|2,1|V:one two\n
+one \nfour|1,4|v:two three\n

@@ -1,0 +1,16 @@
+one two three\nfour five\n\nsix seven eight
+foo(bar, baz) end\n  if (a) { b }\n\tindented line\nlast
+say "hi there" ok\n[1, 2]\n{ a { b } c }
+a.b.c.d\nx
+abc
+  ind\n    more\n  ind\n\n\nend
+héllo wörld\n日本語 text\nplain
+x 7 y -3\n0x0f 007\n\n10
+<a><b>one</b> two</a>\n<p>\ntext\n</p>
+aaa bbb aaa\nbbb aaa\nccc aaa bbb
+a b\nc d\ne f\ng h\ni j\nk l
+\t\ttabs\n\tone\nnone\n  \nblank
+One. Two three.  Four!\nFive? Six.\n\nSeven.
+\n\n
+c\nb\na\n10\n9\nB
+fn a() {\n  b(1,\n    2);\n}\n\nz

@@ -1,0 +1,223 @@
+//! An open file: its text, undo and marks.
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+use ed_proto::{Edit, FileId, Pos};
+
+use crate::marks::moved;
+use crate::options::Indent;
+use crate::text::Text;
+use crate::undo::{Change, History};
+
+/// What was selected last, for `gv` and `'<,'>`.
+#[derive(Clone, Copy, Debug)]
+pub struct Selected {
+    pub anchor: Pos,
+    pub cursor: Pos,
+    pub shape: vimlet::Shape,
+}
+
+pub struct File {
+    pub id: FileId,
+    pub path: Option<String>,
+    pub text: Text,
+    /// Its last line ends with a line break too.
+    ending: bool,
+    /// It had nothing in it, not even a line break.
+    empty: bool,
+    /// Its line breaks are Windows'. They aren't in `text`.
+    crlf: bool,
+    pub version: u64,
+    pub history: History,
+    /// `a` to `z`.
+    pub marks: BTreeMap<char, Pos>,
+    pub selected: Option<Selected>,
+    /// Where the last insertion ended, for `gi`.
+    pub inserted: Option<Pos>,
+    /// Where the cursor was when no split showed it any more.
+    pub cursor: Pos,
+    pub indent: Indent,
+    /// The state being written, until the engine says how that went.
+    pub writing: Option<u64>,
+}
+
+impl File {
+    pub fn new(id: FileId, path: Option<String>, contents: &str, indent: Indent) -> File {
+        let (text, ending, crlf) = split(contents);
+        File {
+            id,
+            path,
+            text,
+            ending,
+            empty: contents.is_empty(),
+            crlf,
+            version: 0,
+            history: History::saved(),
+            marks: BTreeMap::new(),
+            selected: None,
+            inserted: None,
+            cursor: Pos::default(),
+            indent,
+            writing: None,
+        }
+    }
+
+    /// What goes to disk.
+    pub fn contents(&self) -> String {
+        let mut text = self.text.to_text();
+        if self.ending && !(self.empty && text.is_empty()) {
+            text.push('\n');
+        }
+        if self.crlf {
+            text = text.replace('\n', "\r\n");
+        }
+        text
+    }
+
+    /// Whether there is nothing in it, and never was.
+    pub fn untouched(&self) -> bool {
+        self.path.is_none() && self.text.len() == 0 && !self.history.modified()
+    }
+
+    /// Replace `range` by `text`, with the cursor at `before`.
+    pub fn change(&mut self, range: Range<usize>, text: &str, before: Pos) -> Edit {
+        let edit = self.replace(range, text);
+        self.history.record(Change { at: edit.at, removed: edit.removed.clone(), inserted: edit.inserted.clone() }, before);
+        let lost = self.keep_places(&edit);
+        self.history.lost(lost);
+        edit
+    }
+
+    fn replace(&mut self, range: Range<usize>, text: &str) -> Edit {
+        let (start, old_end) = (self.text.pos(range.start), self.text.pos(range.end));
+        let removed = self.text.slice(range.clone()).into_owned();
+        let at = range.start;
+        self.text.replace(range, text);
+        self.version += 1;
+        Edit { start, old_end, new_end: self.text.pos(at + text.len()), at, removed, inserted: text.to_owned() }
+    }
+
+    /// Move the marks along with `edit`. Those whose lines it deleted are gone.
+    fn keep_places(&mut self, edit: &Edit) -> Vec<(char, Pos)> {
+        let mut lost = Vec::new();
+        self.marks.retain(|name, pos| match moved(*pos, edit) {
+            Some(new) => {
+                *pos = new;
+                true
+            }
+            None => {
+                lost.push((*name, *pos));
+                false
+            }
+        });
+        let near = |pos: &mut Pos| *pos = moved(*pos, edit).unwrap_or(edit.start);
+        if let Some(selected) = &mut self.selected {
+            near(&mut selected.anchor);
+            near(&mut selected.cursor);
+        }
+        self.inserted.iter_mut().for_each(near);
+        near(&mut self.cursor);
+        lost
+    }
+
+    /// Undo or redo one step: what changed, and where the cursor goes. `None` when there is
+    /// none.
+    pub fn undo(&mut self, redo: bool) -> Option<(Vec<Edit>, usize)> {
+        let step = if redo { self.history.redo() } else { self.history.undo() }?.clone();
+        let mut edits = Vec::new();
+        // The first and last line that are different now.
+        let (mut first, mut last) = (usize::MAX, 0);
+        let mut one = |file: &mut File, at: usize, removed: &str, inserted: &str| {
+            let line = file.text.line_of(at);
+            let old = file.text.line(line).into_owned();
+            let edit = file.replace(at..at + removed.len(), inserted);
+            file.keep_places(&edit);
+            let same = file.text.line(line) == old;
+            // (Lines counted before this change move with it.)
+            if first != usize::MAX && line < first {
+                last = (last + edit.new_end.line as usize).saturating_sub(edit.old_end.line as usize);
+            }
+            first = first.min(line + usize::from(same));
+            last = last.max(edit.new_end.line as usize);
+            edits.push(edit);
+        };
+        if redo {
+            step.changes.iter().for_each(|c| one(self, c.at, &c.removed, &c.inserted));
+        } else {
+            step.changes.iter().rev().for_each(|c| one(self, c.at, &c.inserted, &c.removed));
+            self.marks.extend(step.lost.iter().copied());
+        }
+        // As Vim does: back to where the cursor was, unless that is away from the change.
+        let before = step.before.line as usize;
+        let cursor = if (first.saturating_sub(1)..=last + 1).contains(&before) && before <= self.text.last_line() {
+            self.text.at(step.before)
+        } else {
+            self.text.first_non_blank(first.min(self.text.last_line()))
+        };
+        Some((edits, cursor))
+    }
+}
+
+/// The text of a file that has `contents`, whether its last line has a line break, and whether
+/// they are Windows'.
+fn split(contents: &str) -> (Text, bool, bool) {
+    let crlf = contents.contains("\r\n") && contents.bytes().filter(|b| *b == b'\n').count() == contents.matches("\r\n").count();
+    let contents = if crlf { contents.replace("\r\n", "\n").into() } else { std::borrow::Cow::Borrowed(contents) };
+    match contents.strip_suffix('\n') {
+        Some(text) => (Text::new(text), true, crlf),
+        // (What is typed into an empty file gets a line break at its end.)
+        None => (Text::new(&contents), contents.is_empty(), crlf),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(contents: &str) -> File {
+        File::new(FileId(1), None, contents, Indent::default())
+    }
+
+    #[test]
+    fn a_file_is_written_as_it_was_read() {
+        for contents in ["", "\n", "a", "a\n", "a\n\n", "a\r\nb\r\n", "a\r\nb", "a\r\nb\n", "\r"] {
+            assert_eq!(file(contents).contents(), contents, "{contents:?}");
+        }
+        assert_eq!(file("a\r\nb\r\n").text.to_text(), "a\nb");
+        assert_eq!(file("a\r\nb\n").text.line(0), "a\r");
+    }
+
+    #[test]
+    fn what_is_typed_into_an_empty_file_ends_with_a_line_break() {
+        let mut file = file("");
+        file.change(0..0, "hello", Pos::default());
+        assert_eq!(file.contents(), "hello\n");
+        file.undo(false);
+        assert_eq!(file.contents(), "");
+    }
+
+    #[test]
+    fn undo_brings_marks_back_and_knows_the_saved_text() {
+        let mut file = file("one\ntwo\nthree\n");
+        file.marks.insert('a', Pos::new(1, 2));
+        file.marks.insert('b', Pos::new(2, 1));
+        assert!(!file.history.modified());
+        file.change(4..8, "", Pos::new(1, 0));
+        file.history.close();
+        assert!(file.history.modified());
+        assert_eq!(file.marks.iter().collect::<Vec<_>>(), [(&'b', &Pos::new(1, 1))]);
+        let (edits, cursor) = file.undo(false).unwrap();
+        assert_eq!((edits.len(), cursor), (1, 4));
+        assert_eq!(file.marks.iter().collect::<Vec<_>>(), [(&'a', &Pos::new(1, 2)), (&'b', &Pos::new(2, 1))]);
+        assert!(!file.history.modified());
+        file.undo(true).unwrap();
+        assert_eq!(file.text.to_text(), "one\nthree");
+        // Another text than the saved one, after as many changes.
+        let state = file.history.state();
+        file.history.set_saved(state);
+        file.undo(false).unwrap();
+        file.change(0..1, "", Pos::default());
+        assert!(file.history.modified());
+    }
+}

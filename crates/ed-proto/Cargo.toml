@@ -1,0 +1,8 @@
+[package]
+name = "ed-proto"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+# What Eshvi's engine and GUI both know. It depends on nothing.
