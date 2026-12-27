@@ -98,7 +98,7 @@ local function popups(log)
   local allowed = allow_set()
   local names = {}
   for name in pairs(log.owners) do
-    if name ~= 'Eshvi' then
+    if name ~= 'Eshvi-n' then
       table.insert(names, name)
     end
   end
@@ -151,18 +151,18 @@ local function owner_name(log, fn)
 end
 
 local function replaced(log)
-  vim.health.start('Menus Eshvi replaces')
+  vim.health.start('Menus Eshvi-n replaces')
   local picker = rawget(_G, 'Eshvi') and Eshvi.picker
 
   if picker and vim.ui.select == picker.select then
-    vim.health.ok("vim.ui.select: Eshvi's native picker")
+    vim.health.ok("vim.ui.select: Eshvi-n's native picker")
   else
     local owner = owner_name(log, vim.ui.select)
     if owner == 'Neovim' and vim.g.eshvi_native_picker == false then
       vim.health.info("vim.ui.select: Neovim's own, the native picker is turned off by vim.g.eshvi_native_picker = false")
     else
       vim.health.warn(
-        ('vim.ui.select: replaced by %s, so Eshvi\'s picker is not used for it'):format(owner),
+        ('vim.ui.select: replaced by %s, so Eshvi-n\'s picker is not used for it'):format(owner),
         { "Turn off that plugin's select, or remove it" }
       )
     end
@@ -183,7 +183,7 @@ local function replaced(log)
     if source:sub(1, 4) == 'vim/' then
       vim.health.ok("vim.notify: Neovim's own (messages)")
     else
-      vim.health.ok("vim.notify: Eshvi's (messages, shown as toasts)")
+      vim.health.ok("vim.notify: Eshvi-n's (messages, shown as toasts)")
     end
   else
     local o = owner_name(log, vim.notify)
@@ -192,7 +192,7 @@ local function replaced(log)
     else
       vim.health.warn(
         ('vim.notify: replaced by %s, which draws its own popup'):format(o),
-        { "Turn off that plugin's notify, or remove it; [messages] restore_notify = true keeps Eshvi's" }
+        { "Turn off that plugin's notify, or remove it; [messages] restore_notify = true keeps Eshvi-n's" }
       )
     end
   end
@@ -230,7 +230,7 @@ local function native_features()
   if vim.g.eshvi_native_completion == false then
     vim.health.info('Completion: turned off by vim.g.eshvi_native_completion = false')
   else
-    vim.health.ok("Completion: Neovim's native menu, drawn by Eshvi")
+    vim.health.ok("Completion: Neovim's native menu, drawn by Eshvi-n")
   end
   for _, c in ipairs({
     { 'blink.cmp', { 'blink.cmp' }, { 'blink.cmp' } },
@@ -240,7 +240,7 @@ local function native_features()
     local name, how = find_plugin(plugins, c[2], c[3])
     if name then
       vim.health.warn(
-        ('Completion: %s is %s. Eshvi draws completion itself and ignores its menu'):format(c[1], how),
+        ('Completion: %s is %s. Eshvi-n draws completion itself and ignores its menu'):format(c[1], how),
         { 'Remove it from the config' }
       )
     end
@@ -249,7 +249,7 @@ local function native_features()
   if vim.g.eshvi_lsp_popups == false then
     vim.health.info('LSP popups: turned off by vim.g.eshvi_lsp_popups = false')
   else
-    vim.health.ok('LSP popups: hover (K), signature help and diagnostics drawn by Eshvi')
+    vim.health.ok('LSP popups: hover (K), signature help and diagnostics drawn by Eshvi-n')
   end
 
   if vim.g.eshvi_slang == false then
@@ -258,7 +258,7 @@ local function native_features()
     vim.health.ok('Slang: Hierarchy and Trace views, :EshviSlang (the views come with a slang-server or svtrace client)')
   end
 
-  vim.health.ok('Status bar: drawn by Eshvi')
+  vim.health.ok('Status bar: drawn by Eshvi-n')
   for _, s in ipairs({
     { 'lualine.nvim', { 'lualine.nvim' }, { 'lualine' } },
     { 'heirline.nvim', { 'heirline.nvim' }, { 'heirline' } },
@@ -270,19 +270,19 @@ local function native_features()
     local name, how = find_plugin(plugins, s[2], s[3])
     if name then
       vim.health.warn(
-        ('Status bar: %s is %s. Eshvi ignores what it draws'):format(s[1], how),
+        ('Status bar: %s is %s. Eshvi-n ignores what it draws'):format(s[1], how),
         { 'Remove it from the config' }
       )
     end
   end
   if vim.g.loaded_lightline then
-    vim.health.warn('Status bar: lightline is loaded. Eshvi ignores what it draws', { 'Remove it from the config' })
+    vim.health.warn('Status bar: lightline is loaded. Eshvi-n ignores what it draws', { 'Remove it from the config' })
   end
 
   if vim.g.eshvi_native_picker == false then
     vim.health.info('Picker: turned off by vim.g.eshvi_native_picker = false')
   else
-    vim.health.ok("Picker: Eshvi's native picker")
+    vim.health.ok("Picker: Eshvi-n's native picker")
   end
   for _, c in ipairs({
     { 'telescope.nvim', { 'telescope.nvim' }, { 'telescope' } },
@@ -423,7 +423,7 @@ function M.check()
   local log = rawget(_G, 'EshviFloatLog')
   if type(log) ~= 'table' or type(log.owners) ~= 'table' then
     vim.health.start('Popups seen in this session')
-    vim.health.info('Nothing was recorded: Eshvi started Neovim without the float log (a shared config does not have it)')
+    vim.health.info('Nothing was recorded: Eshvi-n started Neovim without the float log (a shared config does not have it)')
     guard(function()
       could_open(nil)
     end)

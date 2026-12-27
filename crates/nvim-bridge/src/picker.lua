@@ -1611,7 +1611,7 @@ function P.palette()
     return
   end
   local entries = {}
-  -- Eshvi's own menus: their items, as "File: Save", with their shortcuts.
+  -- Eshvi-n's own menus: their items, as "File: Save", with their shortcuts.
   for _, m in ipairs(Eshvi.menu_items and Eshvi.menu_items() or {}) do
     table.insert(entries, {
       row = { text = m.top .. ': ' .. m.name, hint = m.key, gate = m.action },

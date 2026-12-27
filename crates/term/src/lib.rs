@@ -353,7 +353,7 @@ impl Terminal {
             Some(_) => utf8_locale(|n| env.get(n).cloned()),
             None => utf8_locale(|n| std::env::var(n).ok()),
         };
-        for (name, value) in [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "eshvi")].into_iter().chain(locale) {
+        for (name, value) in [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "eshvi-n")].into_iter().chain(locale) {
             env.insert(name.into(), value.into());
         }
         env.extend(opts.env);

@@ -1,4 +1,4 @@
-Eshvi includes the third-party material below. The full text of each license
+Eshvi-n includes the third-party material below. The full text of each license
 follows this list.
 
 Codicons
@@ -6,7 +6,7 @@ Codicons
   Copyright (c) Microsoft Corporation
   Icons used unmodified, under the Creative Commons Attribution 4.0
   International license (https://creativecommons.org/licenses/by/4.0/).
-  Eshvi draws them in its theme's colors.
+  Eshvi-n draws them in its theme's colors.
 
 SystemVerilog grammar
   https://github.com/TheClams/SystemVerilog
@@ -20,13 +20,13 @@ Material Icon Theme
   File and folder icons, under the MIT License.
 
 Rust crates
-  The libraries eshvi and svtrace are built from, each under its own license
+  The libraries eshvi-n and svtrace are built from, each under its own license
   (MIT, Apache 2.0, BSD and others), listed with the license texts in the
   section "Rust crates" below. Among them:
-  - nvim-rs (https://github.com/KillTheMule/nvim-rs), Eshvi's Neovim client,
+  - nvim-rs (https://github.com/KillTheMule/nvim-rs), Eshvi-n's Neovim client,
     under the GNU Lesser General Public License v3.0 and linked statically.
-    Eshvi's complete source and how to build it are at
-    https://github.com/aviyn/eshvi, so you can rebuild Eshvi with a changed
+    Eshvi-n's complete source and how to build it are at
+    https://github.com/aviyn/eshvi, so you can rebuild Eshvi-n with a changed
     nvim-rs.
   - nucleo-matcher (https://github.com/helix-editor/nucleo), the pickers'
     matching, under the Mozilla Public License 2.0; its source is at that

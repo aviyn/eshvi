@@ -1,4 +1,4 @@
--- Neovim's own completion, as eshvi's own config has it (`[neovim] config =
+-- Neovim's own completion, as eshvi-n's own config has it (`[neovim] config =
 -- "own"`): the menu while typing in insert mode and in the command line, LSP
 -- items first, paths, and documentation on request (Ctrl-Space). The GUI draws
 -- the menu (`ext_popupmenu`). Set up on VimEnter, so the config can opt out

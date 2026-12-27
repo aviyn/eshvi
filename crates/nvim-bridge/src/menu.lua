@@ -1,4 +1,4 @@
--- eshvi's menus, defined with Neovim's own :menu (as MacVim does): the GUI
+-- eshvi-n's menus, defined with Neovim's own :menu (as MacVim does): the GUI
 -- mirrors every menu — these and the user's own `:amenu` items — as the
 -- native menu bar. The text after <Tab> is the shortcut, in macOS notation
 -- (⌘S, ⇧⌘S, ⌥⌘S, ⌃`, F12, ⇧F12).
@@ -615,7 +615,7 @@ local function user_mapped(shortcut)
   return map and next(map) ~= nil and map.buffer == 0 and map.desc ~= 'eshvi: nothing to copy'
 end
 
--- The items of Eshvi's own menus, for the command palette: { top, name, key,
+-- The items of Eshvi-n's own menus, for the command palette: { top, name, key,
 -- action, path } (`path` as `:emenu` takes it), from the tables above so that
 -- nothing is listed twice. A shortcut the user mapped in Neovim is not shown, as
 -- the menu bar doesn't. Open Recent and Buffers follow the session and are not here.

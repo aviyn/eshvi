@@ -1,8 +1,8 @@
 #!/bin/sh
-# Make assets/rust-crates.LICENSES.txt: the Rust crates built into eshvi and svtrace,
+# Make assets/rust-crates.LICENSES.txt: the Rust crates built into eshvi-n and svtrace,
 # each with its license, which scripts/bundle-macos.sh puts in the app's
 # THIRD-PARTY-NOTICES.txt. Run it after Cargo.lock changes; a test
-# (crates/app/tests/notices.rs) fails until you do.
+# (crates/eshvi-n/tests/notices.rs) fails until you do.
 # Needs cargo-about: cargo install cargo-about --locked --features cli
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)

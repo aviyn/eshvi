@@ -1,4 +1,4 @@
--- Forwards LSP hover, signature help and diagnostics to the eshvi GUI,
+-- Forwards LSP hover, signature help and diagnostics to the eshvi-n GUI,
 -- which renders them as native popups.
 --
 -- Inactive unless the GUI has set g:gui_bridge_chan, so the same config is

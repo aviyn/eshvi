@@ -1,4 +1,4 @@
--- The keys of Eshvi's native picker (`Eshvi.picker`, defined by the app when it
+-- The keys of Eshvi-n's native picker (`Eshvi.picker`, defined by the app when it
 -- runs Neovim with `[neovim] config = "own"`), and the views the git keys open.
 -- They used to be snacks.nvim's `keys`; snacks' picker is off now.
 -- Later lines win over earlier ones on the same key, as they did in snacks' spec.

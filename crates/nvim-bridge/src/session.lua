@@ -1,4 +1,4 @@
--- eshvi: sessions. Neovim's part is `:mksession` (tabs, splits, files, cursors, folds,
+-- eshvi-n: sessions. Neovim's part is `:mksession` (tabs, splits, files, cursors, folds,
 -- the working folder); what it can't hold goes in a JSON file beside it: the Markdown
 -- previews, the editor windows' sizes and the GUI's part (side bar shown, width, view,
 -- expanded folders, the bottom and agent panels with the terminals' folders and the
@@ -8,7 +8,7 @@
 --   :EshviSession save [name] | load {name} | delete {name}   (`!`: no questions)
 --   Eshvi.session.set_gui(state)   the GUI's part, pushed whenever it changes
 --   gui_session { gui }            sent after a load, for the GUI to apply
--- Files: `<state>/eshvi/sessions/auto/<folder's name>-<hash of the folder>.{vim,json}` (the window's
+-- Files: `<state>/eshvi-n/sessions/auto/<folder's name>-<hash of the folder>.{vim,json}` (the window's
 -- own folder; saved as things change and on quit, restored at start; `.lock` names the Neovim that
 -- saves it) and `.../named/<name>.{vim,json}`; what the terminals printed is apart, in
 -- `.../terminals/` (`text_file`).
@@ -37,7 +37,7 @@ local function notify(msg, level)
 end
 
 -- Where the files go (`g:eshvi_session_dir` is for tests), like bookmarks.json:
--- `$XDG_STATE_HOME/eshvi/` (default `~/.local/state/eshvi/`).
+-- `$XDG_STATE_HOME/eshvi-n/` (default `~/.local/state/eshvi-n/`).
 local function root()
   local dir = vim.g.eshvi_session_dir
   if type(dir) == 'string' and dir ~= '' then
@@ -48,7 +48,7 @@ local function root()
     local home = vim.env.HOME
     base = home and home ~= '' and (home .. '/.local/state') or vim.env.APPDATA
   end
-  return base and (base .. '/eshvi/sessions') or nil
+  return base and (base .. '/eshvi-n/sessions') or nil
 end
 
 local function real(path)
@@ -469,7 +469,7 @@ local function commit(base, cap, name)
   return true
 end
 
--- Whether a file, a terminal or an agent is open: an empty Eshvi has no session worth
+-- Whether a file, a terminal or an agent is open: an empty Eshvi-n has no session worth
 -- keeping.
 local function has_content()
   local panel, agent = (gui_state or {}).panel or {}, (gui_state or {}).agent or {}
@@ -640,7 +640,7 @@ end
 -- change, and not more often than `EVERY` (`g:eshvi_session_every`, in ms, is for tests).
 local SOON, EVERY = 2000, 30000
 
--- Two Eshvis on a folder would overwrite each other's session: one saves it, the one its
+-- Two Eshvi-n processes on a folder would overwrite each other's session: one saves it, the one its
 -- `.lock` file names, for as long as that Neovim runs; then the next that saves.
 local held = nil
 local function release()

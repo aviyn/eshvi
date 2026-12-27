@@ -3,7 +3,7 @@ return {"folke/snacks.nvim",
   priority = 1000,
   lazy = false,
   opts = {
-    -- Eshvi's native picker replaced snacks' (lua/picker_keys.lua has its keys).
+    -- Eshvi-n's native picker replaced snacks' (lua/picker_keys.lua has its keys).
     -- Still snacks': indent guides, images and lazygit.
     picker = { enabled = false },
     indent = { enabled = true },

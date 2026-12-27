@@ -1,9 +1,9 @@
-# Eshvi settings: ~/.config/eshvi/config.toml (Eshvi › Settings…, ⌘,).
+# Eshvi-n settings: ~/.config/eshvi-n/config.toml (Eshvi-n › Settings…, ⌘,).
 #
 # Every key is optional. This file sets each one to its default, so copying it changes
 # nothing until you edit a value. Keys without a default are commented out, with an example.
-# Most settings apply while Eshvi runs; the ones marked "restart" need a restart.
-# Neovim's own settings stay in your Neovim config (~/.config/eshvi/nvim by default).
+# Most settings apply while Eshvi-n runs; the ones marked "restart" need a restart.
+# Neovim's own settings stay in your Neovim config (~/.config/eshvi-n/nvim by default).
 
 # The editor font, in 'guifont' syntax: families separated by commas, then :h<size>.
 # A 'guifont' set in your Neovim config wins. Default: Menlo, 13.
@@ -59,7 +59,7 @@ web_images = true             # fetch https:// images (never http://); false: no
 
 [session]                     # :EshviSession, File › Save Session… (restart)
 auto = true                   # a folder's session is saved as you work and on quit, and restored
-                              # when Eshvi starts there (or from the Dock) without files; its
+                              # when Eshvi-n starts there (or from the Dock) without files; its
                               # terminals and agents are started again. From the Dock all the
                               # windows that were open come back
 
@@ -68,7 +68,7 @@ preview = "auto"              # grep's preview: "auto" (beside the list when it 
                               # there, else under it), "beside" or "under"
 
 [menu]                        # macOS: the native menu bar, from Neovim's :menu (restart)
-enabled = true                # Eshvi's menus and your own :amenu items
+enabled = true                # Eshvi-n's menus and your own :amenu items
 
 [cmdline]                     # Neovim's command line: `:`, `/`, `?`, input()
 position = "bottom"           # "bottom" (above the status bar) or "top"; its menus open away from it
@@ -76,7 +76,7 @@ position = "bottom"           # "bottom" (above the status bar) or "top"; its me
 [messages]                    # restart
 restore_notify = true         # the built-in vim.notify (toasts) even if a plugin replaces it
 
-[layout]                      # applied inside Eshvi only (restart)
+[layout]                      # applied inside Eshvi-n only (restart)
 global_statusline = true      # 'laststatus' 3: one status bar, thin window separators
 winbar = "pill"               # a window's file name: "pill" (over the text, top right), "pill_left",
                               # "tab" (a row of its own) or "none"; true is "pill", false is "none"
@@ -87,7 +87,7 @@ winbar = "pill"               # a window's file name: "pill" (over the text, top
 native_tabs = true            # tab pages as title bar tabs (replaces 'tabline' plugins)
 
 [statusline]
-gui = true                    # Eshvi's own bar: the system font, the right part right-aligned
+gui = true                    # Eshvi-n's own bar: the system font, the right part right-aligned
 colors = "panel"              # "panel" (the theme's panel shade), "theme" (Neovim's StatusLine
                               # highlights) or "fixed" (the colors below)
 highlight_mode = true         # a colored pill behind NORMAL, INSERT, …
@@ -109,7 +109,7 @@ restore_scrollback = 200      # lines of each terminal saved to disk with the se
 option_as_meta = true         # Option sends ESC before the key; false: it composes characters
 copy_on_select = true         # a mouse selection goes on the clipboard when you let go
 middle_click_paste = true     # a middle click pastes the clipboard
-shell_args = ["-l"]           # the shell's arguments: a login shell, so the Dock's Eshvi gets
+shell_args = ["-l"]           # the shell's arguments: a login shell, so the Dock's Eshvi-n gets
                               # your PATH. [] for an interactive shell that reads ~/.bashrc
 keep_ctrl_hjkl = ["nvim", "vim", "fzf", "lazygit"]  # programs that keep ⌃h/j/k/l; elsewhere
                                                     # they move to the next panel, as in tmux
@@ -123,7 +123,7 @@ enabled = false               # true: the panel (⌥⌘B), its title bar toggle,
 command = ["claude"]          # the agent to run, e.g. ["claude", "--continue"] (restart)
 width = 80                    # columns at first, at most 40% of the window
 confirm_quit = true           # quitting asks first while an agent works or waits for you
-diff = "native"               # a file's diff from Changes: "native" (Eshvi's diff view over the editor),
+diff = "native"               # a file's diff from Changes: "native" (Eshvi-n's diff view over the editor),
                               # or Neovim's: "tab" or "buffer" (as `git diff` prints it)
 # font = "SF Mono:h12"        # default: [terminal] font, else the editor font
 
@@ -138,13 +138,13 @@ layout = "unified"            # at first: "unified" or "split" (side by side); `
 context = 3                   # unchanged lines kept around each change; the rest fold
 
 [neovim]
-config = "own"                # "own": Neovim's config is ~/.config/eshvi/nvim, with Eshvi's native
+config = "own"                # "own": Neovim's config is ~/.config/eshvi-n/nvim, with Eshvi-n's native
                               # completion; "shared": ~/.config/nvim, as in a terminal (restart).
                               # An NVIM_APPNAME already in the environment wins
 copy_on_select = false        # true: a mouse selection in the editor goes on the clipboard when you
                               # let go (not a yank; "* and "+ then give it) (restart)
 
-[colors]                      # override colors Eshvi takes from your colorscheme
+[colors]                      # override colors Eshvi-n takes from your colorscheme
 # accent = "#89b4fa"
 # popup_bg = "#1e1e2e"
 # popup_fg = "#cdd6f4"

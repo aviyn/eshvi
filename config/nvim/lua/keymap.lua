@@ -77,7 +77,7 @@ vim.api.nvim_set_keymap('v', '<M-k>', ":m '<-2<cr>gv-gv", { silent = true}) ]]
 -- noremap <C-s> :w<cr>
 -- inoremap <C-s> <Esc>:w<cr>a
 
--- ⌃hjkl in a terminal buffer: to the window beside it; in Eshvi, at the edge of the
+-- ⌃hjkl in a terminal buffer: to the window beside it; in Eshvi-n, at the edge of the
 -- windows, into the GUI's side bar or bottom panel.
 function _G.window_navigate(dir)
   if _G.Eshvi and Eshvi.navigate then

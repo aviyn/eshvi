@@ -1,4 +1,4 @@
--- The keys of Eshvi's SystemVerilog support (`:EshviSlang`, defined by the app when it runs Neovim with
+-- The keys of Eshvi-n's SystemVerilog support (`:EshviSlang`, defined by the app when it runs Neovim with
 -- `[neovim] config = "own"`; the Hierarchy and Trace views come with a slang-server or svtrace client).
 -- They used to be slang-server.nvim's and this config's `plugins/slang_server.lua`.
 local keys = {

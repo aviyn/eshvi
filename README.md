@@ -1,11 +1,11 @@
-# Eshvi
+# Eshvi-n
 
-Eshvi is a Neovim GUI for macOS. Neovim runs the editor, with your config and plugins;
-Eshvi draws the window and the tools around it as native views: a file explorer, Source
+Eshvi-n is a Neovim GUI for macOS. Neovim runs the editor, with your config and plugins;
+Eshvi-n draws the window and the tools around it as native views: a file explorer, Source
 Control, a diff view, a command palette, an outline, a Markdown preview, terminals and an
 optional coding agent panel.
 
-![Eshvi with a Rust file and the file picker](docs/screenshots/editor.png)
+![Eshvi-n with a Rust file and the file picker](docs/screenshots/editor.png)
 
 ## Features
 
@@ -41,7 +41,7 @@ optional coding agent panel.
   the agent panel.
 - **Sessions**: a window's tabs, folders and panels come back when you open its folder again, with
   its terminals in the folders they were in, under their last 200 lines, and Claude Code
-  in the same conversations. Opened from the Dock, Eshvi brings back all the windows you
+  in the same conversations. Opened from the Dock, Eshvi-n brings back all the windows you
   quit with, where they were. Saved as you work, so a crash loses little. File › Open
   Recent lists the folders you worked in last. You can save named sessions too. The terminals' lines are in a file only you can read, left out of Time
   Machine and deleted when the terminal is closed; `restore_scrollback = 0` under
@@ -49,7 +49,7 @@ optional coding agent panel.
 - **Agent panel** (off unless you turn it on) for Claude Code or another coding agent.
   Its changes open in the diff view for review; it can be maximized over the editor. The
   Changes list has a section for each agent, and one for each git worktree it works in; review
-  or accept a section or a single file. What you save in Eshvi yourself isn't listed. Telling
+  or accept a section or a single file. What you save in Eshvi-n yourself isn't listed. Telling
   agents apart needs Claude Code: what others change is under "Other changes".
 - **Native popups** for completion, hover, signature help and diagnostics, a status bar,
   tabs, a macOS menu bar, smooth scrolling and font ligatures.
@@ -70,13 +70,13 @@ optional coding agent panel.
 
 ## Install
 
-Eshvi runs on macOS 11 or later. Linux and Windows are coming.
+Eshvi-n runs on macOS 11 or later. Linux and Windows are coming.
 
 You need [Neovim](https://neovim.io) 0.12 or later on your `PATH`
 (`brew install neovim`).
 
-**Download** `eshvi-macos-arm64.zip` from [Releases](https://github.com/aviyn/eshvi/releases)
-(Apple silicon), unzip it and move `Eshvi.app` to `/Applications`.
+**Download** `eshvi-n-macos-arm64.zip` from [Releases](https://github.com/aviyn/eshvi/releases)
+(Apple silicon), unzip it and move `Eshvi-n.app` to `/Applications`.
 
 **Or build it** from source with [Rust](https://rustup.rs) 1.85 or later (Intel Macs too):
 
@@ -84,43 +84,56 @@ You need [Neovim](https://neovim.io) 0.12 or later on your `PATH`
 git clone https://github.com/aviyn/eshvi
 cd eshvi
 cargo build --release
-scripts/bundle-macos.sh        # makes target/release/Eshvi.app
+scripts/bundle-macos.sh        # makes target/release/Eshvi-n.app
 ```
 
-Then move `target/release/Eshvi.app` to `/Applications`.
+Then move `target/release/Eshvi-n.app` to `/Applications`.
 
 The app isn't notarized yet:
 the first time, open it from Finder with right-click › Open, or allow it in System
 Settings › Privacy & Security.
 
-You can also run it straight from the build: `target/release/eshvi [folder | file…]`. A folder starts Eshvi rooted there; so does
-`open -n -a Eshvi --args <folder>`.
+You can also run it straight from the build: `target/release/eshvi-n [folder | file…]`. A folder starts Eshvi-n rooted there; so does
+`open -n -a Eshvi-n --args <folder>`.
 
-All windows are one app: with Eshvi running, `eshvi <folder>` in a terminal opens another window in it, or brings the
-window that has the folder forward (File › Open Folder… does the same). It waits until its window closes, so `EDITOR=eshvi git commit` works.
-`--new-instance` starts a separate Eshvi.
+All windows are one app: with Eshvi-n running, `eshvi-n <folder>` in a terminal opens another window in it, or brings the
+window that has the folder forward (File › Open Folder… does the same). It waits until its window closes, so `EDITOR=eshvi-n git commit` works.
+`--new-instance` starts a separate Eshvi-n.
+
+### Coming from Eshvi
+
+Eshvi-n was called Eshvi up to version 0.1.30, and kept its things in `eshvi` folders. To take
+your settings, Neovim config, plugins and sessions along, quit both and run
+
+```sh
+/Applications/Eshvi-n.app/Contents/MacOS/eshvi-n --move-old-folders
+```
+
+It moves the folders to `eshvi-n` ones, says what it moved, and replaces nothing. Everything
+your Neovim config uses keeps its name: the `Eshvi` Lua functions, the `:Eshvi…` commands and
+`g:eshvi_…`. macOS sees a new app, so it may ask for permissions again.
 
 ## Your Neovim config
 
-Eshvi keeps its own Neovim config, separate from your terminal Neovim, in
-`~/.config/eshvi/nvim`. That's where the native completion menu, status bar and pickers
+Eshvi-n keeps its own Neovim config, separate from your terminal Neovim, in
+`~/.config/eshvi-n/nvim`. That's where the native completion menu, status bar and pickers
 are switched on. To start:
 
 - **Bring your own config.** Copy it in:
-  `mkdir -p ~/.config/eshvi && cp -RL ~/.config/nvim ~/.config/eshvi/nvim`.
-  Eshvi's completion, status bar and picker replace plugins like nvim-cmp, lualine and
+  `mkdir -p ~/.config/eshvi-n && cp -RL ~/.config/nvim ~/.config/eshvi-n/nvim`.
+  Eshvi-n's completion, status bar and picker replace plugins like nvim-cmp, lualine and
   Telescope; `:checkhealth eshvi` lists what to remove.
-- **Or use the included one**: `config/nvim` in this repo, a lazy.nvim setup made for Eshvi:
-  `mkdir -p ~/.config/eshvi && ln -s "$PWD/config/nvim" ~/.config/eshvi/nvim`.
+- **Or use the included one**: `config/nvim` in this repo, a lazy.nvim setup made for Eshvi-n:
+  `mkdir -p ~/.config/eshvi-n && ln -s "$PWD/config/nvim" ~/.config/eshvi-n/nvim`.
 - **Or share your terminal config as it is**, with `config = "shared"` under `[neovim]`
-  in `~/.config/eshvi/config.toml`. The panels all work; completion, the status bar and
+  in `~/.config/eshvi-n/config.toml`. The panels all work; completion, the status bar and
   pickers stay your plugins'.
 
-With no config there, Eshvi is plain Neovim with its native features on.
+With no config there, Eshvi-n is plain Neovim with its native features on.
 
 ## Settings
 
-`~/.config/eshvi/config.toml`, opened by Eshvi › Settings… (⌘,). Every key is optional and most
+`~/.config/eshvi-n/config.toml`, opened by Eshvi-n › Settings… (⌘,). Every key is optional and most
 apply while it runs: fonts, the explorer, the panels, popups, colors. Neovim's own settings stay
 in your Neovim config.
 
@@ -128,7 +141,7 @@ in your Neovim config.
 and what else it takes. Copy it as a starting point:
 
 ```sh
-mkdir -p ~/.config/eshvi && cp config/config.example.toml ~/.config/eshvi/config.toml
+mkdir -p ~/.config/eshvi-n && cp config/config.example.toml ~/.config/eshvi-n/config.toml
 ```
 
 A few you may want first:
@@ -146,7 +159,7 @@ shell = "/opt/homebrew/bin/bash"   # default: your $SHELL
 
 ## Keys
 
-Neovim's keys are all yours. Eshvi adds the Mac ones around them:
+Neovim's keys are all yours. Eshvi-n adds the Mac ones around them:
 
 | | |
 |---|---|
@@ -165,7 +178,7 @@ Neovim's keys are all yours. Eshvi adds the Mac ones around them:
 
 ## Status
 
-Eshvi is young. Expect rough edges, and please report
+Eshvi-n is young. Expect rough edges, and please report
 them.
 
 ## License

@@ -1,4 +1,4 @@
--- LSP hover, signature help and diagnostics as Eshvi's native popups, for the
+-- LSP hover, signature help and diagnostics as Eshvi-n's native popups, for the
 -- own config (`[neovim] config = "own"`). The plugin is the repo's
 -- `lua/gui_bridge`, shipped in the app so a config needs no checkout of this
 -- repo: `require('gui_bridge')` works as before, and K is mapped to its hover
@@ -12,7 +12,7 @@ end
 
 package.preload.gui_bridge = function()
   -- Named as the plugin's file, so tracebacks read as before and the health
-  -- check's float log counts it as Eshvi's.
+  -- check's float log counts it as Eshvi-n's.
   return assert(loadstring(src, '@eshvi/lua/gui_bridge/init.lua'))()
 end
 

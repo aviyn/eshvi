@@ -635,7 +635,7 @@ pub struct MenuNode {
     pub name: String,
     /// The shortcut shown after the name (`File.Save<Tab>⌘S`).
     pub key: String,
-    /// eshvi's action for its own items ("copy", "save", …).
+    /// eshvi-n's action for its own items ("copy", "save", …).
     pub action: Option<String>,
     /// Greyed out (`:menu disable`).
     pub disabled: bool,

@@ -1269,7 +1269,7 @@ fn ui_send_data_and_lsp_progress_reach_the_gui() {
     bridge.send(UiCommand::Command("qa!".into()));
 }
 
-/// Connects to eshvi's IDE server the way Claude Code 2.1 does: the lock
+/// Connects to eshvi-n's IDE server the way Claude Code 2.1 does: the lock
 /// file's token in a header, the `mcp` subprotocol, `initialize`,
 /// `ide_connected`; then reads what the editor sends and calls a tool.
 #[test]
@@ -1319,7 +1319,7 @@ fn claude_code_connects_and_gets_selection_mentions_and_diagnostics() {
         .expect("a lock file");
     let port: u16 = lock.file_stem().unwrap().to_str().unwrap().parse().unwrap();
     let info: Json = serde_json::from_str(&std::fs::read_to_string(&lock).unwrap()).unwrap();
-    assert_eq!((info["ideName"].as_str(), info["transport"].as_str()), (Some("Eshvi"), Some("ws")));
+    assert_eq!((info["ideName"].as_str(), info["transport"].as_str()), (Some("Eshvi-n"), Some("ws")));
     assert_eq!(info["pid"].as_u64(), Some(std::process::id() as u64));
     assert!(info["workspaceFolders"].as_array().is_some_and(|f| !f.is_empty()));
     let token = info["authToken"].as_str().unwrap().to_owned();
@@ -1490,7 +1490,7 @@ fn claude_code_connects_and_gets_selection_mentions_and_diagnostics() {
     pump_for(&bridge, &mut ed, Duration::from_millis(700), |_| false);
     assert_eq!(ask(&bridge, &mut ed, "Eshvi.ide.close_all_diffs()"), "0");
     bridge.send(UiCommand::Command("qa!".into()));
-    // The lock file goes with eshvi.
+    // The lock file goes with eshvi-n.
     assert!((0..100).any(|_| {
         std::thread::sleep(Duration::from_millis(50));
         !lock.exists()
@@ -4291,7 +4291,7 @@ fn keys_typed_before_the_box_is_up_go_to_it_in_order_and_never_run_as_commands()
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A session with Eshvi's menus (the palette lists their items) and notes of what `vim.notify` says.
+/// A session with Eshvi-n's menus (the palette lists their items) and notes of what `vim.notify` says.
 fn palette_session(dir: &std::path::Path, files: &[&std::path::Path]) -> (Bridge, Editor) {
     let mut args = vec!["--clean".to_string(), "-n".into(), "-i".into(), "NONE".into(), "--cmd".into(), format!("cd {}", dir.display())];
     args.extend(files.iter().map(|f| f.to_string_lossy().into_owned()));
@@ -5383,21 +5383,21 @@ fn core_config_and_app_floats_are_told_apart() {
     ));
     wait_for(&bridge, &mut ed, &count_of("your config"), "2");
 
-    // The app's own chunks (`nvim_exec_lua`, source `<nvim>`) and `lua/gui_bridge`: Eshvi, apart.
+    // The app's own chunks (`nvim_exec_lua`, source `<nvim>`) and `lua/gui_bridge`: Eshvi-n, apart.
     // (What `exec_lua` runs has the source `<nvim>`: picker.lua's own functions do, checked below.)
     bridge.send(UiCommand::Command(
         "lua load([[local win = vim.api.nvim_open_win(vim.api.nvim_create_buf(false, true), false, { relative = 'editor', row = 5, col = 1, width = 5, height = 1 })]], '<nvim>')()".into(),
     ));
-    wait_for(&bridge, &mut ed, &count_of("Eshvi"), "1");
-    assert_eq!(ask(&bridge, &mut ed, "EshviFloatLog.owner_of(debug.getinfo(Eshvi.picker.select, 'S').source)"), "Eshvi");
-    assert_eq!(ask(&bridge, &mut ed, "EshviFloatLog.owner_of('@/home/me/projects/vimgui/lua/gui_bridge/init.lua')"), "Eshvi");
+    wait_for(&bridge, &mut ed, &count_of("Eshvi-n"), "1");
+    assert_eq!(ask(&bridge, &mut ed, "EshviFloatLog.owner_of(debug.getinfo(Eshvi.picker.select, 'S').source)"), "Eshvi-n");
+    assert_eq!(ask(&bridge, &mut ed, "EshviFloatLog.owner_of('@/home/me/projects/vimgui/lua/gui_bridge/init.lua')"), "Eshvi-n");
     assert_eq!(ask(&bridge, &mut ed, "EshviFloatLog.owner_of('@/x/pack/p/start/some.nvim/lua/a.lua')"), "some.nvim");
     assert_eq!(ask(&bridge, &mut ed, "EshviFloatLog.owner_of('@/x/pack/p/opt/other/lua/a.lua')"), "other");
     assert_eq!(ask(&bridge, &mut ed, "EshviFloatLog.owner_of('@/x/somewhere/else/thing.lua')"), "thing.lua");
 
-    // The report doesn't list Eshvi's.
+    // The report doesn't list Eshvi-n's.
     let text = health_text(&bridge, &mut ed, &dir);
-    assert!(!text.contains("Eshvi:"), "{text}");
+    assert!(!text.contains("Eshvi-n:"), "{text}");
     assert!(line_with(&text, "Neovim:").contains("1 popup"), "{text}");
     assert!(line_with(&text, "your config:").contains("2 popups"), "{text}");
     bridge.send(UiCommand::Command("qa!".into()));
@@ -5516,11 +5516,11 @@ fn checkhealth_eshvi_names_the_plugins_that_open_menus_and_what_overrides_eshvi(
     let text = health_text(&bridge, &mut ed, &dir);
     assert!(!text.contains("ERROR"), "{text}");
     assert!(!text.contains("failed"), "{text}");
-    for section in ["Popups seen in this session", "Menus Eshvi replaces", "Native features", "Could open floats, not seen yet"] {
+    for section in ["Popups seen in this session", "Menus Eshvi-n replaces", "Native features", "Could open floats, not seen yet"] {
         assert!(text.contains(section), "{section}\n{text}");
     }
     let pos = |s: &str| text.find(s).unwrap_or_else(|| panic!("{s}\n{text}"));
-    assert!(pos("Popups seen") < pos("Menus Eshvi replaces") && pos("Menus Eshvi replaces") < pos("Native features") && pos("Native features") < pos("Could open floats"));
+    assert!(pos("Popups seen") < pos("Menus Eshvi-n replaces") && pos("Menus Eshvi-n replaces") < pos("Native features") && pos("Native features") < pos("Could open floats"));
 
     // Menu plugin: a warning with count and the top site, and what to do about it.
     let w = line_with(&text, "which-key.nvim:");
@@ -5537,8 +5537,8 @@ fn checkhealth_eshvi_names_the_plugins_that_open_menus_and_what_overrides_eshvi(
     // Native features, and what is in their way.
     assert!(line_with(&text, "Completion: blink.cmp").contains("WARNING"), "{text}");
     assert!(line_with(&text, "Status bar: lualine").contains("WARNING"), "{text}");
-    assert!(line_with(&text, "Status bar: drawn by Eshvi").contains("OK"), "{text}");
-    assert!(line_with(&text, "Picker: Eshvi's native picker").contains("OK"), "{text}");
+    assert!(line_with(&text, "Status bar: drawn by Eshvi-n").contains("OK"), "{text}");
+    assert!(line_with(&text, "Picker: Eshvi-n's native picker").contains("OK"), "{text}");
     // The code search: what could open floats and wasn't seen; tests skipped; seen ones left out.
     assert!(line_with(&text, "only what the code could do").contains("nvim_open_win"), "{text}");
     assert!(line_with(&text, "idle.nvim:").contains("2 places"), "{text}");
@@ -6489,7 +6489,7 @@ fn a_filter_change_keeps_the_views_another_eshvi_saved() {
     let file = "vim.fn.stdpath('state') .. '/eshvi_tree_filters.json'";
     bridge.send(UiCommand::TreeFilter { view: "slang".into(), group: "port".into(), shown: false });
     wait_for(&bridge, &mut ed, &format!("vim.fn.filereadable({file})"), "1");
-    // Another Eshvi saves its own view's choice in between.
+    // Another Eshvi-n saves its own view's choice in between.
     bridge.send(UiCommand::Command(format!(
         "lua local t = vim.json.decode(table.concat(vim.fn.readfile({file}), '\\n')); t.other = {{ 'x' }}; t._known.other = {{ 'x', 'y' }}; \
          assert(Eshvi.write_atomic({file}, vim.json.encode(t)))"
@@ -9054,7 +9054,7 @@ fn terminal_colors_follow_the_colorscheme() {
     bridge.send(UiCommand::Command("qa!".into()));
 }
 
-/// Neovim's built-in colors change with 'background' without a ColorScheme event; Eshvi
+/// Neovim's built-in colors change with 'background' without a ColorScheme event; Eshvi-n
 /// fires one, so the syntax colors (the previews' code) follow.
 #[test]
 fn syntax_colors_follow_background_with_the_builtin_colors() {
@@ -9589,7 +9589,7 @@ fn started_from_the_dock_the_latest_session_comes_back() {
     let cwd = ask(&bridge, &mut ed, "vim.fn.getcwd()");
     assert_eq!(std::fs::canonicalize(&cwd).unwrap(), std::fs::canonicalize(&two).unwrap(), "{cwd}");
     quit(&bridge);
-    // `/` asked for (`eshvi /`, File › New Window): it is that folder, not the latest session.
+    // `/` asked for (`eshvi-n /`, File › New Window): it is that folder, not the latest session.
     let (bridge, mut ed) = session_nvim(&sessions, std::path::Path::new("/"), &["--cmd", "let g:eshvi_folder_given = 1"], true);
     pump_for(&bridge, &mut ed, Duration::from_millis(500), |_| false);
     assert_eq!(ask(&bridge, &mut ed, "vim.fn.expand('%:t') .. vim.fn.getcwd()"), "/");
@@ -10946,7 +10946,7 @@ fn runs(pid: i32) -> bool {
     std::process::Command::new("kill").args(["-0", &pid.to_string()]).stderr(std::process::Stdio::null()).status().unwrap().success()
 }
 
-/// Two windows of one Eshvi: each Neovim in its own folder, and dropping one window's bridge
+/// Two windows of one Eshvi-n: each Neovim in its own folder, and dropping one window's bridge
 /// ends only its Neovim and removes only its IDE lock file.
 #[cfg(unix)]
 
@@ -10964,7 +10964,7 @@ fn neovim_gets_the_environment_it_is_given_and_no_other() {
     assert!(pump(&bridge, &mut ed, |ed| !ed.grids.is_empty()));
     assert_eq!(ask(&bridge, &mut ed, "vim.env.GIVEN"), "a b=c");
     assert_eq!(ask(&bridge, &mut ed, "vim.env.CARGO_MANIFEST_DIR"), "nil");
-    assert_eq!(ask(&bridge, &mut ed, "vim.env.SNACKS_KITTY"), "1", "what Eshvi adds is there");
+    assert_eq!(ask(&bridge, &mut ed, "vim.env.SNACKS_KITTY"), "1", "what Eshvi-n adds is there");
     bridge.send(UiCommand::Command("qa!".into()));
 }
 

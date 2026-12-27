@@ -17,7 +17,7 @@ return {
       },
     })
     -- svtrace answers the signal trace and the hierarchy's scopes from slang's elaborated AST (crates/svtrace);
-    -- slang-server keeps everything else. Eshvi sets its client up itself from the pair that ships beside the
+    -- slang-server keeps everything else. Eshvi-n sets its client up itself from the pair that ships beside the
     -- app ($ESHVI_BIN, `eshvi.slang`). Only the development pair in ~/tools is set here, which wins over it.
     local svtrace_dev = {
       svtrace = vim.fn.expand("~/tools/svtrace/svtrace"),

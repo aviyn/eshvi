@@ -1,4 +1,4 @@
--- eshvi: Markdown preview. The GUI draws a Markdown buffer rendered over a
+-- eshvi-n: Markdown preview. The GUI draws a Markdown buffer rendered over a
 -- window: the file's own (in place, `w:eshvi_preview`: the window keeps the
 -- buffer and its cursor, which the preview follows) or a scratch window
 -- beside it (`w:eshvi_preview_of`, the file's buffer). Neovim keeps the

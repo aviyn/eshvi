@@ -301,7 +301,7 @@ function T.filter(view, group, shown)
   saved[view] = list
   saved._known = type(saved._known) == 'table' and saved._known or {}
   saved._known[view] = v.filter_ids or {}
-  -- (Read just above, written whole and atomically: another Eshvi's views stay as it left them.)
+  -- (Read just above, written whole and atomically: another Eshvi-n's views stay as it left them.)
   local ok, err = Eshvi.write_atomic(filters_file(), vim.json.encode(saved))
   if not ok then
     vim.notify('Eshvi.tree: could not save the filters: ' .. tostring(err), vim.log.levels.WARN)

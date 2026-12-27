@@ -1,4 +1,4 @@
--- Minimal config for trying eshvi: `eshvi -- -u dev/init.lua file.rs`
+-- Minimal config for trying eshvi-n: `eshvi-n -- -u dev/init.lua file.rs`
 -- Puts this repo's lua/ on the runtimepath and enables rust-analyzer.
 local root = vim.fn.fnamemodify(debug.getinfo(1, 'S').source:sub(2), ':p:h:h')
 vim.opt.runtimepath:prepend(root)
@@ -20,7 +20,7 @@ vim.api.nvim_create_autocmd('LspAttach', {
   end,
 })
 
--- eshvi popups (no-ops in a terminal Neovim).
+-- eshvi-n popups (no-ops in a terminal Neovim).
 local ok, gui = pcall(require, 'gui_bridge')
 if ok then
   gui.setup()

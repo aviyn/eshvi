@@ -2,7 +2,7 @@
 -- drawn in the window beside Neovim's grid; Neovim has no panel windows, and :copen is its own
 -- quickfix window. The commands keep their arguments but only tell the GUI, as :EshviExplorer
 -- does, and the diagnostics are reported for the Problems list (`gui_problems`).
--- Run by eshvi after setup.lua, with the same arguments: the GUI's channel id and its options.
+-- Run by eshvi-n after setup.lua, with the same arguments: the GUI's channel id and its options.
 local chan, opts = ...
 opts = opts or {}
 if not opts.terminal_enabled then

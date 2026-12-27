@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/grid", "crates/nvim-bridge", "crates/app", "crates/svtrace", "crates/term"]
+members = ["crates/grid", "crates/nvim-bridge", "crates/eshvi-n", "crates/svtrace", "crates/term"]
 
 [workspace.package]
 edition = "2021"

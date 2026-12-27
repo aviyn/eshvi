@@ -3,7 +3,7 @@
 -- search and svtrace's language server (`slang/`). Modules `eshvi.slang`,
 -- `eshvi.slang.hierarchy` and `eshvi.slang.trace`, named for their files so
 -- tracebacks read as before and the health check's float log counts them as
--- Eshvi's. A config that loaded an `eshvi.slang` of its own keeps it. Opt out:
+-- Eshvi-n's. A config that loaded an `eshvi.slang` of its own keeps it. Opt out:
 -- `vim.g.eshvi_slang = false`. The views come only when a slang-server or svtrace
 -- client attaches.
 local sources = ...

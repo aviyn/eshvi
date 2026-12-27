@@ -23,15 +23,15 @@ jobs:
         include:
           - name: macOS
             os: macos-latest
-            artifact: eshvi-macos-arm64
+            artifact: eshvi-n-macos-arm64
           # Linux and Windows are off until things settle; their steps below
           # stay, so turning them back on is uncommenting these.
           # - name: Linux
           #   os: ubuntu-latest
-          #   artifact: eshvi-linux-x86_64
+          #   artifact: eshvi-n-linux-x86_64
           # - name: Windows
           #   os: windows-latest
-          #   artifact: eshvi-windows-x86_64
+          #   artifact: eshvi-n-windows-x86_64
     steps:
       - uses: actions/checkout@v4
 
@@ -57,7 +57,7 @@ jobs:
         run: nvim --version | head -1
 
       # slang v12.1 with our patch, for svtrace (the signal trace), which the app
-      # ships beside eshvi. A cold build is a few minutes; the cache keeps it.
+      # ships beside eshvi-n. A cold build is a few minutes; the cache keeps it.
       - name: Cache slang
         if: runner.os == 'macOS'
         uses: actions/cache@v4
@@ -70,7 +70,7 @@ jobs:
         if: runner.os == 'macOS'
         run: scripts/build-slang.sh
 
-      # (The whole workspace: eshvi and svtrace.)
+      # (The whole workspace: eshvi-n and svtrace.)
       - name: Build
         run: cargo build --release --locked
 
@@ -80,23 +80,23 @@ jobs:
       - name: Package (macOS)
         if: runner.os == 'macOS'
         run: |
-          scripts/bundle-macos.sh target/release/eshvi dist
+          scripts/bundle-macos.sh target/release/eshvi-n dist
           # (The script leaves the signal trace out, with a note, when they're missing.)
-          test -x dist/Eshvi.app/Contents/MacOS/svtrace
-          test -x dist/Eshvi.app/Contents/MacOS/slang
-          dist/Eshvi.app/Contents/MacOS/slang --help | grep -q -- --ast-json-compact
-          ditto -c -k --keepParent dist/Eshvi.app dist/${{ matrix.artifact }}.zip
+          test -x dist/Eshvi-n.app/Contents/MacOS/svtrace
+          test -x dist/Eshvi-n.app/Contents/MacOS/slang
+          dist/Eshvi-n.app/Contents/MacOS/slang --help | grep -q -- --ast-json-compact
+          ditto -c -k --keepParent dist/Eshvi-n.app dist/${{ matrix.artifact }}.zip
       - name: Package (Linux)
         if: runner.os == 'Linux'
         run: |
           mkdir -p dist
-          tar -czf dist/${{ matrix.artifact }}.tar.gz -C target/release eshvi
+          tar -czf dist/${{ matrix.artifact }}.tar.gz -C target/release eshvi-n
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: bash
         run: |
           mkdir -p dist
-          cp target/release/eshvi.exe dist/${{ matrix.artifact }}.exe
+          cp target/release/eshvi-n.exe dist/${{ matrix.artifact }}.exe
 
       # One file, uploaded as is: downloading it gives that file, not a zip
       # of it (a zip inside a zip on macOS).

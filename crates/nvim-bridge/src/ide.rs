@@ -1,14 +1,14 @@
-//! Claude Code's IDE connection, served by eshvi the way the VS Code
+//! Claude Code's IDE connection, served by eshvi-n the way the VS Code
 //! extension serves it: a WebSocket (subprotocol `mcp`) on 127.0.0.1 that
 //! Claude Code finds through a lock file, `~/.claude/ide/<port>.lock`
 //! (`$CLAUDE_CONFIG_DIR/ide` if set), and connects to with the lock's
 //! token in `X-Claude-Code-Ide-Authorization`. Agents started from the
 //! agent panel get `CLAUDE_CODE_SSE_PORT` and connect at once; others pick
-//! "Eshvi" with `/ide`.
+//! "Eshvi-n" with `/ide`.
 //!
-//! Over it, JSON-RPC (MCP): eshvi tells Claude the current file and
+//! Over it, JSON-RPC (MCP): eshvi-n tells Claude the current file and
 //! selection (`selection_changed`) and sends files or lines as context
-//! (`at_mentioned`); Claude calls eshvi's tools (diagnostics, open editors,
+//! (`at_mentioned`); Claude calls eshvi-n's tools (diagnostics, open editors,
 //! the diff view for proposed edits). Names and shapes as Claude Code 2.1
 //! uses them (checked against its binary): `ide_connected {pid}` after
 //! connecting, `openDiff` answered with `FILE_SAVED` + the final text,
@@ -146,7 +146,7 @@ impl Ide {
         let lock = json!({
             "pid": std::process::id(),
             "workspaceFolders": workspace,
-            "ideName": "Eshvi",
+            "ideName": "Eshvi-n",
             "transport": "ws",
             "runningInWindows": cfg!(windows),
             "authToken": self.inner.token,
@@ -299,7 +299,7 @@ impl Ide {
                 reply(Ok(json!({
                     "protocolVersion": version,
                     "capabilities": { "tools": { "listChanged": false } },
-                    "serverInfo": { "name": "eshvi", "version": env!("CARGO_PKG_VERSION") },
+                    "serverInfo": { "name": "eshvi-n", "version": env!("CARGO_PKG_VERSION") },
                 })))
             }
             "ping" => reply(Ok(json!({}))),
@@ -403,12 +403,12 @@ fn lock_dir() -> PathBuf {
 }
 
 /// `remove_stale_locks` in Claude Code's lock folder: run when an agent starts, as well as
-/// when an Eshvi does, so the agent's `/ide` doesn't list one killed since.
+/// when an Eshvi-n does, so the agent's `/ide` doesn't list one killed since.
 pub fn remove_stale_ide_locks() {
     remove_stale_locks(&lock_dir());
 }
 
-/// Remove the lock files of Eshvis that are gone (killed: one that quits
+/// Remove the lock files of Eshvi-n processes that are gone (killed: one that quits
 /// removes its own), so Claude Code's `/ide` doesn't list them. Only ours,
 /// and only when the process that wrote one no longer exists.
 fn remove_stale_locks(dir: &std::path::Path) {
@@ -416,7 +416,8 @@ fn remove_stale_locks(dir: &std::path::Path) {
     for path in entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "lock")) {
         let Some(info) = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Json>(&t).ok()) else { continue };
         let Some(pid) = info["pid"].as_i64() else { continue };
-        if info["ideName"] == "Eshvi" && !process_exists(pid) {
+        // ("Eshvi" is what it was called until 2026-12-26.)
+        if (info["ideName"] == "Eshvi-n" || info["ideName"] == "Eshvi") && !process_exists(pid) {
             log::info!("ide: removing the lock of a process that is gone: {}", path.display());
             let _ = std::fs::remove_file(&path);
         }
@@ -547,10 +548,11 @@ mod tests {
         let lock = |name: &str, pid: u32, ide: &str| {
             std::fs::write(dir.join(name), json!({ "pid": pid, "ideName": ide }).to_string()).unwrap();
         };
-        lock("1.lock", gone, "Eshvi");
-        lock("2.lock", std::process::id(), "Eshvi");
+        lock("1.lock", gone, "Eshvi-n");
+        lock("2.lock", std::process::id(), "Eshvi-n");
         lock("3.lock", gone, "Visual Studio Code");
         std::fs::write(dir.join("4.lock"), "not json").unwrap();
+        lock("5.lock", gone, "Eshvi");
         remove_stale_locks(&dir);
         let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         left.sort();

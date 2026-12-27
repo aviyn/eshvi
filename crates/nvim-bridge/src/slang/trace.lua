@@ -1,7 +1,7 @@
--- Signal trace: who drives a signal, or reads it, as a view of its own in Eshvi's side bar
+-- Signal trace: who drives a signal, or reads it, as a view of its own in Eshvi-n's side bar
 -- (`Eshvi.tree`, NOTES.md "Outline and the native tree view"), built the way
 -- `hierarchy.lua` is and sharing its helpers. Part of the app (`eshvi.slang.trace`, set up by `eshvi.slang`). The root is the traced signal, its children are
--- its drivers (or loads), and so on, one step at a time, across module boundaries. Outside Eshvi
+-- its drivers (or loads), and so on, one step at a time, across module boundaries. Outside Eshvi-n
 -- (no `Eshvi.tree`) it does nothing.
 --
 --   M.register() / M.unregister()           the view (`eshvi.slang` calls them as a server attaches and goes)

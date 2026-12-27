@@ -1,5 +1,5 @@
 # cargo-about's settings for scripts/rust-notices.sh: the Rust crates built into
-# eshvi and svtrace on macOS, and the licenses Eshvi takes them under (the first
+# eshvi-n and svtrace on macOS, and the licenses Eshvi-n takes them under (the first
 # that fits, for a crate offering a choice).
 accepted = [
   "MIT",
@@ -24,5 +24,5 @@ targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
 ignore-build-dependencies = true
 ignore-dev-dependencies = true
 ignore-transitive-dependencies = false
-# Eshvi's own crates (publish = false) are under its LICENSE.
+# Eshvi-n's own crates (publish = false) are under its LICENSE.
 private = { ignore = true }

@@ -1,10 +1,10 @@
--- The design hierarchy as a view of its own in Eshvi's side bar, drawn by the app (`Eshvi.tree`,
+-- The design hierarchy as a view of its own in Eshvi-n's side bar, drawn by the app (`Eshvi.tree`,
 -- NOTES.md "Outline and the native tree view"). Part of the app (`eshvi.slang.hierarchy`, set up by
 -- `eshvi.slang`); everything slang-specific is here, the app knows only the generic tree.
 --
 -- It talks to the server directly (`workspace/executeCommand`: slang.getScope, slang.getScopes,
 -- slang.setActiveInstance, slang.showHierLocation). The two scope commands go to svtrace instead when it
--- is attached and advertises them; the rest stays with slang-server. Outside Eshvi (no `Eshvi.tree`) it
+-- is attached and advertises them; the rest stays with slang-server. Outside Eshvi-n (no `Eshvi.tree`) it
 -- does nothing.
 --
 --   M.register() / M.unregister()         the view (`eshvi.slang` calls them as a server attaches and goes)

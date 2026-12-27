@@ -223,7 +223,7 @@ pub struct SpawnOptions {
     /// Provide `:EshviTerminal`, `:EshviPanel`, `:EshviProblems` and `:EshviGitOutput` (the GUI's bottom panel;
     /// the commands only tell the GUI, and `gui_problems` carries the diagnostics).
     pub terminal_enabled: bool,
-    /// Define eshvi's menus and report all menus (`gui_menu`) for a native
+    /// Define eshvi-n's menus and report all menus (`gui_menu`) for a native
     /// menu bar.
     pub menu: bool,
     /// Provide `:EshviAgent` (the agent panel). `None`: no agent panel.
@@ -231,7 +231,7 @@ pub struct SpawnOptions {
     /// Tab pages drawn by the GUI (`ext_tabline`) instead of Neovim's tab
     /// line (which then also replaces plugins drawing there).
     pub native_tabs: bool,
-    /// `NVIM_APPNAME` to start Neovim with (eshvi's own config folder);
+    /// `NVIM_APPNAME` to start Neovim with (eshvi-n's own config folder);
     /// `None`: leave the environment as it is.
     pub appname: Option<String>,
     /// `ESHVI_BIN` for Neovim: the folder of the running app, so the config can find what
@@ -271,20 +271,20 @@ pub struct SpawnOptions {
     pub copy_on_select: bool,
 }
 
-/// The `NVIM_APPNAME` of eshvi's own Neovim config (`~/.config/eshvi/nvim`).
-pub const OWN_APPNAME: &str = "eshvi/nvim";
+/// The `NVIM_APPNAME` of eshvi-n's own Neovim config (`~/.config/eshvi-n/nvim`).
+pub const OWN_APPNAME: &str = "eshvi-n/nvim";
 
 /// The folder of the running executable (`ESHVI_BIN` for Neovim): in a bundle,
-/// `Eshvi.app/Contents/MacOS`, where the helpers that ship with the app are.
+/// `Eshvi-n.app/Contents/MacOS`, where the helpers that ship with the app are.
 pub fn running_bin_dir() -> Option<std::path::PathBuf> {
     std::env::current_exe().ok()?.parent().map(|p| p.to_path_buf())
 }
 
 /// What `[neovim] config` and the environment's `NVIM_APPNAME` (if any) mean:
 /// the appname to start Neovim with, and whether native completion is on.
-/// `shared`: the terminal's config, no native completion. Otherwise eshvi's
+/// `shared`: the terminal's config, no native completion. Otherwise eshvi-n's
 /// own, unless the environment already names one: it is left as it is, and
-/// native completion is on only when it is eshvi's.
+/// native completion is on only when it is eshvi-n's.
 pub fn appname_for(shared: bool, env: Option<&str>) -> (Option<String>, bool) {
     if shared {
         return (None, false);
@@ -545,7 +545,7 @@ impl Handler for NvimHandler {
 const NVIM_GRACE: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// Wait for a Neovim left behind (`pid`; 0: none), and kill it if it doesn't end: one that hangs
-/// would otherwise run on, unseen, for as long as Eshvi does.
+/// would otherwise run on, unseen, for as long as Eshvi-n does.
 #[cfg(unix)]
 fn see_out(pid: i32, grace: std::time::Duration) {
     if pid <= 0 {
@@ -800,7 +800,7 @@ fn version_error(info: &[Value]) -> Option<String> {
     let (major, minor) = (part("major")?, part("minor")?);
     ((major, minor) < MIN_NVIM).then(|| {
         format!(
-            "Neovim {major}.{minor}.{} is too old: Eshvi needs {}.{} or later",
+            "Neovim {major}.{minor}.{} is too old: Eshvi-n needs {}.{} or later",
             part("patch").unwrap_or(0),
             MIN_NVIM.0,
             MIN_NVIM.1
@@ -1195,7 +1195,7 @@ fn query_replies(data: &[u8]) -> Vec<String> {
         replies.push("\x1b[0n".to_owned());
     }
     if has(b"\x1b[>q") || has(b"\x1b[>0q") {
-        replies.push(format!("\x1bP>|eshvi {}\x1b\\", env!("CARGO_PKG_VERSION")));
+        replies.push(format!("\x1bP>|eshvi-n {}\x1b\\", env!("CARGO_PKG_VERSION")));
     }
     replies
 }
@@ -1215,7 +1215,7 @@ async fn install_health(nvim: &Nvim) {
     let Some(cache) = cache else { return };
     let runtime = std::path::Path::new(&cache).join("eshvi").join("runtime");
     let dir = runtime.join("lua").join("eshvi");
-    // Written aside and renamed in: another Eshvi starting at the same moment must not read half a file.
+    // Written aside and renamed in: another Eshvi-n starting at the same moment must not read half a file.
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let tmp = dir.join(format!("health.lua.{}-{}.tmp", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     let written = std::fs::create_dir_all(&dir)
@@ -1316,7 +1316,7 @@ mod tests {
         assert_eq!(super::version_error(&info(1, 0)), None);
         assert_eq!(
             super::version_error(&info(0, 11)).as_deref(),
-            Some("Neovim 0.11.4 is too old: Eshvi needs 0.12 or later")
+            Some("Neovim 0.11.4 is too old: Eshvi-n needs 0.12 or later")
         );
         // Unreadable: not refused.
         assert_eq!(super::version_error(&[Value::from(1)]), None);
@@ -1348,14 +1348,14 @@ mod tests {
     #[test]
     fn own_config_unless_shared_or_the_environment_names_one() {
         use super::appname_for;
-        let own = || Some("eshvi/nvim".to_owned());
+        let own = || Some("eshvi-n/nvim".to_owned());
         assert_eq!(appname_for(false, None), (own(), true));
         assert_eq!(appname_for(false, Some("")), (own(), true));
         assert_eq!(appname_for(true, None), (None, false));
         // The environment wins: left as it is.
         assert_eq!(appname_for(false, Some("other")), (None, false));
-        assert_eq!(appname_for(false, Some("eshvi/nvim")), (None, true));
-        assert_eq!(appname_for(true, Some("eshvi/nvim")), (None, false));
+        assert_eq!(appname_for(false, Some("eshvi-n/nvim")), (None, true));
+        assert_eq!(appname_for(true, Some("eshvi-n/nvim")), (None, false));
     }
 
     #[test]
@@ -1368,7 +1368,7 @@ mod tests {
     #[test]
     fn answers_status_and_version_queries() {
         assert_eq!(super::query_replies(b"\x1b]11;?\x07\x1b[5n"), ["\x1b[0n"]);
-        assert!(super::query_replies(b"\x1b[>q")[0].starts_with("\x1bP>|eshvi "));
+        assert!(super::query_replies(b"\x1b[>q")[0].starts_with("\x1bP>|eshvi-n "));
         assert!(super::query_replies(b"\x1b_Ga=p\x1b\\").is_empty());
     }
 

@@ -1,15 +1,15 @@
 #!/bin/sh
-# Package a release build as Eshvi.app (unsigned).
-#   scripts/bundle-macos.sh [path/to/eshvi] [out dir]
-# svtrace and slang (scripts/build-slang.sh) go beside eshvi when both are found:
-# SVTRACE and SLANG in the environment, else svtrace beside the eshvi binary and slang
+# Package a release build as Eshvi-n.app (unsigned).
+#   scripts/bundle-macos.sh [path/to/eshvi-n] [out dir]
+# svtrace and slang (scripts/build-slang.sh) go beside eshvi-n when both are found:
+# SVTRACE and SLANG in the environment, else svtrace beside the eshvi-n binary and slang
 # in ~/.cache/slang-v12.1/bin. Without them the bundle is as it was, with a note.
 set -eu
-bin=${1:-target/release/eshvi}
+bin=${1:-target/release/eshvi-n}
 out=${2:-target/release}
 root=$(cd "$(dirname "$0")/.." && pwd)
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)
-app="$out/Eshvi.app"
+app="$out/Eshvi-n.app"
 
 bindir=$(dirname "$bin")
 svtrace=${SVTRACE:-$bindir/svtrace}
@@ -25,12 +25,12 @@ fi
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp "$bin" "$app/Contents/MacOS/eshvi"
+cp "$bin" "$app/Contents/MacOS/eshvi-n"
 if [ "$with_trace" = 1 ]; then
   cp "$svtrace" "$app/Contents/MacOS/svtrace"
   cp "$slang" "$app/Contents/MacOS/slang"
 fi
-cp "$root/assets/icon/eshvi.icns" "$app/Contents/Resources/eshvi.icns"
+cp "$root/assets/icon/eshvi-n.icns" "$app/Contents/Resources/eshvi-n.icns"
 # The icons', the grammar's and the Rust crates' licenses ask for their credit and text
 # to go with every copy.
 {
@@ -48,18 +48,18 @@ cp "$root/assets/icon/eshvi.icns" "$app/Contents/Resources/eshvi.icns"
     cat "$(dirname "$slang")/slang-LICENSES.txt"
   fi
 } > "$app/Contents/Resources/THIRD-PARTY-NOTICES.txt"
-# The document types: Open With offers Eshvi for folders and text, never as the default; any other
+# The document types: Open With offers Eshvi-n for folders and text, never as the default; any other
 # file can be dropped on its icon.
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>Eshvi</string>
-  <key>CFBundleDisplayName</key><string>Eshvi</string>
-  <key>CFBundleIdentifier</key><string>io.github.aviyn.eshvi</string>
-  <key>CFBundleExecutable</key><string>eshvi</string>
-  <key>CFBundleIconFile</key><string>eshvi</string>
+  <key>CFBundleName</key><string>Eshvi-n</string>
+  <key>CFBundleDisplayName</key><string>Eshvi-n</string>
+  <key>CFBundleIdentifier</key><string>io.github.aviyn.eshvi-n</string>
+  <key>CFBundleExecutable</key><string>eshvi-n</string>
+  <key>CFBundleIconFile</key><string>eshvi-n</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>
@@ -97,6 +97,6 @@ cat > "$app/Contents/Info.plist" <<PLIST
 PLIST
 # Seal the bundle with an ad-hoc signature. Unsealed, macOS calls a
 # downloaded copy "damaged"; sealed, it asks once to allow an unknown
-# developer (or clear quarantine: xattr -dr com.apple.quarantine Eshvi.app).
+# developer (or clear quarantine: xattr -dr com.apple.quarantine Eshvi-n.app).
 codesign --force --deep --sign - "$app"
 echo "$app"

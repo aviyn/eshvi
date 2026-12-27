@@ -1,4 +1,4 @@
--- Run by eshvi right after nvim_ui_attach. Arguments: the GUI's channel
+-- Run by eshvi-n right after nvim_ui_attach. Arguments: the GUI's channel
 -- id and an options table { sidebar_filetypes, global_statusline, winbar }.
 local chan, opts = ...
 opts = opts or {}
@@ -305,7 +305,7 @@ vim.api.nvim_create_autocmd('OptionSet', { pattern = 'laststatus', callback = re
 vim.api.nvim_create_autocmd('VimEnter', { once = true, callback = report_options })
 report_options()
 
--- Layout inside eshvi: one global statusline (thin separators between
+-- Layout inside eshvi-n: one global statusline (thin separators between
 -- windows) and a filename winbar on normal file windows. With the global
 -- statusline, a window below another has none: the GUI draws its file tab
 -- in the separator row above it (else a blank row, then the tab).
@@ -352,7 +352,7 @@ end
 
 -- Neovim's built-in colors change with 'background' but fire no ColorScheme (a named
 -- scheme is loaded again, and does): fire it then, so everything that follows the
--- colors (Eshvi's reports here and elsewhere, and plugins) sees the change.
+-- colors (Eshvi-n's reports here and elsewhere, and plugins) sees the change.
 vim.api.nvim_create_autocmd('OptionSet', {
   pattern = 'background',
   callback = function()
@@ -429,7 +429,7 @@ local function report_cwd()
   vim.rpcnotify(chan, 'gui_cwd', { cwd = cwd, own = own, main = main })
 end
 -- A window with no folder yet takes `path` as its own for good (the explorer's Open Folder,
--- `eshvi <folder>` in a window on the home folder); a session of the folder is restored if
+-- `eshvi-n <folder>` in a window on the home folder); a session of the folder is restored if
 -- nothing is open. The tab pages' and windows' own directories stay. Returns `ok, err`.
 function Eshvi.window_folder(path)
   if main then
@@ -899,8 +899,8 @@ function Eshvi.tab_folder(path)
   return true
 end
 
--- Write `text` to `path` the one way for files several Eshvis share: aside in the same folder
--- (named by pid, so two Eshvis don't share the file aside), then renamed over the real one. A
+-- Write `text` to `path` the one way for files several Eshvi-n processes share: aside in the same folder
+-- (named by pid, so two Eshvi-n processes don't share the file aside), then renamed over the real one. A
 -- reader sees the old file or the new, never half of one, and a failed write leaves the old
 -- one and no file aside. Makes the folder. `private`: only the user can read the file, and
 -- the folder made for it. Returns `true`, or `nil, err`.

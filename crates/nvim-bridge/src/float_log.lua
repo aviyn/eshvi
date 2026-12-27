@@ -1,7 +1,7 @@
 -- Passed to nvim with --cmd (after early.lua), so it runs before the user's
 -- config: plugins that keep `vim.api.nvim_open_win` in a local at load get the
 -- wrapper too. Remembers which plugin opened which floating window, for
--- `:checkhealth eshvi` (`health.lua`). Only used inside eshvi, with the own
+-- `:checkhealth eshvi` (`health.lua`). Only used inside eshvi-n, with the own
 -- config. `vim.g.eshvi_health = false` stops the recording (read at the first
 -- float). Full-line comments are stripped and lines joined, so no inline
 -- comments and no double dashes anywhere else.
@@ -65,7 +65,7 @@ local function owner_of(source)
   local owner, kind
   if source:sub(1, 1) ~= '@' then
     if source == '<nvim>' then
-      owner = 'Eshvi'
+      owner = 'Eshvi-n'
     elseif source:sub(1, 4) == 'vim/' then
       kind = 'runtime'
     elseif source:sub(1, 1) == '=' then
@@ -77,7 +77,7 @@ local function owner_of(source)
     local p = (source:sub(2):gsub('\\', '/'))
     local d = dirs()
     if p:find('/lua/gui_bridge[/.]') or p:find('/eshvi/runtime/lua/eshvi/', 1, true) then
-      owner = 'Eshvi'
+      owner = 'Eshvi-n'
     elseif p:sub(1, 4) == 'vim/' or under(p, d.runtime) then
       kind = 'runtime'
     elseif under(p, d.config) then

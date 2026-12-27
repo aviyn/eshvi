@@ -140,7 +140,7 @@ return {
   {'numToStr/Navigator.nvim',
     config = function()
       require('Navigator').setup({mux = "auto"})
-      -- In Eshvi, ⌃hjkl move between windows and, at their edge, into the GUI's side bar and
+      -- In Eshvi-n, ⌃hjkl move between windows and, at their edge, into the GUI's side bar and
       -- bottom panel (`Eshvi.navigate`); anywhere else Navigator moves between windows and
       -- tmux panes.
       local function go(dir, navigator)
