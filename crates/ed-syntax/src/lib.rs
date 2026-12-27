@@ -11,6 +11,7 @@
 
 mod added;
 mod builtin;
+mod folds;
 mod grammar;
 mod install;
 mod list;

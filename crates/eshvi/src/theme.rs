@@ -70,7 +70,7 @@ pub struct Theme {
 }
 
 /// The names in `[ui]` whose color alone is the one behind the text.
-const BEHIND: [&str; 4] = ["selection", "search", "popup.selection", "background"];
+const BEHIND: [&str; 5] = ["selection", "search", "popup.selection", "background", "gutter"];
 
 /// The names in `[ui]` whose color alone is that of a wavy line under the text, and those whose
 /// color it is in a theme that doesn't have them.
@@ -184,6 +184,27 @@ impl Theme {
             Some((_, like)) => Style { wavy: self.ui(like).fg, ..Style::default() },
             None => Style { fg: self.ui("line_number").fg, ..Style::default() },
         })
+    }
+
+    /// What is behind the line numbers and the marks beside them.
+    pub fn gutter(&self) -> u32 {
+        self.ui("gutter").bg.unwrap_or_else(|| {
+            let part = |shift: u32| {
+                let of = |color: u32| (color >> shift) & 0xff;
+                ((of(self.background) * 24 + of(self.foreground)) / 25) << shift
+            };
+            part(16) | part(8) | part(0)
+        })
+    }
+
+    /// The dots after a line that others are hidden under.
+    pub fn fold(&self) -> Style {
+        find(&self.ui, "fold").unwrap_or(Style { fg: self.ui("line_number").fg, bg: self.ui("selection").bg, ..Style::default() })
+    }
+
+    /// The line at the edge of a block.
+    pub fn guide(&self) -> Style {
+        Style { fg: find(&self.ui, "guide").unwrap_or_else(|| self.ui("line_number")).fg, ..Style::default() }
     }
 
     /// The mark at a line that is different from what git has.
@@ -322,6 +343,7 @@ mod tests {
         let write = |text: &str| std::fs::write(dir.join("mine.toml"), text).unwrap();
         write("[ui]\nbackground = \"#000000\"\nforeground = \"#ffffff\"\nselection = { fg = \"#010203\", bold = true }\n");
         let mine = Theme::load(&dir, "mine").unwrap();
+        assert_eq!((Theme::own().gutter(), mine.gutter()), (0x1f2b3a, 0x0a0a0a), "a theme without one has nearly its background");
         assert_eq!((mine.background, mine.ui("selection")), (0, Style { fg: Some(0x010203), bold: true, ..Style::default() }));
         for (text, wrong) in [
             ("[ui]\nbackground = \"#000000\"", "needs a foreground"),

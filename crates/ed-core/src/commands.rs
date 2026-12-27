@@ -81,6 +81,14 @@ impl Core {
         if lines.is_some() && !matches!(*name, "substitute" | "delete" | "move" | "copy" | "t" | "sort" | "normal") {
             return Err(format!(":{name} takes no lines"));
         }
+        // (A closed fold is all of its lines.)
+        let within = match *name {
+            "substitute" | "delete" | "move" | "copy" | "t" | "sort" => {
+                let closed = &self.view().closed;
+                closed.first(within.start)..closed.last(within.end - 1) + 1
+            }
+            _ => within,
+        };
         let file = self.view().file;
         match *name {
             "write" => return self.write(file, path(), command.bang),

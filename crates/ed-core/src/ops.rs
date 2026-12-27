@@ -110,6 +110,7 @@ pub fn key(key: Key) -> vimlet::Key {
         Key::PageUp => vimlet::Key::Named("PageUp".into()),
         Key::PageDown => vimlet::Key::Named("PageDown".into()),
         Key::Text(text) => vimlet::Key::Text(text),
+        Key::Named(name) => vimlet::Key::Named(name),
     }
 }
 
@@ -238,7 +239,12 @@ impl Core {
     /// Make `changes`, which are in order and in the text as it is now, and tell everything
     /// that has places in the file. A cursor at a change goes to its start.
     pub(crate) fn change(&mut self, id: FileId, changes: Changes) {
-        let before = if self.view().file == id { self.pos() } else { self.get(id).map_or(Pos::default(), |f| f.cursor) };
+        // (Undo goes back to a line that shows.)
+        let here = |pos: Pos| match self.view().closed.first(pos.line as usize) {
+            line if line == pos.line as usize => pos,
+            line => Pos::new(line as u32, 0),
+        };
+        let before = if self.view().file == id { here(self.pos()) } else { self.get(id).map_or(Pos::default(), |f| f.cursor) };
         let Some(file) = self.files.iter_mut().find(|f| f.id == id) else { return };
         let mut edits = Vec::new();
         for (range, text) in changes.into_iter().flat_map(|(range, new)| line_by_line(&file.text, range, new)).collect::<Vec<_>>().into_iter().rev() {
@@ -260,6 +266,7 @@ impl Core {
                 if view.file != id {
                     continue;
                 }
+                view.closed.edited(edit);
                 let (removed, inserted) = (edit.removed.len(), edit.inserted.len());
                 let shift = |at: &mut usize| {
                     if *at >= edit.at + removed && *at > edit.at {
@@ -391,6 +398,7 @@ impl Core {
             self.keys.changed_lines = self.view().selection.is_some_and(|s| s.shape == Shape::Line);
             self.keys.changed_with = self.keys.register;
             self.keys.repeat_count = None;
+            self.keys.over_folds = None;
         }
     }
 
@@ -603,7 +611,8 @@ impl Core {
                         && matches!(command.map(|c| c.action), Some(Action::Operate { .. }));
                     match command.map(|c| (c.action, c.count)) {
                         Some((Action::Insert(style @ (InsertStyle::OpenBelow | InsertStyle::OpenAbove)), count)) => {
-                            let indent = self.indentation(self.view().cursor);
+                            let like = self.keys.indent_like.take().unwrap_or(self.view().cursor);
+                            let indent = self.indentation(like);
                             if let Some((_, text)) = changes.first_mut() {
                                 *text = if style == InsertStyle::OpenBelow { format!("\n{indent}") } else { format!("{indent}\n") };
                             }

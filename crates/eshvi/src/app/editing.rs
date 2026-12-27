@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use ed_proto::{Command, Do, FileId, Place, Pos, Press, Tab, ViewId};
+use ed_proto::{Command, Do, FileId, Frame, Place, Pos, Press, Scope, Tab, ViewFrame, ViewId};
 use egui::{CursorIcon, Modifiers, Pos2, Rect, Sense, Vec2};
 use grid::{Cursor, Scrolled};
 use ui::icons::IconTheme;
@@ -15,7 +15,7 @@ use ui::tab_strip::{cut_title, show_strip_tooltip};
 
 use super::{grid_of, OnGrid, Window, NO_NAME};
 use crate::splits::{self, Placed, Splits};
-use crate::text;
+use crate::text::{self, Lit};
 
 /// What the mouse moves with its button down.
 pub enum Drag {
@@ -109,6 +109,7 @@ impl Window {
             }
         }
 
+        self.look_under_mouse(&ctx, over.as_ref());
         self.follow_mouse(&ctx, over.as_ref());
         self.follow_wheel(&ctx, over.as_ref());
 
@@ -120,7 +121,10 @@ impl Window {
         let typing_here = self.focused && !self.explorer.focused && !self.picker.is_open();
         for placed in self.splits.placed.clone() {
             let clip = painter.with_clip_rect(placed.text.intersect(painter.clip_rect()));
-            self.renderer.paint_grid(&clip, &self.editor, grid_of(placed.view), placed.text.min, LayerStyle::default());
+            let shade = self.shown.get(&placed.view).map_or(0, |s| text::shade(s.shown.gutter));
+            let width = (shade as f32 * self.renderer.metrics().width).round();
+            let style = LayerStyle { edge: Some((width, ui::renderer::rgb(self.theme.gutter()))), ..LayerStyle::default() };
+            self.renderer.paint_grid(&clip, &self.editor, grid_of(placed.view), placed.text.min, style);
             let cursor = self.shown.get(&placed.view).is_some_and(|s| s.shown.cursor.is_some());
             if active == Some(placed.view) && cursor && self.editor.cmdline.is_empty() && (blink_on || !typing_here) {
                 self.renderer.paint_cursor(&clip, &self.editor, placed.text.min, typing_here);
@@ -153,11 +157,12 @@ impl Window {
                 self.engine.send(Command::ViewSize { view: view.view, rows: room.0, columns: room.1 });
             }
             let before = self.shown.get(&view.view);
-            if !self.stale && before.is_some_and(|b| b.size == size) {
+            let lit = self.lit(frame, view);
+            if !self.stale && before.is_some_and(|b| b.size == size && b.lit == lit) {
                 continue;
             }
             let grid = grid_of(view.view);
-            let shown = text::fill(&mut self.editor, &mut self.inks, &self.theme, view, grid, size.0, size.1);
+            let shown = text::fill(&mut self.editor, &mut self.inks, &self.theme, view, &lit, grid, size.0, size.1);
             if let Some(before) = before.filter(|b| b.file == view.file && b.size == size && b.shown.columns == shown.columns) {
                 let rows = text::moved(&before.shown, &shown);
                 // The keyboard pushing the cursor along at the edge: it stays in its row, so the
@@ -178,7 +183,7 @@ impl Window {
                     self.editor.cursor = Cursor { grid, row, col };
                 }
             }
-            self.shown.insert(view.view, OnGrid { file: view.file, size, shown });
+            self.shown.insert(view.view, OnGrid { file: view.file, size, lit, shown });
         }
         self.editor.mode_idx = text::mode_index(frame.mode);
         self.stale = false;
@@ -186,6 +191,15 @@ impl Window {
             // (The clock starts now, not at the last frame, which may be long ago.)
             self.scroll_clock.get_or_insert_with(Instant::now);
         }
+    }
+
+    /// The blocks that the mouse and the cursor are in have a line at their edge.
+    fn lit(&self, frame: &Frame, view: &ViewFrame) -> Lit {
+        let pointed = self.pointed.filter(|(v, _)| *v == view.view).map(|(_, line)| line);
+        let cursor = view.cursors.first().filter(|_| frame.active == view.view).map(|c| c.pos.line);
+        let mut scopes: Vec<Scope> = [pointed, cursor].into_iter().flatten().filter_map(|line| text::scope_at(view, line)).collect();
+        scopes.dedup();
+        Lit { arrows: self.on_gutter == Some(view.view), scopes }
     }
 
     // The mouse.
@@ -202,6 +216,42 @@ impl Window {
         // (Outside of the split, the row at that edge.)
         let row = if placed.text.y_range().contains(pos.y) { row } else { row.min(last) };
         Some(text::pos_at(frame, shown, row, at.x / m.width))
+    }
+
+    /// The cell of a split's text that `pos` is on.
+    fn cell_at(&self, placed: &Placed, pos: Pos2) -> (usize, usize) {
+        let m = self.renderer.metrics();
+        let at = (pos - placed.text.min).max(Vec2::ZERO);
+        ((at.y / m.height) as usize, (at.x / m.width) as usize)
+    }
+
+    /// The line whose fold the mouse is on.
+    fn fold_at(&self, over: Option<&Over>, pos: Pos2) -> Option<(ViewId, u32)> {
+        let Some(Over::Text(placed)) = over else { return None };
+        let (row, col) = self.cell_at(placed, pos);
+        text::fold_at(&self.shown.get(&placed.view)?.shown, row, col).map(|line| (placed.view, line))
+    }
+
+    /// While the mouse is on the line numbers, every line that can be folded has its arrow. And
+    /// the block that it is in has a line at its edge.
+    fn look_under_mouse(&mut self, ctx: &egui::Context, over: Option<&Over>) {
+        let (pos, moved) = ctx.input(|i| {
+            let moves = |e: &egui::Event| matches!(e, egui::Event::PointerMoved(_) | egui::Event::MouseWheel { .. });
+            (i.pointer.hover_pos(), i.events.iter().any(moves))
+        });
+        self.pointing |= moved;
+        let (mut on_gutter, mut pointed) = (None, None);
+        if let (Some(Over::Text(placed)), Some(pos), None) = (over, pos, &self.drag) {
+            if let Some(OnGrid { shown, .. }) = self.shown.get(&placed.view) {
+                let (row, col) = self.cell_at(placed, pos);
+                on_gutter = (col < shown.gutter).then_some(placed.view);
+                pointed = shown.rows.get(row).filter(|_| self.pointing).map(|(line, _)| (placed.view, *line));
+            }
+        }
+        if (on_gutter, pointed) != (self.on_gutter, self.pointed) {
+            (self.on_gutter, self.pointed) = (on_gutter, pointed);
+            ctx.request_repaint();
+        }
     }
 
     fn follow_mouse(&mut self, ctx: &egui::Context, over: Option<&Over>) {
@@ -231,6 +281,7 @@ impl Window {
             }
             (Some(Drag::Header { moving: true, .. } | Drag::Tab { moving: true, .. }), _) => CursorIcon::Grabbing,
             (Some(Drag::Text { .. }), _) => CursorIcon::Text,
+            (None, over) if self.fold_at(over, pos).is_some() => CursorIcon::PointingHand,
             (None, Some(Over::Text(_))) if !self.scrollbars.dragging() => CursorIcon::Text,
             (None, Some(Over::Button(_))) => CursorIcon::PointingHand,
             _ => return,
@@ -247,6 +298,9 @@ impl Window {
                 if taken {
                     self.drag = Some(Drag::Bar);
                     self.scroll_bar_to(moved);
+                } else if let Some((view, line)) = self.fold_at(Some(over), pos) {
+                    self.send(Command::FocusView(view));
+                    self.send(Command::ToggleFold { view, line });
                 } else if let Some(at) = self.pos_in(placed.view, pos) {
                     self.send(Command::Pointer { view: placed.view, pos: at, press: if shift { Press::Extend } else { Press::Down(times) } });
                     self.drag = Some(Drag::Text { view: placed.view, last: at });

@@ -146,6 +146,11 @@ pub struct Typing {
     pub in_block: bool,
     /// For `3o`: the count, and the indentation each line gets.
     pub opened: Option<(usize, String)>,
+    /// For `o` on a line that others are hidden under: the place whose indentation counts.
+    pub indent_like: Option<usize>,
+    /// Whether the last change was an operator on lines with hidden ones among them, and how
+    /// many of them showed: `.` counts those that show again.
+    pub over_folds: Option<(char, usize)>,
 }
 
 impl Typing {
@@ -155,6 +160,11 @@ impl Typing {
 
     pub fn is_pending(&self) -> bool {
         self.prefix.is_some() || self.count.is_some() || self.first_count.is_some() || self.register.is_some() || self.inserting_register
+    }
+
+    /// An operator that waits for a motion, and how many times that is to be done.
+    pub fn lines_operator(&self) -> Option<(char, usize)> {
+        self.operator.map(|(c, count)| (c, count.max(1).saturating_mul(self.motion_count.max(1))))
     }
 
     fn take_count(&mut self) -> Option<usize> {
@@ -184,6 +194,9 @@ impl Typing {
 impl Core {
     /// A key was typed.
     pub fn key(&mut self, key: Key) {
+        if matches!(key, Key::Named(_)) {
+            return;
+        }
         if let Some((_, keys)) = &mut self.keys.recording {
             keys.push(key.clone());
         }
@@ -281,6 +294,8 @@ impl Core {
                 self.view_mut().cursor = on;
             }
         }
+        self.keys.indent_like = None;
+        self.uncover();
         if let Some(from) = self.keys.jump.take() {
             let to = self.place();
             if did == Did::Done && (from.file, from.pos) != (to.file, to.pos) {
@@ -313,9 +328,14 @@ impl Core {
         if let Some(prefix) = self.keys.prefix.take() {
             return self.second_key(prefix, key);
         }
-        if self.view().state.binding_context() == BindingContext::OperatorPending && self.too_far(&key) {
-            self.feed(Key::Esc);
-            return Did::Failed;
+        if self.view().state.binding_context() == BindingContext::OperatorPending {
+            if let Some(did) = self.operate_on_folds(&key) {
+                return did;
+            }
+            if self.too_far(&key) {
+                self.feed(Key::Esc);
+                return Did::Failed;
+            }
         }
         self.keys.object = matches!(self.view().state.target_prefix(), Some('i' | 'a'));
         let state = &self.view().state;
@@ -447,6 +467,10 @@ impl Core {
             self.view_mut().want = None;
         }
         self.keys.column = self.column();
+        let takes = |c: char| "dDxXcCsSyY<>JuU~rpP:".contains(c);
+        if visual && (matches!(key, Key::Char(c) if takes(c)) || matches!(key, Key::Delete | Key::Backspace | Key::Text(_))) {
+            self.select_hidden();
+        }
         let prefix = match key {
             Key::Char(c @ '0'..='9') if c != '0' || self.keys.count.is_some() => {
                 let digit = c as usize - '0' as usize;
@@ -497,7 +521,9 @@ impl Core {
             Key::Char('j' | 'k') | Key::Down | Key::Up => {
                 let (line, last) = (self.pos().line as usize, self.file().text.last_line());
                 let up = matches!(key, Key::Char('k') | Key::Up);
-                let count = self.keys.take_count().unwrap_or(1).min(if up { line } else { last - line });
+                let count = self.keys.take_count().unwrap_or(1);
+                let to = self.view().closed.away(line, count, up, last);
+                let count = to.abs_diff(line);
                 if count == 0 {
                     return Did::Failed;
                 }
@@ -509,7 +535,7 @@ impl Core {
                     self.view_mut().want = to_ends.then_some((f32::MAX, self.view().cursor));
                     return did;
                 }
-                return self.go_to_line(Some(if up { line - count } else { line + count }));
+                return self.go_to_line(Some(to));
             }
             Key::Char('X' | 'Y' | 'R' | 'S') if visual => return self.whole_lines_of_selection(key),
             Key::Char('D' | 'C') if visual && !self.in_block() => return self.whole_lines_of_selection(key),
@@ -581,8 +607,11 @@ impl Core {
             Key::Char('U') if !visual => return Did::Failed,
             Key::Char('G') => {
                 self.keys.jump = Some(self.place());
+                let last = self.keys.count.is_none() && self.view().state.mode() != Mode::Visual;
                 let did = self.feed_counted(key);
                 let line = self.pos().line as usize;
+                // (To see the last line itself, its number says so.)
+                let line = if last { self.view().closed.first(line) } else { line };
                 return if did == Did::Done { self.go_to_line(Some(line)) } else { did };
             }
             Key::Char('%') if self.keys.count.is_some() => {
@@ -593,6 +622,12 @@ impl Core {
             Key::Char('%' | '(' | ')' | '{' | '}' | '/' | '?' | 'n' | 'N' | '\'' | '`') => {
                 self.keys.jump = Some(self.place());
                 return self.feed_counted(key);
+            }
+            Key::Char('.') if self.keys.over_folds.is_some() && !visual => {
+                let Some((operator, count)) = self.keys.over_folds else { return Did::Failed };
+                self.keys.register = self.keys.register.or(self.keys.changed_with);
+                let count = self.keys.take_count().unwrap_or(count);
+                return self.operate_from_here(operator, count);
             }
             Key::Char('.') => {
                 self.keys.repeating = true;
@@ -605,6 +640,16 @@ impl Core {
                 return self.feed_counted(key);
             }
             Key::Char('p' | 'P') if !self.load_register() => return Did::Failed,
+            Key::Char(c @ ('Y' | 'S')) if !visual && !self.view().closed.is_empty() => {
+                let count = self.keys.take_count().unwrap_or(1);
+                return self.operate_from_here(if c == 'Y' { 'y' } else { 'c' }, count);
+            }
+            Key::Char('o' | 'p') if !visual => {
+                if key == Key::Char('o') || self.session.registers().get('"').is_some_and(|r| r.shape() == Shape::Line) {
+                    self.go_to_hidden_end();
+                }
+                return self.feed_counted(key);
+            }
             _ => return self.feed_counted(key),
         };
         self.keys.prefix = Some(prefix);
@@ -646,7 +691,8 @@ impl Core {
             Prefix::Play => self.play(c),
             Prefix::Z => {
                 if !matches!(c, 'z' | 't' | 'b') {
-                    return Did::Failed;
+                    let count = self.keys.take_count().unwrap_or(1);
+                    return self.fold_key(c, count).unwrap_or(Did::Failed);
                 }
                 if let Some(line) = self.keys.take_count() {
                     self.go_to_line(Some(line - 1));
@@ -675,6 +721,9 @@ impl Core {
         let visual = self.view().state.mode().is_visual();
         if !matches!(c, 'j' | 'k') {
             self.view_mut().x = None;
+        }
+        if visual && matches!(c, 'u' | 'U' | '~' | 'J') {
+            self.select_hidden();
         }
         match c {
             'g' => {
@@ -1230,7 +1279,8 @@ impl Core {
     fn insert_line_away(&mut self, key: Key) -> Did {
         let text = &self.file().text;
         let line = self.pos().line as usize;
-        let to = if key == Key::Up { line.checked_sub(1) } else { Some(line + 1).filter(|l| *l < text.lines()) };
+        let closed = &self.view().closed;
+        let to = if key == Key::Up { closed.before(line) } else { closed.after(line, text.last_line()) };
         let Some(to) = to else { return Did::Done };
         let room = self.endless();
         let x = self.column();

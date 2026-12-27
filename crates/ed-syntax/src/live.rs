@@ -4,13 +4,13 @@ use std::ops::Range;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use ed_proto::{Edit, Pos};
+use ed_proto::{Edit, Fold, Pos};
 use ropey::Rope;
 use tree_sitter::{InputEdit, Point, Tree};
 
 use crate::grammar::Grammar;
 use crate::spans::{Inner, Reading};
-use crate::{Languages, Span};
+use crate::{folds, Languages, Span};
 
 /// How far into a line there are colors. (In one with all of a program, that is all its text.)
 const FAR: usize = 20_000;
@@ -24,6 +24,8 @@ pub struct Live {
     tree: Option<Tree>,
     /// It was edited since.
     stale: bool,
+    /// It was read since `folds` told what is in it.
+    unfolded: bool,
     /// The languages in it that were on the screen last.
     inner: Vec<Inner>,
 }
@@ -35,7 +37,7 @@ fn point(pos: Pos) -> Point {
 impl Live {
     /// Nothing is read before it is asked for. The language may have no grammar (yet).
     pub fn new(languages: Arc<Languages>, language: &str, text: Rope) -> Live {
-        Live { languages, language: language.to_owned(), grammar: None, text, tree: None, stale: false, inner: Vec::new() }
+        Live { languages, language: language.to_owned(), grammar: None, text, tree: None, stale: false, unfolded: false, inner: Vec::new() }
     }
 
     /// The text was changed by `edits` and is `text` now.
@@ -83,7 +85,7 @@ impl Live {
                 self.inner = reading.old;
                 return None;
             };
-            (self.tree, self.stale) = (Some(tree), false);
+            (self.tree, self.stale, self.unfolded) = (Some(tree), false, true);
         }
         let tree = self.tree.as_ref().expect("it was just read");
         let mut out = Vec::new();
@@ -109,6 +111,15 @@ impl Live {
         }
         self.inner = reading.inner;
         Some(out)
+    }
+
+    /// What can be folded in all of the text, if `colors` has read it (again) since the last
+    /// time.
+    pub fn folds(&mut self, stop: &AtomicBool) -> Option<Vec<Fold>> {
+        let tree = self.tree.as_ref().filter(|_| self.unfolded && !self.stale)?;
+        let folds = folds::folds(tree, &self.text, stop)?;
+        self.unfolded = false;
+        Some(folds)
     }
 
     fn start(&self, line: usize) -> usize {

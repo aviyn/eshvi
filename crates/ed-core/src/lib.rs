@@ -12,6 +12,7 @@ mod cells;
 mod commands;
 mod ex;
 mod file;
+mod folds;
 mod keys;
 mod line;
 mod marks;
@@ -321,12 +322,14 @@ impl Core {
         self.views.get(&view).map_or((0, 0), |v| (v.skip, v.left))
     }
 
-    /// How many lines of `view` show, and one that shows in part.
-    pub fn shown(&self, view: ViewId) -> usize {
-        let Some(v) = self.views.get(&view) else { return 0 };
+    /// The lines of `view` that show, with one that shows in part. Where lines are hidden, there
+    /// is more than one range.
+    pub fn shown(&self, view: ViewId) -> Vec<Range<usize>> {
+        let Some(v) = self.views.get(&view) else { return Vec::new() };
         let last = self.get(v.file).map_or(0, |f| f.text.last_line());
-        let bottom = self.bottom(v, v.top.min(last));
-        (bottom + 2).min(last + 1) - v.top.min(last)
+        let top = v.top.min(last);
+        let bottom = self.bottom(v, top);
+        v.runs(top, v.closed.after(bottom, last).unwrap_or(bottom))
     }
 
     pub fn indent_of(&self, file: FileId) -> Indent {
@@ -454,6 +457,7 @@ impl Core {
             if self.place() != from {
                 self.view_mut().jumps.leave(from);
             }
+            self.uncover();
             self.reveal(self.active);
         }
         // The empty file that Eshvi starts with was only there because one has to be.
@@ -554,6 +558,7 @@ impl Core {
             let on = self.on_character(self.view().cursor);
             self.view_mut().cursor = on;
         }
+        self.uncover();
         self.sync();
         self.reveal(self.active);
         Ok(())
@@ -615,19 +620,23 @@ impl Core {
             return;
         }
         self.leave_file();
-        let cursor = self.get(file).map_or(0, |f| f.text.at(f.cursor));
+        let (cursor, closed) = self.get(file).map_or_else(Default::default, |f| (f.text.at(f.cursor), f.closed.clone()));
         let view = self.view_mut();
         view.file = file;
+        view.closed = closed;
         view.cursor = cursor;
         (view.top, view.skip, view.left) = (0, 0, 0);
         view.jumps.shows(file);
+        self.uncover();
         self.center();
     }
 
     /// End what goes on in the active split, and note where its cursor is.
     fn leave_file(&mut self) {
         let pos = self.pos();
-        self.file_mut().cursor = pos;
+        let closed = self.view().closed.clone();
+        let file = self.file_mut();
+        (file.cursor, file.closed) = (pos, closed);
         let view = self.view_mut();
         view.selection = None;
         view.state = view::normal();
@@ -666,6 +675,7 @@ impl Core {
         (view.cursor, view.top, view.rows, view.columns) = (from.cursor, from.top, from.rows, from.columns);
         (view.skip, view.left) = (from.skip, from.left);
         view.jumps = from.jumps.clone();
+        view.closed = from.closed.clone();
         self.views.insert(new, view);
         self.focus(new);
     }
@@ -677,6 +687,7 @@ impl Core {
         }
         self.leave_file();
         self.active = view;
+        self.uncover();
         if self.splits.zoomed() {
             self.splits.zoom(Some(view));
         }

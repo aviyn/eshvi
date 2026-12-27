@@ -16,13 +16,17 @@ impl Core {
         self.layout.rows(&file.text.line(line), self.room(view, file)) as usize
     }
 
+    // A line that others are hidden under counts as itself, and they don't at all: from one line
+    // to the next is `closed.after` and `closed.before`.
+
     /// The line that is about `rows` rows below `line` (above, if `back`): as many whole lines
     /// as fit in those rows, but at least one.
     fn lines_away(&self, line: usize, rows: usize, back: bool) -> usize {
         let last = self.file().text.last_line();
         let (mut at, mut left) = (line, rows);
         loop {
-            let next = if back { at.checked_sub(1) } else { (at < last).then_some(at + 1) };
+            let closed = &self.view().closed;
+            let next = if back { closed.before(at) } else { closed.after(at, last) };
             let Some(next) = next else { return at };
             // (What is passed is the line that leaves the rows.)
             let height = self.rows_of(self.view(), if back { next } else { at });
@@ -42,26 +46,26 @@ impl Core {
         let last = self.get(view.file).map_or(0, |f| f.text.last_line());
         let mut rows = self.rows_of(view, top);
         let mut line = top;
-        while line < last {
-            rows += self.rows_of(view, line + 1);
+        while let Some(next) = view.closed.after(line, last) {
+            rows += self.rows_of(view, next);
             if rows > view.rows as usize {
                 break;
             }
-            line += 1;
+            line = next;
         }
         line
     }
 
     /// The first line to show for `line` to be at the bottom.
     fn top_for_bottom(&self, view: &View, line: usize) -> usize {
-        let mut rows = self.rows_of(view, line);
-        let mut top = line;
-        while top > 0 {
-            rows += self.rows_of(view, top - 1);
+        let mut top = view.closed.first(line);
+        let mut rows = self.rows_of(view, top);
+        while let Some(next) = view.closed.before(top) {
+            rows += self.rows_of(view, next);
             if rows > view.rows as usize {
                 break;
             }
-            top -= 1;
+            top = next;
         }
         top
     }
@@ -71,13 +75,14 @@ impl Core {
     pub(crate) fn reveal(&mut self, id: ViewId) {
         let Some(view) = self.views.get(&id) else { return };
         let Some(file) = self.get(view.file) else { return };
-        let line = file.text.line_of(view.cursor);
-        let top = view.top.min(file.text.last_line());
+        let (closed, last) = (&view.closed, file.text.last_line());
+        let line = closed.first(file.text.line_of(view.cursor));
+        let top = closed.first(view.top.min(last));
         let far = view.rows as usize;
         let top = if line < top {
-            if top - line < far { line } else { self.around(view, line) }
+            if closed.away(top, far - 1, true, last) <= line { line } else { self.around(view, line) }
         // (Rows needn't be counted for what is further than there are rows.)
-        } else if line - top >= 2 * far {
+        } else if closed.away(top, 2 * far - 1, false, last) < line {
             self.around(view, line)
         } else if line > self.bottom(view, top) {
             self.top_for_bottom(view, line)
@@ -123,7 +128,8 @@ impl Core {
     pub(crate) fn widest(&self, id: ViewId) -> u32 {
         let view = &self.views[&id];
         let Some(file) = self.get(view.file) else { return 0 };
-        let lines = view.top..(view.top + view.rows as usize).min(file.text.lines());
+        let last = view.closed.away(view.top, view.rows as usize - 1, false, file.text.last_line());
+        let lines = view.runs(view.closed.first(view.top.min(last)), last).into_iter().flatten();
         let width = |line: usize| {
             let line = file.text.line(line);
             self.layout.x_of(&line, line.len() as u32, file.endless()).1 as u32
@@ -134,12 +140,12 @@ impl Core {
     fn middle(&self, view: &View, line: usize) -> usize {
         let above = (view.rows as usize).saturating_sub(self.rows_of(view, line)) / 2;
         let (mut top, mut rows) = (line, 0);
-        while top > 0 {
-            rows += self.rows_of(view, top - 1);
+        while let Some(next) = view.closed.before(top) {
+            rows += self.rows_of(view, next);
             if rows > above {
                 break;
             }
-            top -= 1;
+            top = next;
         }
         top
     }
@@ -178,7 +184,7 @@ impl Core {
         let rows = view.scroll.unwrap_or(view.rows / 2).clamp(1, view.rows) as usize;
         let text = &self.file().text;
         let line = text.line_of(view.cursor);
-        if line == if back { 0 } else { text.last_line() } {
+        if line == if back { 0 } else { view.closed.first(text.last_line()) } {
             return None;
         }
         let to = self.lines_away(line, rows, back);
@@ -192,7 +198,7 @@ impl Core {
     /// `Ctrl-f` and `Ctrl-b`: all rows but two.
     pub(crate) fn page(&mut self, back: bool, count: usize) -> Option<usize> {
         let view = self.view();
-        let last = self.file().text.last_line();
+        let last = view.closed.first(self.file().text.last_line());
         let line = self.file().text.line_of(view.cursor);
         let rows = view.rows.saturating_sub(2).max(1) as usize;
         let mut top = view.top;
@@ -212,13 +218,14 @@ impl Core {
         let view = self.view();
         let (top, bottom) = (view.top, self.bottom(view, view.top));
         match sign {
-            'H' => (top + count - 1).min(bottom),
-            'L' => (bottom + 1).saturating_sub(count).max(top),
+            'H' => view.closed.away(top, count - 1, false, bottom),
+            'L' => view.closed.away(bottom, count - 1, true, bottom).max(top),
             _ => {
                 // The line in the middle of the rows that have text.
-                let rows: usize = (top..=bottom).map(|l| self.rows_of(view, l)).sum();
+                let mut lines = view.runs(top, bottom).into_iter().flatten();
+                let rows: usize = lines.clone().map(|l| self.rows_of(view, l)).sum();
                 let mut left = rows.div_ceil(2);
-                (top..bottom).find(|l| {
+                lines.find(|l| {
                     let height = self.rows_of(view, *l);
                     let there = height >= left;
                     left = left.saturating_sub(height);
@@ -240,14 +247,12 @@ impl Core {
             if back && row > 0 {
                 row -= 1;
             } else if back {
-                line = line.checked_sub(1)?;
+                line = view.closed.before(line)?;
                 row = self.rows_of(view, line) as u32 - 1;
             } else if row + 1 < self.rows_of(view, line) as u32 {
                 row += 1;
-            } else if line < file.text.last_line() {
-                (line, row) = (line + 1, 0);
             } else {
-                return None;
+                (line, row) = (view.closed.after(line, file.text.last_line())?, 0);
             }
         }
         let at = file.text.start(line) + self.layout.byte_at(&file.text.line(line), row, x, room) as usize;

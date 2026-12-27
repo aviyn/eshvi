@@ -205,6 +205,40 @@ fn keys_from_init_lua() {
 }
 
 #[test]
+fn hidden_lines_are_not_in_a_frame() {
+    let folder = Folder::new();
+    // (What isn't indented is only known from the grammar.)
+    let one = |n: usize| format!("fn f{n}() {{\nlet s = {n};\nlet t = s;\n}}\n\n");
+    folder.file("a.rs", &(0..200).map(one).collect::<String>());
+    let mut app = App::new(&folder);
+    app.open(Path::new("a.rs"));
+    let view = app.view().view;
+    app.send(Command::ViewSize { view, rows: 4, columns: 40 });
+    app.until("the folds", |a| a.view().lines[0].fold == Some(Folding::Open));
+    assert_eq!(app.view().lines[1].fold, None);
+    app.send(Command::Do(Do::FoldAll));
+    let numbers = |app: &App| app.view().lines.iter().map(|l| l.number).collect::<Vec<_>>();
+    assert_eq!(numbers(&app), [0, 4, 5, 9, 10]);
+    assert_eq!(app.view().lines[2].fold, Some(Folding::Closed("}".into())));
+    app.colored(10, "fn", "keyword");
+    // Marks are on their lines, also after hidden ones.
+    app.keys("/f[12]<CR>Vj");
+    let named = |app: &App, name: &str| app.view().lines.iter().filter(|l| l.spans.iter().any(|s| &*s.name == name)).map(|l| l.number).collect::<Vec<_>>();
+    assert_eq!((named(&app, "search.match"), named(&app, "selection")), (vec![5, 10], vec![5, 9]));
+    // Typed before the grammar has read the last of it: the folds go along.
+    app.keys("<Esc>ggO// x<CR>// y<CR>// z<Esc>");
+    assert_eq!(numbers(&app), [0, 1, 2, 3, 7]);
+    app.until("the comment can be folded", |a| a.view().lines[0].fold == Some(Folding::Open));
+    app.send(Command::ToggleFold { view, line: 0 });
+    assert_eq!(numbers(&app), [0, 3, 7, 8, 12]);
+    app.send(Command::ToggleFold { view, line: 3 });
+    assert_eq!(numbers(&app), [0, 3, 4, 5, 6]);
+    app.send(Command::ToggleFold { view, line: 0 });
+    app.send(Command::Do(Do::UnfoldAll));
+    assert_eq!(numbers(&app), [0, 1, 2, 3, 4]);
+}
+
+#[test]
 fn a_frame_has_what_is_on_the_screen() {
     let folder = Folder::new();
     folder.file("a", &(0..100).map(|n| format!("line {n} is one\n")).collect::<String>());

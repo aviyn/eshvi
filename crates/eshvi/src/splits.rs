@@ -59,8 +59,8 @@ pub fn place(frame: &Frame, room: Rect, header: f32, cell: Vec2) -> Splits {
     let inside = |share: f32| (0.001..0.999).contains(&share);
     let placed = frame.views.iter().map(|v| {
         let Area { x: left, y: top, width, height } = v.area;
-        // Half of a line's column is on each side of it.
-        let left = x(left) + if inside(left) { (cell.x / 2.0).ceil() } else { 0.0 };
+        // (The gutter goes up to the line at its left; the text at the other side doesn't.)
+        let left = x(left);
         let right = x(v.area.x + width) - if inside(v.area.x + width) { (cell.x / 2.0).floor() } else { 0.0 };
         let (top, bottom) = (y(top), y(top + height));
         let middle = (top + header).min(bottom);
@@ -139,6 +139,7 @@ mod tests {
             relative_number: false,
             cursors: vec![],
             lines: vec![],
+            scopes: vec![],
             within: vec![],
         });
         Frame { views: views.collect(), dividers, active: ViewId(1), mode: Mode::Normal, zoomed: false, recording: None }
@@ -156,8 +157,8 @@ mod tests {
         let s = three();
         let rect = |x0, y0, x1, y1| Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
         assert_eq!(s.placed[0], Placed { view: ViewId(1), header: rect(100.0, 10.0, 496.0, 30.0), text: rect(100.0, 30.0, 496.0, 410.0) });
-        assert_eq!(s.placed[1].all(), rect(504.0, 10.0, 900.0, 210.0));
-        assert_eq!(s.placed[2].header, rect(504.0, 210.0, 900.0, 230.0));
+        assert_eq!(s.placed[1].all(), rect(500.0, 10.0, 900.0, 210.0));
+        assert_eq!(s.placed[2].header, rect(500.0, 210.0, 900.0, 230.0));
         assert_eq!(s.placed[0].cells(Vec2::new(8.0, 16.0)), (49, 23));
         assert_eq!((s.lines[0].from, s.lines[0].to), (Pos2::new(500.0, 10.0), Pos2::new(500.0, 410.0)));
         assert_eq!(s.lines[1].grab, rect(500.0, 207.0, 900.0, 213.0));
@@ -178,7 +179,7 @@ mod tests {
         assert_eq!(place(890.0, 120.0), Some((ViewId(2), Place::Beside(Side::Right))));
         assert_eq!(place(700.0, 215.0), Some((ViewId(3), Place::Beside(Side::Up))));
         assert_eq!(place(700.0, 400.0), Some((ViewId(3), Place::Beside(Side::Down))));
-        assert_eq!(drop(700.0, 400.0).unwrap().2, Rect::from_min_max(Pos2::new(504.0, 310.0), Pos2::new(900.0, 410.0)));
+        assert_eq!(drop(700.0, 400.0).unwrap().2, Rect::from_min_max(Pos2::new(500.0, 310.0), Pos2::new(900.0, 410.0)));
         assert_eq!(place(10.0, 10.0), None);
     }
 

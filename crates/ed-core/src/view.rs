@@ -3,6 +3,7 @@
 use ed_proto::FileId;
 use vimlet::{Capabilities, EditingState, Mode};
 
+use crate::folds::Closed;
 use crate::marks::Jumps;
 use crate::options::Look;
 
@@ -13,6 +14,7 @@ pub struct View {
     pub selection: Option<vimlet::Selection>,
     /// The mode, and the command being typed.
     pub state: EditingState,
+    pub closed: Closed,
     /// The first line that is shown.
     pub top: usize,
     /// How many of that line's rows are above the first that is shown. Only a line that is
@@ -42,6 +44,7 @@ impl View {
             cursor: 0,
             selection: None,
             state: normal(),
+            closed: Closed::default(),
             top: 0,
             skip: 0,
             left: 0,

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use crate::{Area, Completion, Cursor, Divider, FileId, Mode, Picker, PickerItem, Popup, Pos, Problems, Progress, Server, Severity, Side, Signatures, ViewId};
+use crate::{Area, Completion, Cursor, Divider, FileId, Mode, Picker, PickerItem, Popup, Pos, Problems, Progress, Scope, Server, Severity, Side, Signatures, ViewId};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -24,6 +24,8 @@ pub enum Command {
     Scroll { view: ViewId, lines: i32, columns: i32 },
     /// Show this line at the top.
     ScrollTo { view: ViewId, line: u32 },
+    /// Hide the lines that belong to this one, or show them again.
+    ToggleFold { view: ViewId, line: u32 },
     /// How many rows of how many columns a split has for text.
     ViewSize { view: ViewId, rows: u32, columns: u32 },
     /// Open a file: in the active split, or beside the given one. A path that isn't absolute
@@ -81,6 +83,11 @@ pub enum Do {
     PreviousTab,
     SplitRight,
     SplitDown,
+    /// Hide the lines around the cursor under the first of them, or show those under its line.
+    Fold,
+    Unfold,
+    FoldAll,
+    UnfoldAll,
     Definition,
     References,
     NextProblem,
@@ -225,8 +232,10 @@ pub struct ViewFrame {
     pub relative_number: bool,
     /// The main one first. (There is one, for now.)
     pub cursors: Vec<Cursor>,
-    /// Those that are on the screen, from `top_line` on.
+    /// Those that are on the screen, from `top_line` on, without the ones that are hidden.
     pub lines: Vec<StyledLine>,
+    /// The blocks that those are in, by their first lines (which can be above `top_line`).
+    pub scopes: Vec<Scope>,
     /// The names of the code around the cursor, such as a class and its function.
     pub within: Vec<String>,
 }
@@ -242,6 +251,16 @@ pub struct StyledLine {
     pub problem: Option<Severity>,
     /// How it is different from what git has.
     pub change: Option<Change>,
+    /// `None`: no lines belong to it.
+    pub fold: Option<Folding>,
+}
+
+/// Whether the lines that belong to one are hidden.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Folding {
+    Open,
+    /// With the end of the block that they are (`}`), if that is hidden too.
+    Closed(Arc<str>),
 }
 
 /// What was done to a line since it was last staged (`git add`) or committed.

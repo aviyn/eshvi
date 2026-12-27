@@ -75,6 +75,9 @@ pub struct LayerStyle {
     /// The color a float covers, for its border cells outside the frame:
     /// the editor's background, dimmed by any backdrop below.
     pub under: Option<Color32>,
+    /// A background for the layer's left edge, this wide (points), down to the end of what is
+    /// drawn in, below the last row too: what is beside a file's text.
+    pub edge: Option<(f32, Color32)>,
 }
 
 impl LayerStyle {
@@ -85,6 +88,7 @@ impl LayerStyle {
         float: false,
         rule_extend: (0.0, 0.0),
         under: None,
+        edge: None,
     };
 }
 
@@ -410,7 +414,18 @@ pub enum DecoKind {
     /// `▎`, a sign beside a changed line: drawn over the row's whole height, so that rows under
     /// each other have one bar. (Fonts leave gaps.)
     Bar,
+    /// `CHEVRONS`: whether what belongs to the row is open, as in the explorer.
+    Chevron(bool),
+    /// `GUIDE`: a thin line at the cell's left edge, over the row's whole height.
+    Guide,
 }
+
+/// Characters that are drawn as the explorer's arrows: of something closed, and open. (No font
+/// has these.)
+pub const CHEVRONS: [&str; 2] = ["\u{10e5c0}", "\u{10e5c1}"];
+
+/// A blank with a line beside it, which goes on in the rows above and below: the edge of a block.
+pub const GUIDE: &str = "\u{10e5c2}";
 
 /// A row's `●` is drawn (`DecoKind::Dot`); this holds its place.
 const DOT_PLACEHOLDER: &str = "\u{2007}";
@@ -644,6 +659,20 @@ impl EguiGridRenderer {
 
             if cell.text == "▎" {
                 decos.push(Deco { kind: DecoKind::Bar, x0, x1: x0 + cw / 4.0, color: rgb(colors.fg) });
+                flush_run(&mut run, &mut jobs);
+                col += width;
+                continue;
+            }
+
+            if let Some(open) = CHEVRONS.iter().position(|c| cell.text == *c) {
+                decos.push(Deco { kind: DecoKind::Chevron(open == 1), x0, x1, color: rgb(colors.fg) });
+                flush_run(&mut run, &mut jobs);
+                col += width;
+                continue;
+            }
+
+            if cell.text == GUIDE {
+                decos.push(Deco { kind: DecoKind::Guide, x0, x1, color: rgb(colors.fg) });
                 flush_run(&mut run, &mut jobs);
                 col += width;
                 continue;
@@ -892,6 +921,13 @@ pub fn paint_decos_at(painter: &Painter, top_left: Pos2, h: f32, decos: &[Deco])
             }
             DecoKind::Bar => {
                 painter.rect_filled(Rect::from_min_max(Pos2::new(x0, top_left.y), Pos2::new(x1, top_left.y + h)), 0.0, d.color);
+            }
+            DecoKind::Chevron(open) => {
+                crate::explorer_view::paint_chevron(painter, Pos2::new((x0 + x1) / 2.0, top_left.y + h / 2.0), open, d.color);
+            }
+            DecoKind::Guide => {
+                let x0 = egui::emath::GuiRounding::round_to_pixels(x0, painter.pixels_per_point());
+                painter.rect_filled(Rect::from_min_max(Pos2::new(x0, top_left.y), Pos2::new(x0 + 1.0, top_left.y + h)), 0.0, d.color);
             }
             DecoKind::Underline => {
                 painter.hline(x0..=x1, underline_y, stroke);
@@ -1224,6 +1260,10 @@ impl EguiGridRenderer {
             painter.add(shadow.as_shape(frame_rect, radius));
         }
         painter.rect_filled(frame_rect, radius, base);
+        if let Some((width, color)) = style.edge {
+            let end = Pos2::new(frame_rect.min.x + width, painter.clip_rect().max.y);
+            painter.rect_filled(Rect::from_min_max(frame_rect.min, end), 0.0, color);
+        }
         let outer = painter;
         let painter = painter.with_clip_rect(frame_rect.intersect(painter.clip_rect()));
         let painter = &painter;
@@ -1403,7 +1443,7 @@ impl EguiGridRenderer {
         match shape {
             CursorShape::Block => {
                 painter.rect_filled(full, 0.0, bg);
-                if !cell.text.trim().is_empty() {
+                if !cell.text.trim().is_empty() && cell.text != GUIDE {
                     let fmt = if proportional {
                         TextFormat { font_id: self.fonts.sidebar_font_id(cell_attr.bold), color: fg, ..Default::default() }
                     } else {

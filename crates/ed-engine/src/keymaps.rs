@@ -125,6 +125,8 @@ mod tests {
         assert_eq!(typed(&mut m, "jjk", Mode::Insert), keys("j<Esc>"));
         assert_eq!(typed(&mut m, "jk", Mode::Insert), [Key::Esc]);
         assert_eq!(typed(&mut m, "<Space>ff", Mode::Line), keys(" ff"));
+        m.set(vec![Keymap { modes: "n".into(), keys: "<A-j>".into(), to: "ddp".into() }]);
+        assert_eq!(typed(&mut m, "<M-j>", Mode::Normal), keys("ddp"));
     }
 
     #[test]
