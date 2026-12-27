@@ -2566,7 +2566,7 @@ mod tests {
 
     use crate::popup::PopupTheme;
     use crate::scm_view::pane_body;
-    use crate::style::tests::themes;
+    use crate::style::testing::themes;
     use egui_kittest::kittest::Queryable;
     use egui_kittest::Harness;
     use nvim_bridge::gui::{TreeNode, TreeSet};

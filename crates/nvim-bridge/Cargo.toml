@@ -6,7 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
-grid.workspace = true
+grid = { workspace = true, features = ["nvim"] }
 anyhow.workspace = true
 log.workspace = true
 tokio.workspace = true

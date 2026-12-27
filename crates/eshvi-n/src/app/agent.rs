@@ -281,7 +281,7 @@ mod tests {
     fn the_strip() {
         use egui_kittest::Harness;
         let mut results = egui_kittest::SnapshotResults::new();
-        for (theme, chrome, _) in crate::style::tests::themes() {
+        for (theme, chrome, _) in crate::style::testing::themes() {
             for (name, width, count, focused, resume, changes) in [
                 ("focused", 560.0, 4, true, true, Some(chip())),
                 ("unfocused", 560.0, 4, false, true, Some(chip())),
@@ -309,7 +309,7 @@ mod tests {
     fn the_strip_maximized() {
         use egui_kittest::Harness;
         let mut results = egui_kittest::SnapshotResults::new();
-        for (theme, chrome, _) in crate::style::tests::themes() {
+        for (theme, chrome, _) in crate::style::testing::themes() {
             let mut harness = Harness::builder().with_size(Vec2::new(560.0, 28.0)).with_pixels_per_point(2.0).with_render_cursor(false).wgpu().build_ui(move |ui| {
                 let screen = ui.ctx().content_rect();
                 ui.painter().rect_filled(screen, 0.0, chrome.bg);
@@ -329,7 +329,7 @@ mod tests {
     fn the_strip_shows_running_waiting_idle_and_unseen() {
         use egui_kittest::Harness;
         let mut results = egui_kittest::SnapshotResults::new();
-        for (theme, chrome, _) in crate::style::tests::themes() {
+        for (theme, chrome, _) in crate::style::testing::themes() {
             for (name, current) in [("waiting_current", 2), ("running_current", 1)] {
                 let mut harness = Harness::builder().with_size(Vec2::new(560.0, 28.0)).with_pixels_per_point(2.0).with_render_cursor(false).wgpu().build_ui(move |ui| {
                     let screen = ui.ctx().content_rect();
@@ -364,7 +364,7 @@ mod tests {
     #[test]
     fn the_strip_reports_its_buttons_in_the_order_a_press_looks_for_them() {
         use egui_kittest::Harness;
-        let chrome = crate::style::tests::themes()[0].1;
+        let chrome = crate::style::testing::themes()[0].1;
         let buttons_at = |width: f32, resume: bool, changes: bool| {
             let out = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             let sink = out.clone();

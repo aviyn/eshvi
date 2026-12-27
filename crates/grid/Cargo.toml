@@ -6,3 +6,9 @@ license.workspace = true
 publish = false
 
 [dependencies]
+
+[features]
+# (On by default for `cargo test -p grid`; the workspace turns it off.)
+default = ["nvim"]
+# Neovim's redraw events. Only nvim-bridge turns it on.
+nvim = []

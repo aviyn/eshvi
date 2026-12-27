@@ -272,7 +272,7 @@ impl PopupMenuView {
                                 // the menu column's room.
                                 let room = rect.max.x - pad - x - if item.menu.is_empty() { 0.0 } else { menu_w.min((rect.max.x - x) * 0.35) };
                                 let mono_width = |t: &str| p.layout_no_wrap(t.to_owned(), mono.clone(), fg).size().x;
-                                let (shown, _) = crate::picker::truncate_to_width(&item.word, room, &mono_width);
+                                let (shown, _) = crate::popup::truncate_to_width(&item.word, room, &mono_width);
                                 let word = p.text(Pos2::new(x, cy), Align2::LEFT_CENTER, shown, mono.clone(), fg);
                                 if !item.menu.is_empty() {
                                     let dim = if selected { theme.sel_fg.gamma_multiply(0.7) } else { theme.dim_fg };
@@ -282,7 +282,7 @@ impl PopupMenuView {
                                     // the menu's edge.
                                     let room = rect.max.x - pad - (word.max.x + pad);
                                     let width_of = |t: &str| p.layout_no_wrap(t.to_owned(), small.clone(), dim).size().x;
-                                    let (menu, _) = crate::picker::truncate_to_width(&item.menu, room, &width_of);
+                                    let (menu, _) = crate::popup::truncate_to_width(&item.menu, room, &width_of);
                                     p.text(Pos2::new(rect.max.x - pad, cy), Align2::RIGHT_CENTER, menu, small.clone(), dim);
                                 }
                                 if selected && selection_changed {

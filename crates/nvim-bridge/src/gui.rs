@@ -33,13 +33,7 @@ impl SignatureHelp {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Severity {
-    Error,
-    Warning,
-    Info,
-    Hint,
-}
+pub use grid::Severity;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Diagnostic {

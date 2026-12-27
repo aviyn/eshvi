@@ -2,7 +2,7 @@ use super::*;
 use crate::git::{graph, Branch};
 use crate::popup::PopupTheme;
 use crate::side_bar::{self, SideView};
-use crate::style::tests::themes;
+use crate::style::testing::themes;
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
 

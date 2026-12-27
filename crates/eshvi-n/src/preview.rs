@@ -1694,7 +1694,7 @@ mod tests {
     /// cells wrap and the row grows.
     #[test]
     fn a_table_wraps_in_its_room() {
-        use crate::style::tests::themes;
+        use crate::style::testing::themes;
         let md = "| Option | Meaning | Default |\n|---|---|--:|\n| `scrollbar` | Whether a window has a scroll bar: shown while it scrolls and on approach, always, or never | auto |\n| **tabs** | The tab pages' look, see https://example.com/a/very/long/link/that/has/no/spaces/at/all/and/must/break and [the notes](NOTES.md) | wide |\n";
         let Body::Table { align, rows, .. } = blocks(md).remove(0).body else { panic!() };
         let mut results = egui_kittest::SnapshotResults::new();

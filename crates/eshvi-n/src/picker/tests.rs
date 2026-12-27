@@ -7,7 +7,7 @@ use nvim_bridge::gui::{PickerChoice, PickerItem, PickerOpen};
 use super::rank::*;
 use super::*;
 use crate::fonts::{self, FontSpec};
-use crate::style::tests::themes;
+use crate::style::testing::themes;
 
 mod phase2;
 mod phase3;

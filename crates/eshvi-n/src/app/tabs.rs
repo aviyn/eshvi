@@ -753,7 +753,7 @@ mod tests {
         use crate::style;
         use egui_kittest::Harness;
         let mut results = egui_kittest::SnapshotResults::new();
-        for (theme, chrome, _) in crate::style::tests::themes() {
+        for (theme, chrome, _) in crate::style::testing::themes() {
             for (name, focused, hover) in [("focused", true, None), ("unfocused", false, None), ("hover", true, Some(Pos2::new(120.0, 14.0)))] {
                 let mut harness = Harness::builder().with_size(Vec2::new(520.0, 28.0)).with_pixels_per_point(2.0).with_render_cursor(false).wgpu().build_ui(move |ui| {
                     let screen = ui.ctx().content_rect();

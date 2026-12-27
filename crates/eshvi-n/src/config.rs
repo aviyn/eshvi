@@ -142,6 +142,8 @@ use std::path::PathBuf;
 
 use egui::Color32;
 use serde::Deserialize;
+use ui::cmdline::CmdlinePosition;
+use ui::popup::ColorOverrides;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -171,15 +173,6 @@ pub struct Config {
     pub cmdline: CmdlineConfig,
     pub neovim: NeovimConfig,
     pub colors: ColorConfig,
-}
-
-/// Where the command line (`:`, `/`, `?`, `input()`) is drawn.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CmdlinePosition {
-    #[default]
-    Bottom,
-    Top,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -704,16 +697,6 @@ pub fn parse_color(s: &str) -> Option<Color32> {
     }
     let v = u32::from_str_radix(hex, 16).ok()?;
     Some(Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
-}
-
-/// Resolved color overrides.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ColorOverrides {
-    pub popup_bg: Option<Color32>,
-    pub popup_fg: Option<Color32>,
-    pub popup_border: Option<Color32>,
-    pub popup_selection: Option<Color32>,
-    pub accent: Option<Color32>,
 }
 
 impl ColorConfig {

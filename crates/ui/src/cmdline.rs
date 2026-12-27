@@ -6,11 +6,20 @@ use std::sync::Arc;
 use egui::text::{CCursor, LayoutJob, TextFormat};
 use egui::{Galley, Id, Order, Pos2, Rect, Sense, Stroke, Vec2};
 use grid::{Cmdline, Editor, StyledChunk};
+use serde::Deserialize;
 
-use crate::config::CmdlinePosition;
 use crate::fonts::GridFonts;
 use crate::popup::PopupTheme;
 use crate::renderer::{rgb, CellMetrics};
+
+/// Where the command line (`:`, `/`, `?`, `input()`) is drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CmdlinePosition {
+    #[default]
+    Bottom,
+    Top,
+}
 
 /// Where the cmdline text was drawn, so the wildmenu (popupmenu with
 /// grid -1) can be anchored under a given byte column.

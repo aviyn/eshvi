@@ -8,8 +8,17 @@ use std::sync::OnceLock;
 use egui::{Color32, CornerRadius, Margin, Pos2, Rect, Shadow, Stroke, Vec2};
 use grid::Editor;
 
-use crate::config::ColorOverrides;
 use crate::renderer::rgb;
+
+/// Resolved color overrides.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ColorOverrides {
+    pub popup_bg: Option<Color32>,
+    pub popup_fg: Option<Color32>,
+    pub popup_border: Option<Color32>,
+    pub popup_selection: Option<Color32>,
+    pub accent: Option<Color32>,
+}
 
 /// Popup look from the config file; set once at startup.
 #[derive(Clone, Copy, Debug)]
@@ -173,6 +182,31 @@ pub fn thin_scrollbars(ui: &mut egui::Ui, theme: &PopupTheme) {
     v.widgets.inactive.bg_fill = mix(theme.bg, theme.fg, 0.3);
     v.widgets.hovered.bg_fill = mix(theme.bg, theme.fg, 0.42);
     v.widgets.active.bg_fill = mix(theme.bg, theme.fg, 0.55);
+}
+
+/// `text` cut so that it, with a "…", is no wider than `room`: what to
+/// draw, and how many of its characters are kept. Whole when it fits; empty
+/// when not even the "…" does.
+pub fn truncate_to_width(text: &str, room: f32, width_of: &dyn Fn(&str) -> f32) -> (String, usize) {
+    let total = text.chars().count();
+    if width_of(text) <= room {
+        return (text.to_owned(), total);
+    }
+    let cut = |n: usize| format!("{}…", text.chars().take(n).collect::<String>());
+    // The most characters whose cut still fits.
+    let (mut lo, mut hi) = (0, total);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if width_of(&cut(mid)) <= room {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if width_of(&cut(lo)) > room {
+        return (String::new(), 0);
+    }
+    (cut(lo), lo)
 }
 
 /// A box `height` tall for text whose rows end at `rows` (from its top): when the

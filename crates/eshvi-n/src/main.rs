@@ -1,13 +1,15 @@
 // Release builds on Windows are GUI apps: no console window beside them.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+// (Shared with eshvi. Here, so they are `crate::fonts` and so on in the modules below.)
+use ui::{cmdline, fonts, markdown, messages, popup, popupmenu, renderer, scrollbar, style, tty};
+
 mod agent_edits;
 mod agent_status;
 mod app;
 mod bookmarks;
 mod changes;
 mod changes_popup;
-mod cmdline;
 mod config;
 mod debug;
 mod decorations;
@@ -19,12 +21,10 @@ mod file_clipboard;
 mod file_dialog;
 mod focus;
 mod folders;
-mod fonts;
 mod git;
 mod host;
 mod html;
 mod icons;
-mod images;
 mod input;
 mod join;
 mod last_windows;
@@ -32,29 +32,23 @@ mod launch_args;
 mod links;
 mod login_path;
 mod lsp_popups;
-mod markdown;
 mod math;
 mod mermaid;
 mod menu;
-mod messages;
 mod old_folders;
 mod open_windows;
 mod picker;
-mod popup;
-mod popupmenu;
 mod preview;
 mod problems;
 mod quit_confirm;
-mod renderer;
 mod scm_view;
-mod scrollbar;
 mod side_bar;
 mod state_file;
-mod style;
+#[cfg(test)]
+mod style_check;
 mod terminal_view;
 mod trash_can;
 mod tree_view;
-mod tty;
 mod web_images;
 
 fn usage() -> ! {

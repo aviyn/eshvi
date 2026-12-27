@@ -3,7 +3,7 @@
 //! space inside popups, and the buttons every strip shares ("×", "+").
 //! Everything is a shade of the theme's colors (`Chrome`), so it follows
 //! the colorscheme. Draw like things with these, not with numbers of their
-//! own: `tests::chrome_uses_style_tokens` fails on a literal shade, radius
+//! own: eshvi-n's `style_check` fails on a literal shade, radius
 //! or stroke in the chrome's files.
 
 use egui::{Color32, CornerRadius, FontId, Margin, Painter, Pos2, Rect, Shadow, Stroke, Vec2};
@@ -543,5 +543,7 @@ pub fn apply_to_egui(ctx: &egui::Context, theme: &PopupTheme) {
     });
 }
 
+#[doc(hidden)]
+pub mod testing;
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;

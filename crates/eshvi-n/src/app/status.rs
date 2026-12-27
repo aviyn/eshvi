@@ -697,7 +697,7 @@ mod tests {
     #[test]
     fn the_right_items_stay_put_as_the_numbers_change() {
         use egui_kittest::Harness;
-        let chrome = crate::style::tests::themes()[0].1;
+        let chrome = crate::style::testing::themes()[0].1;
         let hits_of = |bar: Bar| {
             let hits = std::rc::Rc::new(std::cell::Cell::new(Hits::default()));
             let out = hits.clone();
@@ -728,7 +728,7 @@ mod tests {
     fn the_bar() {
         use egui_kittest::Harness;
         let mut results = egui_kittest::SnapshotResults::new();
-        for (theme, chrome, _) in crate::style::tests::themes() {
+        for (theme, chrome, _) in crate::style::testing::themes() {
             let cases = [("wide", 760.0, None), ("medium", 450.0, None), ("narrow", 330.0, None), ("tiny", 190.0, None), ("branch_hovered", 760.0, Some(Pos2::new(120.0, 12.0)))];
             for (size, width, hover) in cases {
                 let mut icons = IconTextures::default();
@@ -755,7 +755,7 @@ mod tests {
     #[test]
     fn the_bar_reports_its_click_targets() {
         use egui_kittest::Harness;
-        let chrome = crate::style::tests::themes()[0].1;
+        let chrome = crate::style::testing::themes()[0].1;
         let hits_at = |width: f32, bar: Bar| {
             let hits = std::rc::Rc::new(std::cell::Cell::new(Hits::default()));
             let out = hits.clone();

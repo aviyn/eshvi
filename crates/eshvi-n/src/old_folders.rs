@@ -379,7 +379,8 @@ mod tests {
         lock.try_lock().unwrap();
         assert!(h.run().unwrap_err().contains("is running"));
         assert!(there(&h.at(".local/share/eshvi/nvim")) && !there(&h.at(".local/share/eshvi-n")));
-        drop(lock);
+        // (Not by closing it: a program that another test starts just now has a copy of the open file.)
+        lock.unlock().unwrap();
         h.run().unwrap();
     }
 

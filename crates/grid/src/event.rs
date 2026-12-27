@@ -1,5 +1,6 @@
-use crate::grid::LineCell;
-use crate::hl::{HlAttr, HlId, ModeInfo};
+#[cfg(feature = "nvim")]
+use crate::{grid::LineCell, hl::ModeInfo};
+use crate::hl::{HlAttr, HlId};
 
 /// Value of an `option_set` event.
 #[derive(Clone, Debug, PartialEq)]
@@ -43,6 +44,7 @@ pub struct StyledChunk {
 }
 
 /// A typed `redraw` event. See `:h ui-events`.
+#[cfg(feature = "nvim")]
 #[derive(Clone, Debug, PartialEq)]
 pub enum RedrawEvent {
     // Global

@@ -633,7 +633,7 @@ fn the_neovim_spec_of_a_file_names_its_sides() {
 
 use crate::decorations::DecoColors;
 use crate::scm_view::tests::system_font;
-use crate::style::tests::themes;
+use crate::style::testing::themes;
 use egui::{Color32, FontId, Pos2, Rect, Vec2};
 use egui_kittest::Harness;
 

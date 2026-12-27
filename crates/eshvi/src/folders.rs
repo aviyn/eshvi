@@ -1,0 +1,125 @@
+//! Eshvi's folders, which Eshvi-n had while it was called Eshvi. As long as its things are
+//! still in them, Eshvi writes nothing there and says how to move them.
+
+use std::path::{Path, PathBuf};
+
+pub struct Folders {
+    home: PathBuf,
+    config: PathBuf,
+    data: PathBuf,
+    state: PathBuf,
+}
+
+/// Eshvi-n's things in Eshvi's folders.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InTheWay {
+    /// The folder that has them, as people write it (`~/.config/eshvi`).
+    pub folder: String,
+    /// What moves them; `None`: Eshvi-n isn't installed where it is looked for.
+    pub command: Option<String>,
+}
+
+impl Folders {
+    pub fn from_env() -> Option<Self> {
+        let home = std::env::var_os("HOME").map(PathBuf::from)?;
+        let xdg = |var: &str, default: &str| std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(default)).join("eshvi");
+        Some(Self { config: xdg("XDG_CONFIG_HOME", ".config"), data: xdg("XDG_DATA_HOME", ".local/share"), state: xdg("XDG_STATE_HOME", ".local/state"), home })
+    }
+
+    /// Whether they hold what Eshvi-n left. The same rule as its `--move-old-folders`
+    /// (`eshvi-n/src/old_folders.rs`), so what is found here is what that moves: Neovim's folder,
+    /// or settings with no `init.lua` beside them (Eshvi makes that first).
+    pub fn eshvi_ns(&self) -> Option<InTheWay> {
+        let there = |p: PathBuf| p.symlink_metadata().is_ok();
+        let settings = there(self.config.join("config.toml")) && !there(self.config.join("init.lua"));
+        let folder = if settings { Some(&self.config) } else { [&self.config, &self.data, &self.state].into_iter().find(|d| there(d.join("nvim"))) }?;
+        let installed = [PathBuf::from("/Applications"), self.home.join("Applications")].into_iter().map(|a| a.join("Eshvi-n.app/Contents/MacOS/eshvi-n")).find(|p| p.is_file());
+        Some(InTheWay { folder: self.show(folder), command: installed.map(|p| format!("{} --move-old-folders", quoted(&p))) })
+    }
+
+    fn show(&self, path: &Path) -> String {
+        match path.strip_prefix(&self.home) {
+            Ok(rest) => format!("~/{}", rest.display()),
+            Err(_) => path.display().to_string(),
+        }
+    }
+}
+
+/// For a shell, in quotes when it needs them.
+fn quoted(path: &Path) -> String {
+    let path = path.display().to_string();
+    if path.chars().all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c)) {
+        path
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Home(PathBuf);
+
+    impl Home {
+        fn new(name: &str) -> Self {
+            let home = std::env::temp_dir().join(format!("eshvi-folders-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            Self(home)
+        }
+
+        fn write(&self, path: &str) {
+            let p = self.0.join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "x").unwrap();
+        }
+
+        fn found(&self) -> Option<InTheWay> {
+            let at = |p: &str| self.0.join(p).join("eshvi");
+            Folders { home: self.0.clone(), config: at(".config"), data: at(".local/share"), state: at(".local/state") }.eshvi_ns()
+        }
+    }
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn neovims_folder_is_found_in_any_of_them() {
+        for (file, folder) in [
+            (".config/eshvi/nvim/init.lua", "~/.config/eshvi"),
+            (".local/share/eshvi/nvim/lazy/x", "~/.local/share/eshvi"),
+            (".local/state/eshvi/nvim/shada/x", "~/.local/state/eshvi"),
+            (".config/eshvi/config.toml", "~/.config/eshvi"),
+        ] {
+            let h = Home::new("found");
+            h.write(file);
+            assert_eq!(h.found().map(|f| f.folder).as_deref(), Some(folder), "{file}");
+        }
+    }
+
+    #[test]
+    fn eshvis_own_folders_are_not_in_the_way() {
+        let h = Home::new("own");
+        assert_eq!(h.found(), None);
+        h.write(".config/eshvi/init.lua");
+        h.write(".config/eshvi/config.toml");
+        h.write(".local/state/eshvi/recovery/x");
+        assert_eq!(h.found(), None);
+    }
+
+    #[test]
+    fn the_command_is_that_of_the_installed_eshvi_n() {
+        let h = Home::new("with space");
+        h.write(".config/eshvi/nvim/init.lua");
+        h.write("Applications/Eshvi-n.app/Contents/MacOS/eshvi-n");
+        // (One in /Applications comes first, on a computer that has it.)
+        if !Path::new("/Applications/Eshvi-n.app").exists() {
+            let command = h.found().unwrap().command.unwrap();
+            assert!(command.starts_with('\'') && command.ends_with("/Applications/Eshvi-n.app/Contents/MacOS/eshvi-n' --move-old-folders"), "{command}");
+        }
+    }
+}

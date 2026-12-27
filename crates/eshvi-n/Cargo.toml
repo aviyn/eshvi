@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 grid.workspace = true
+ui.workspace = true
 term.workspace = true
 nvim-bridge.workspace = true
 anyhow.workspace = true
@@ -33,11 +34,8 @@ latex-rust = "3.0.3"
 # only the diagram kinds below, to keep the size down.
 merman = { version = "0.12.1", default-features = false, features = ["svg", "layout-dagre", "diagram-flowchart", "diagram-sequence", "diagram-class", "diagram-state", "diagram-er", "diagram-gantt", "diagram-pie"] }
 # Markdown previews: blocks and their source lines (egui_commonmark's version).
-pulldown-cmark = { version = "0.13", default-features = false }
-# Code in LSP popups (the features egui_commonmark already builds).
-syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
-fontique.workspace = true
-ttf-parser.workspace = true
+pulldown-cmark.workspace = true
+syntect.workspace = true
 serde.workspace = true
 toml.workspace = true
 resvg.workspace = true
@@ -73,6 +71,6 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSApplication", "NSRunningApplication", "NSResponder", "NSView", "NSWindow", "NSControl", "NSButton", "NSPasteboard", "NSPasteboardItem"] }
 
 [dev-dependencies]
-# Screenshot tests of the chrome (`style::tests`; `UPDATE_SNAPSHOTS=1
+# Screenshot tests of the chrome (`UPDATE_SNAPSHOTS=1
 # cargo test` writes new ones to tests/snapshots).
-egui_kittest = { version = "0.37", features = ["wgpu", "snapshot"] }
+egui_kittest.workspace = true

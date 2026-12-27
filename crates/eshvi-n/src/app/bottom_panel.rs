@@ -1987,7 +1987,7 @@ mod tests {
     fn the_strip() {
         use egui_kittest::Harness;
         let mut results = egui_kittest::SnapshotResults::new();
-        for (theme, chrome, _) in crate::style::tests::themes() {
+        for (theme, chrome, _) in crate::style::testing::themes() {
             for (name, width, problems_current, file_scope) in [
                 ("problems", 840.0, true, false),
                 ("problems_file", 840.0, true, true),
@@ -2018,7 +2018,7 @@ mod tests {
     #[test]
     fn the_strip_reports_its_buttons_and_leaves_room_for_the_filter() {
         use egui_kittest::Harness;
-        let chrome = crate::style::tests::themes()[0].1;
+        let chrome = crate::style::testing::themes()[0].1;
         let hits_at = |width: f32, problems_current: bool| {
             let out = std::rc::Rc::new(std::cell::RefCell::new(StripHits::default()));
             let sink = out.clone();
@@ -2087,7 +2087,7 @@ mod tests {
     fn the_problems_list() {
         use egui_kittest::Harness;
         let mut results = egui_kittest::SnapshotResults::new();
-        for (theme, chrome, _) in crate::style::tests::themes() {
+        for (theme, chrome, _) in crate::style::testing::themes() {
             for (name, width, focused, empty) in [("wide", 640.0, true, false), ("unfocused", 640.0, false, false), ("narrow", 300.0, true, false), ("empty", 300.0, false, true)] {
                 let mut model = problems::Model::new();
                 model.root = Some("/p".into());
@@ -2229,7 +2229,7 @@ mod tests {
     fn the_git_output_in_the_panel() {
         use egui_kittest::Harness;
         let mut results = egui_kittest::SnapshotResults::new();
-        for (theme, chrome, _) in crate::style::tests::themes() {
+        for (theme, chrome, _) in crate::style::testing::themes() {
             for (name, width) in [("wide", 640.0), ("narrow", 300.0)] {
                 let t = term::Terminal::output(term::Size { cols: 80, rows: 24, cell_w: 8, cell_h: 16 }, term::Palette::default(), 1000, None);
                 t.feed(b"\x1b[?25l");

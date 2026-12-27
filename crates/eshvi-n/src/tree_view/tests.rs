@@ -1,7 +1,7 @@
 use super::*;
 use crate::popup::PopupTheme;
 use crate::scm_view::tests::system_font;
-use crate::style::tests::themes;
+use crate::style::testing::themes;
 use crate::style::Chrome;
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;

@@ -1,0 +1,18 @@
+[package]
+name = "eshvi"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+# No Neovim here, nor in what these depend on (`tests/no_neovim.rs`).
+[dependencies]
+grid.workspace = true
+ui.workspace = true
+anyhow.workspace = true
+env_logger.workspace = true
+eframe.workspace = true
+egui.workspace = true
+
+[dev-dependencies]
+egui_kittest.workspace = true

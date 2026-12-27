@@ -108,7 +108,7 @@ pub struct GridFonts {
 
 impl GridFonts {
     /// For tests that draw no grid text: no fonts installed.
-    #[cfg(test)]
+    #[doc(hidden)]
     pub fn uninstalled(size: f32) -> Self {
         Self { size, sidebar_size: size, ui_size: size, has_bold: false, has_italic: false, generation: 0, primary: String::new(), prefix: "grid", agent: None, term: None }
     }

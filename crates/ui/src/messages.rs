@@ -6,8 +6,7 @@ use std::time::{Duration, Instant};
 
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Align2, Color32, FontFamily, FontId, Id, Order, Pos2, Rect, RichText, ScrollArea, Sense};
-use grid::{Editor, Message, StyledChunk};
-use nvim_bridge::gui::Severity;
+use grid::{Editor, Message, Severity, StyledChunk};
 
 use crate::fonts::GridFonts;
 use crate::popup::PopupTheme;

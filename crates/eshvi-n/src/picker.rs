@@ -29,7 +29,7 @@ use nvim_bridge::gui::{PickerChoice, PickerOpen};
 
 use crate::fonts::GridFonts;
 use crate::icons::{IconTextures, IconTheme};
-use crate::popup::{mix, PopupTheme};
+use crate::popup::{truncate_to_width, mix, PopupTheme};
 use crate::popupmenu::{row_height, MAX_VISIBLE};
 use crate::renderer::CellMetrics;
 use crate::style::{self, Chrome};
@@ -292,31 +292,6 @@ pub fn delete_word_back(text: &str, cursor: usize) -> (String, usize) {
     }
     let kept: String = chars[..start].iter().chain(&chars[cursor..]).collect();
     (kept, start)
-}
-
-/// `text` cut so that it, with a "…", is no wider than `room`: what to
-/// draw, and how many of its characters are kept. Whole when it fits; empty
-/// when not even the "…" does.
-pub fn truncate_to_width(text: &str, room: f32, width_of: &dyn Fn(&str) -> f32) -> (String, usize) {
-    let total = text.chars().count();
-    if width_of(text) <= room {
-        return (text.to_owned(), total);
-    }
-    let cut = |n: usize| format!("{}…", text.chars().take(n).collect::<String>());
-    // The most characters whose cut still fits.
-    let (mut lo, mut hi) = (0, total);
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        if width_of(&cut(mid)) <= room {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    if width_of(&cut(lo)) > room {
-        return (String::new(), 0);
-    }
-    (cut(lo), lo)
 }
 
 /// The selected row after moving `by` rows through `count`, wrapping round

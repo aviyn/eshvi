@@ -94,7 +94,7 @@ impl LayerStyle {
 /// pixel from fractional cells anyway.)
 /// (Shaping keeps one glyph per character; a ligature's other characters
 /// get zero-width glyphs.)
-pub(crate) fn on_cells(galley: &Galley, cw: f32) -> bool {
+pub fn on_cells(galley: &Galley, cw: f32) -> bool {
     let Some(row) = galley.rows.first() else { return true };
     let mut x = None;
     for (i, g) in row.row.glyphs.iter().enumerate() {
@@ -113,7 +113,7 @@ pub(crate) fn on_cells(galley: &Galley, cw: f32) -> bool {
 /// Text drawn for a cell. Symbols no installed text font has would come
 /// from egui's emoji font, framed like buttons; a plain look-alike is drawn
 /// instead (Claude Code marks its replies with ⏺).
-pub(crate) fn text_glyph(text: &str) -> &str {
+pub fn text_glyph(text: &str) -> &str {
     match text {
         "⏺" => "●",
         _ => text,
@@ -395,7 +395,7 @@ pub trait GridRenderer {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum DecoKind {
+pub enum DecoKind {
     Underline,
     Undercurl,
     Underdouble,
@@ -414,7 +414,7 @@ const DOT_PLACEHOLDER: &str = "\u{2007}";
 
 /// Decoration line within a row, in cell-relative x coordinates.
 #[derive(Clone)]
-pub(crate) struct Deco {
+pub struct Deco {
     pub kind: DecoKind,
     pub x0: f32,
     pub x1: f32,
@@ -515,7 +515,7 @@ impl EguiGridRenderer {
     }
 
     /// A font's cell: the width of `M` and the row height (the terminals measure theirs the same way).
-    pub(crate) fn measure(ctx: &egui::Context, fonts: &GridFonts, linespace: f32) -> CellMetrics {
+    pub fn measure(ctx: &egui::Context, fonts: &GridFonts, linespace: f32) -> CellMetrics {
         let (font_id, _) = fonts.font_id(false, false);
         ctx.fonts_mut(|f| CellMetrics {
             width: f.glyph_width(&font_id, 'M'),
@@ -870,7 +870,7 @@ impl EguiGridRenderer {
 }
 
 /// Underlines, strikethroughs and dots for a row `h` tall at `top_left`.
-pub(crate) fn paint_decos_at(painter: &Painter, top_left: Pos2, h: f32, decos: &[Deco]) {
+pub fn paint_decos_at(painter: &Painter, top_left: Pos2, h: f32, decos: &[Deco]) {
     let underline_y = top_left.y + h - 1.5;
     for d in decos {
         let (x0, x1) = (top_left.x + d.x0, top_left.x + d.x1);

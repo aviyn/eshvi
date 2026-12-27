@@ -1,0 +1,25 @@
+[package]
+name = "ui"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+# What eshvi-n and eshvi both draw with. It may not depend on Neovim, nor on eshvi's engine
+# (`crates/eshvi/tests/no_neovim.rs` checks what eshvi is built from).
+[dependencies]
+grid.workspace = true
+log.workspace = true
+egui.workspace = true
+png.workspace = true
+egui_commonmark.workspace = true
+pulldown-cmark.workspace = true
+syntect.workspace = true
+fontique.workspace = true
+ttf-parser.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+# (The tests set colors and text up with Neovim's events.)
+grid = { workspace = true, features = ["nvim"] }
+egui_kittest.workspace = true
