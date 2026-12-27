@@ -4,7 +4,7 @@ members = ["crates/grid", "crates/nvim-bridge", "crates/eshvi-n", "crates/svtrac
 
 [workspace.package]
 edition = "2021"
-version = "0.1.30"
+version = "0.2.0"
 license = "MIT"
 
 [workspace.dependencies]
