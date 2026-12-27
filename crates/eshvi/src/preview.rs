@@ -17,6 +17,8 @@ const WINDOW: usize = 1000;
 struct Ask {
     req: i64,
     path: String,
+    /// Its text, where that isn't as on disk.
+    text: Option<String>,
     lnum: usize,
     theme: Arc<Theme>,
 }
@@ -46,8 +48,8 @@ impl Previews {
         Self { asks, answers }
     }
 
-    pub fn ask(&self, req: i64, path: String, lnum: usize, theme: Arc<Theme>) {
-        let _ = self.asks.send(Ask { req, path, lnum, theme });
+    pub fn ask(&self, req: i64, path: String, text: Option<String>, lnum: usize, theme: Arc<Theme>) {
+        let _ = self.asks.send(Ask { req, path, text, lnum, theme });
     }
 
     pub fn answers(&self) -> Vec<PickerPreview> {
@@ -65,7 +67,13 @@ fn read(path: &Path) -> Result<Vec<String>, &'static str> {
     if bytes.contains(&0) {
         return Err("Binary file");
     }
-    let text = String::from_utf8_lossy(&bytes);
+    lines_of(&String::from_utf8_lossy(&bytes))
+}
+
+fn lines_of(text: &str) -> Result<Vec<String>, &'static str> {
+    if text.len() as u64 > BYTES {
+        return Err("Too large to preview");
+    }
     let lines: Vec<String> = text.lines().map(str::to_owned).collect();
     if lines.len() > LINES {
         return Err("Too large to preview");
@@ -75,7 +83,11 @@ fn read(path: &Path) -> Result<Vec<String>, &'static str> {
 
 fn preview(languages: &Languages, ask: &Ask) -> PickerPreview {
     let answer = PickerPreview { req: ask.req, path: ask.path.clone(), first_line: 1, ..PickerPreview::default() };
-    let mut lines = match read(Path::new(&ask.path)) {
+    let read = match &ask.text {
+        Some(text) => lines_of(text),
+        None => read(Path::new(&ask.path)),
+    };
+    let mut lines = match read {
         Ok(lines) => lines,
         Err(note) => return PickerPreview { note: note.to_owned(), lnum: ask.lnum, ..answer },
     };
@@ -130,7 +142,7 @@ mod tests {
         let of = |name: &str, bytes: &[u8], lnum: usize| {
             let path = dir.join(name);
             std::fs::write(&path, bytes).unwrap();
-            preview(&languages, &Ask { req: 7, path: path.to_str().unwrap().into(), lnum, theme: Arc::new(Theme::own()) })
+            preview(&languages, &Ask { req: 7, path: path.to_str().unwrap().into(), text: None, lnum, theme: Arc::new(Theme::own()) })
         };
         let a = of("a.rs", "/* é\n\nb */ fn f() {}\r\n".as_bytes(), 1);
         assert_eq!((a.req, a.first_line, a.total, a.lnum, a.note.as_str()), (7, 1, 3, 1, ""));
@@ -148,7 +160,7 @@ mod tests {
         for (bytes, note) in [(&b"a\0b"[..], "Binary file"), (&vec![b'a'; 3 << 20], "Too large to preview")] {
             assert_eq!(of("c", bytes, 1).note, note);
         }
-        let gone = Ask { req: 1, path: dir.join("none").to_str().unwrap().into(), lnum: 1, theme: Arc::new(Theme::own()) };
+        let gone = Ask { req: 1, path: dir.join("none").to_str().unwrap().into(), text: None, lnum: 1, theme: Arc::new(Theme::own()) };
         assert_eq!(preview(&languages, &gone).note, "Can't read this file");
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -407,7 +407,9 @@ impl Window {
 
     fn paint_header(&mut self, painter: &egui::Painter, placed: &Placed, over: Option<&Over>) {
         let Some(frame) = &self.frame else { return };
-        let Some(tab) = frame.views.iter().find(|v| v.view == placed.view).and_then(|v| self.tab(v.file)).cloned() else { return };
+        let Some(view) = frame.views.iter().find(|v| v.view == placed.view) else { return };
+        let Some(tab) = self.tab(view.file).cloned() else { return };
+        let within = view.within.clone();
         let active = frame.active == placed.view;
         let chrome = Chrome::from_editor(&self.editor);
         let rect = placed.header;
@@ -447,6 +449,16 @@ impl Window {
         }
         if tab.modified {
             painter.circle_filled(Pos2::new(x + style::GAP + DOT, rect.center().y), DOT, color);
+        }
+        // What the cursor is in, as much of it as there is still room for, the innermost first.
+        let room = button.min.x - style::GAP - x - dot;
+        let code = (0..within.len()).find_map(|skip| {
+            let text: String = (if skip > 0 { " › …" } else { "" }).chars().chain(within[skip..].iter().flat_map(|w| " › ".chars().chain(w.chars()))).collect();
+            let galley = painter.layout_no_wrap(text, font.clone(), chrome.faint());
+            (galley.size().x <= room).then_some(galley)
+        });
+        if let Some(code) = code {
+            painter.galley(Pos2::new(x + dot, rect.center().y - code.size().y / 2.0), code, color);
         }
         let on = matches!(over, Some(Over::Button(p)) if p.view == placed.view);
         let does = self.button_does(placed.view, painter.ctx().input(|i| i.modifiers.alt));

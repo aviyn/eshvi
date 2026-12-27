@@ -9,7 +9,7 @@ use vimlet::{Register, Shape};
 use crate::ex::{self, Address, Base};
 use crate::registers::Name;
 use ed_proto::Side;
-use crate::{Core, Languages, Out};
+use crate::{Ask, Core, Languages, Out};
 
 /// The names, and the shortest way to write each.
 const NAMES: &[(&str, &str)] = &[
@@ -37,6 +37,14 @@ const NAMES: &[(&str, &str)] = &[
     ("nohlsearch", "noh"),
     ("set", "se"),
     ("PickFiles", "PickFiles"),
+    ("PickSymbols", "PickSymbols"),
+    ("PickProjectSymbols", "PickProjectSymbols"),
+    ("PickProblems", "PickProblems"),
+    ("Rename", "Rename"),
+    ("Format", "Format"),
+    ("LspInfo", "LspInfo"),
+    ("LspRestart", "LspRestart"),
+    ("LspLog", "LspLog"),
     ("TSInstall", "TSInstall"),
     ("TSUpdate", "TSUpdate"),
     ("TSUninstall", "TSUninstall"),
@@ -132,6 +140,15 @@ impl Core {
             "nohlsearch" => self.unlit = true,
             "set" => return self.set(words),
             "PickFiles" => self.out.push(Out::PickFiles),
+            "PickSymbols" => drop(self.ask(Ask::Symbols)),
+            "PickProjectSymbols" => drop(self.ask(Ask::ProjectSymbols)),
+            "PickProblems" => drop(self.ask(Ask::Problems)),
+            "Rename" if words.is_empty() => return Err("It needs the new name (:Rename name)".into()),
+            "Rename" => drop(self.ask(Ask::Rename(words.to_owned()))),
+            "Format" => drop(self.ask(Ask::Format)),
+            "LspInfo" => drop(self.ask(Ask::Info)),
+            "LspRestart" => drop(self.ask(Ask::Restart)),
+            "LspLog" => drop(self.ask(Ask::Log)),
             "TSInstall" | "TSUpdate" | "TSUninstall" => {
                 let names: Vec<String> = words.split_whitespace().map(str::to_owned).collect();
                 let what = match *name {

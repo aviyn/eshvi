@@ -1,4 +1,9 @@
 //! The engine's thread: one command after the other, and what is to be done when none comes.
+//! `engine/servers.rs` has what language servers are asked and answer, and `engine/typing.rs`
+//! what they say while something is typed.
+
+pub mod servers;
+mod typing;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -17,6 +22,7 @@ use crate::frame;
 use crate::keymaps::Keymaps;
 use crate::recovery::{Found, Store};
 use crate::{In, Start};
+use servers::Help;
 
 /// Unsaved text is copied this long after the last change...
 const QUIET: Duration = Duration::from_secs(2);
@@ -54,6 +60,7 @@ struct State {
     languages: Arc<Languages>,
     kinds: HashMap<FileId, Kind>,
     colors: Colors,
+    help: Help,
     folders: Vec<PathBuf>,
     keymaps: Keymaps,
     /// When keys that wait for more are given up.
@@ -71,11 +78,13 @@ struct State {
 
 pub fn run(start: Start, itself: Sender<In>, inbox: Receiver<In>, outbox: Sender<Vec<Event>>) {
     let core = Core::with(Options::default(), start.clipboard, start.layout);
+    let waker = itself.clone();
     let mut state = State {
         core,
         languages: start.languages.clone(),
         kinds: HashMap::new(),
         colors: Colors::new(start.languages, move || drop(itself.send(In::Colors))),
+        help: Help::new(start.logs, move || drop(waker.send(In::Servers))),
         folders: vec![start.folder],
         keymaps: Keymaps::default(),
         keys_until: None,
@@ -106,7 +115,7 @@ pub fn run(start: Start, itself: Sender<In>, inbox: Receiver<In>, outbox: Sender
                 for next in std::iter::once(first).chain(inbox.try_iter()) {
                     match next {
                         In::Command(command) => state.guarded(|s| s.command(command)),
-                        In::Colors => {}
+                        In::Colors | In::Servers => {}
                         // The window is gone, and nobody said what to do with what isn't saved.
                         In::Gone => return state.copy_all(),
                     }
@@ -141,7 +150,7 @@ impl State {
     /// When to do something without a command.
     fn next(&self) -> Instant {
         let copies = self.disk.values().filter_map(|d| d.changed).map(|(first, last)| (last + QUIET).min(first + STEADY));
-        copies.chain(self.keys_until).chain([self.look_at]).min().expect("one at least")
+        copies.chain(self.keys_until).chain(self.next_help()).chain([self.look_at]).min().expect("one at least")
     }
 
     fn tick(&mut self) {
@@ -149,9 +158,9 @@ impl State {
         if self.keys_until.is_some_and(|t| t <= now) {
             self.keys_until = None;
             let keys = self.keymaps.give_up(self.core.mode());
-            keys.into_iter().for_each(|k| self.core.key(k));
-            self.carry_out();
+            keys.into_iter().for_each(|k| self.type_key(k));
         }
+        self.hear_servers();
         let due = |d: &OnDisk| d.changed.is_some_and(|(first, last)| (last + QUIET).min(first + STEADY) <= now);
         let files: Vec<FileId> = self.disk.iter().filter(|(_, d)| due(d)).map(|(f, _)| *f).collect();
         files.into_iter().for_each(|f| self.copy(f));
@@ -174,8 +183,9 @@ impl State {
             self.line = line.clone();
             self.events.push(Event::CommandLine(line));
         }
+        self.show_help();
         self.colors.look(&self.core);
-        let frame = frame::frame(&self.core, &self.colors);
+        let frame = frame::frame(&self.core, &self.colors, &self.help);
         if self.frame.as_ref() != Some(&frame) {
             self.frame = Some(frame.clone());
             self.events.push(Event::Frame(frame));
@@ -208,6 +218,12 @@ impl State {
             if new && language.is_some() && text.len_bytes() > LARGEST {
                 let name = path.as_deref().unwrap_or_default().to_owned();
                 self.say(format!("{name} has no colors: it is larger than {} MB", LARGEST >> 20));
+            }
+            match (&path, &language) {
+                (Some(path), Some(language)) if text.len_bytes() <= LARGEST => {
+                    self.help.servers.open(file, Path::new(path), language, &self.folders[0], self.core.version(file), text);
+                }
+                _ => self.help.servers.close(file),
             }
             self.kinds.insert(file, Kind { path, generation, language: language.as_deref().map(Arc::from), indent });
             self.colors.set_language(file, language);
@@ -242,17 +258,12 @@ impl State {
         // Whatever isn't a key comes after the keys that still wait.
         if self.keymaps.is_waiting() && !matches!(command, Command::Keys(_) | Command::ViewSize { .. } | Command::CheckFiles) {
             let keys = self.keymaps.give_up(self.core.mode());
-            keys.into_iter().for_each(|k| self.core.key(k));
-            self.carry_out();
+            keys.into_iter().for_each(|k| self.type_key(k));
         }
+        self.close_help(&command);
         match command {
-            Command::Keys(notation) => {
-                for key in keys(&notation) {
-                    self.key(key);
-                    self.carry_out();
-                }
-            }
-            Command::Paste(text) => self.core.key(Key::Text(text)),
+            Command::Keys(notation) => keys(&notation).into_iter().for_each(|k| self.key(k)),
+            Command::Paste(text) => self.type_key(Key::Text(text)),
             Command::Do(what) => self.act(what),
             Command::Pointer { view, pos, press } => self.core.pointer(view, pos, press),
             Command::Scroll { view, lines, columns } => self.core.scroll(view, lines, columns),
@@ -285,7 +296,11 @@ impl State {
             Command::Recover { file, restore } => self.recover(file, restore),
             Command::Workspace(folders) if folders.is_empty() => {}
             Command::Workspace(folders) => self.folders = folders,
-            Command::LanguagesChanged => {}
+            // (The servers' languages can have other names now.)
+            Command::LanguagesChanged => self.set_servers(None),
+            Command::Servers(servers) => self.set_servers(Some(servers)),
+            Command::Complete(item) => self.complete(item),
+            Command::PickerQuery { id, text } => self.look_for_symbols(id, text),
             Command::Configure { set, keymaps } => {
                 let indent = self.core.options().indent;
                 for arg in set {
@@ -308,11 +323,14 @@ impl State {
     }
 
     fn key(&mut self, key: Key) {
+        if self.close_popup() && key == Key::Esc && self.core.mode() == Mode::Normal && !self.core.is_pending() {
+            return;
+        }
         let mode = self.core.mode();
         let free = !self.core.is_pending();
         let keys = self.keymaps.key(key, mode, free);
         self.keys_until = self.keymaps.is_waiting().then(|| Instant::now() + KEYS);
-        keys.into_iter().for_each(|k| self.core.key(k));
+        keys.into_iter().for_each(|k| self.type_key(k));
     }
 
     fn act(&mut self, what: Do) {
@@ -352,6 +370,13 @@ impl State {
             }
             Do::SplitRight => self.core.split_view(view, Side::Right),
             Do::SplitDown => self.core.split_view(view, Side::Down),
+            Do::Definition => self.asked(Ask::Definition, view, file, self.cursor()),
+            Do::References => self.asked(Ask::References, view, file, self.cursor()),
+            Do::NextProblem => self.asked(Ask::NextDiagnostic, view, file, self.cursor()),
+            Do::PreviousProblem => self.asked(Ask::PreviousDiagnostic, view, file, self.cursor()),
+            Do::Symbols => self.asked(Ask::Symbols, view, file, self.cursor()),
+            Do::ProjectSymbols => self.asked(Ask::ProjectSymbols, view, file, self.cursor()),
+            Do::Problems => self.asked(Ask::Problems, view, file, self.cursor()),
         }
     }
 
@@ -360,6 +385,10 @@ impl State {
         if self.core.mode() != Mode::Normal || self.core.is_pending() {
             self.core.keys("<Esc><Esc>");
         }
+    }
+
+    fn cursor(&self) -> Pos {
+        self.core.cursors(self.core.active()).first().map_or(Pos::default(), |c| c.pos)
     }
 
     fn file(&self) -> FileId {
@@ -376,6 +405,7 @@ impl State {
             for out in asked {
                 match out {
                     Out::Edited { file, version, edits } => {
+                        self.help.edited(file, version, &edits);
                         self.colors.edited(file, version, edits);
                         let now = Instant::now();
                         let disk = self.disk.entry(file).or_default();
@@ -388,11 +418,7 @@ impl State {
                     }
                     Out::Open { path, split, at } => self.open(Path::new(&path), split, at),
                     Out::Read { file } => self.read_again(file),
-                    Out::Ask { what, .. } => {
-                        if !matches!(what, Ask::Complete | Ask::NextCompletion | Ask::PreviousCompletion) {
-                            self.complain("Eshvi has no language servers yet");
-                        }
-                    }
+                    Out::Ask { what, view, file, pos } => self.asked(what, view, file, pos),
                     Out::Languages { what, names } => self.events.push(Event::Languages { what, names }),
                     Out::PickFiles => self.events.push(Event::PickFiles),
                     Out::Closed { file } => {
@@ -400,6 +426,7 @@ impl State {
                         self.disk.remove(&file);
                         self.kinds.remove(&file);
                         self.colors.closed(file);
+                        self.help.closed(file);
                     }
                     Out::Quit => self.end(),
                 }
@@ -477,6 +504,17 @@ impl State {
             Err(why) => return self.complain(format!("{name} can't be opened: {why}")),
         };
         let file = self.core.open(name, &text, split, at);
+        self.is_new(file, stamp);
+    }
+
+    /// Open a file that was read, and show nothing of that but its tab.
+    fn add(&mut self, path: &Path, text: &str, stamp: Stamp) -> Option<FileId> {
+        let file = self.core.add_file(path.to_str()?, text);
+        self.is_new(file, Some(stamp));
+        Some(file)
+    }
+
+    fn is_new(&mut self, file: FileId, stamp: Option<Stamp>) {
         self.disk.insert(file, OnDisk { stamp, ..OnDisk::default() });
         self.find_kinds();
         self.look_for_copy(file);
@@ -499,7 +537,10 @@ impl State {
         // (What changed the text until now doesn't need a copy.)
         for out in self.core.take() {
             match out {
-                Out::Edited { file, version, edits } => self.colors.edited(file, version, edits),
+                Out::Edited { file, version, edits } => {
+                    self.help.edited(file, version, &edits);
+                    self.colors.edited(file, version, edits);
+                }
                 Out::Message { error, text } => self.message(error, text),
                 _ => {}
             }
@@ -536,6 +577,7 @@ impl State {
         let disk = self.disk.entry(file).or_default();
         (disk.stamp, disk.other, disk.changed) = (Some(stamp), None, None);
         self.store.drop(file);
+        self.help.servers.saved(file);
         self.events.push(Event::Saved(path));
         // (By the path that the core has: `:w` can name the same file in another way.)
         Ok(own.and_then(|p| p.to_str().map(str::to_owned)).unwrap_or(name))

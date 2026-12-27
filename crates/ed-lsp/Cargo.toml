@@ -1,0 +1,24 @@
+[package]
+name = "ed-lsp"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+# Language servers: their processes, and what is said to and by them. It knows no popups or GUI,
+# and nothing of any one server.
+[dependencies]
+ed-proto.workspace = true
+log.workspace = true
+ropey.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[features]
+# A small server for tests (`fake.rs`).
+fake = []
+
+[dev-dependencies]
+ed-lsp = { path = ".", features = ["fake"] }

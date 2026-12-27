@@ -4,53 +4,7 @@ use nvim_rs::Value;
 
 pub use lists::*;
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct Parameter {
-    /// Byte range of the parameter in the signature label.
-    pub start: usize,
-    pub end: usize,
-    pub documentation: String,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Signature {
-    pub label: String,
-    pub documentation: String,
-    pub parameters: Vec<Parameter>,
-    /// Per-signature active parameter (overrides the global one).
-    pub active_parameter: Option<usize>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct SignatureHelp {
-    pub signatures: Vec<Signature>,
-    pub active_signature: usize,
-    pub active_parameter: Option<usize>,
-}
-
-impl SignatureHelp {
-    pub fn active(&self) -> Option<(&Signature, Option<usize>)> {
-        let sig = self.signatures.get(self.active_signature).or(self.signatures.first())?;
-        Some((sig, sig.active_parameter.or(self.active_parameter)))
-    }
-}
-
 pub use grid::Severity;
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Diagnostic {
-    pub severity: Severity,
-    pub message: String,
-    pub source: String,
-    pub code: String,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PopupKind {
-    Hover,
-    Signature,
-    Diagnostic,
-}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum GuiEvent {

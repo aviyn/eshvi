@@ -9,6 +9,8 @@ use egui_kittest::Harness;
 use super::*;
 use crate::splits::Placed;
 
+mod servers;
+
 /// A home folder of its own, with a folder to work in.
 struct Home(PathBuf);
 
@@ -19,7 +21,8 @@ impl Home {
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(home.join("work")).unwrap();
         let home = Self(home.canonicalize().unwrap());
-        for (path, text) in files {
+        // (Without one, the servers of this machine would run.)
+        for (path, text) in [(".config/eshvi/init.lua", "")].iter().chain(files) {
             home.write(path, text);
         }
         home

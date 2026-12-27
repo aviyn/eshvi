@@ -3,7 +3,7 @@
 
 // (Shared with eshvi. Here, so they are `crate::fonts` and so on in the modules below.)
 use ui::{
-    bookmarks, cmdline, decorations, explorer_view, file_clipboard, file_dialog, folders, fonts, icons, input, markdown, messages, picker, popup, popupmenu,
+    bookmarks, cmdline, decorations, explorer_view, file_clipboard, file_dialog, folders, fonts, icons, input, login_path, messages, picker, popup, popupmenu,
     renderer, scrollbar, side_bar, state_file, style, trash_can, tree_view, tty,
 };
 
@@ -24,7 +24,6 @@ mod join;
 mod last_windows;
 mod launch_args;
 mod links;
-mod login_path;
 mod lsp_popups;
 mod math;
 mod mermaid;

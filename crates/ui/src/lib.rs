@@ -16,6 +16,8 @@ pub mod fonts;
 pub mod icons;
 pub mod images;
 pub mod input;
+pub mod login_path;
+pub mod lsp_popups;
 pub mod markdown;
 pub mod messages;
 pub mod picker;

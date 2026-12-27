@@ -111,6 +111,53 @@ pub const NEW_INIT: &str = r##"-- How Eshvi edits. (Its looks are in config.toml
 --   grammar = { url = "https://github.com/me/tree-sitter-mylang", revision = "4f2a9c1" },
 -- })
 -- language.add("rust", { indent = 2 })
+
+-- Language servers. One starts with the first file that it is for, in the nearest folder
+-- above that has the first of its root_markers, or the second if none has that, and so on.
+-- These are used as soon as you have their programs. A server can have settings,
+-- init_options and env too.
+
+if executable("rust-analyzer") then
+  lsp.server("rust_analyzer", {
+    cmd = { "rust-analyzer" },
+    filetypes = { "rust" },
+    -- (A workspace has one Cargo.lock, and many a Cargo.toml.)
+    root_markers = { "Cargo.lock", "Cargo.toml", ".git" },
+    -- settings = { ["rust-analyzer"] = { check = { command = "clippy" } } },
+  })
+end
+
+if executable("clangd") then
+  lsp.server("clangd", {
+    cmd = { "clangd" },
+    filetypes = { "c", "cpp" },
+    root_markers = { "compile_commands.json", "compile_flags.txt", ".clangd", ".git" },
+  })
+end
+
+if executable("pylsp") then
+  lsp.server("pylsp", {
+    cmd = { "pylsp" },
+    filetypes = { "python" },
+    root_markers = { "pyproject.toml", "setup.py", "requirements.txt", ".git" },
+  })
+end
+
+if executable("lua-language-server") then
+  lsp.server("lua_ls", {
+    cmd = { "lua-language-server" },
+    filetypes = { "lua" },
+    root_markers = { ".luarc.json", ".luarc.jsonc", ".git" },
+  })
+end
+
+if executable("slang-server") then
+  lsp.server("slang_server", {
+    cmd = { "slang-server" },
+    filetypes = { "systemverilog" },
+    root_markers = { ".slang", ".git" },
+  })
+end
 "##;
 
 impl Config {
@@ -150,6 +197,20 @@ mod tests {
         let used: String = NEW.lines().map(|l| l.strip_prefix("# ").filter(|l| l.contains(" = ") && !l.contains("font =") && !l.contains("font_size")).unwrap_or(l)).collect::<Vec<_>>().join("\n");
         assert!(used.contains("\nwidth = 240\n"));
         assert_eq!(toml::from_str::<Config>(&used).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn a_new_init_lua_has_servers_for_the_programs_there_are() {
+        let nowhere = Path::new("/no/such/init.lua");
+        let names = |init: &ed_lua::Init| init.servers.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
+        let (all, error) = ed_lua::init(nowhere, NEW_INIT, |_| true);
+        assert_eq!((names(&all).join(" ").as_str(), error), ("rust_analyzer clangd pylsp lua_ls slang_server", None));
+        let (none, error) = ed_lua::init(nowhere, NEW_INIT, |_| false);
+        assert_eq!((none, error), (ed_lua::Init::default(), None));
+        // Also with the lines in use.
+        let used: Vec<&str> = NEW_INIT.lines().map(|l| l.strip_prefix("-- ").filter(|l| l.contains(['(', '{', '=']) || l.starts_with([' ', '}'])).unwrap_or(l)).filter(|l| !l.starts_with(|c: char| c.is_uppercase())).collect();
+        let (init, error) = ed_lua::init(nowhere, &used.join("\n"), |_| false);
+        assert_eq!((error, init.set.len(), init.keymaps.len(), init.languages.len()), (None, 2, 1, 2));
     }
 
     #[test]

@@ -142,6 +142,8 @@ pub struct Typing {
     pub append_to: Option<(std::ops::Range<usize>, usize)>,
     /// Whether this is `c` for a block.
     pub block: bool,
+    /// Whether what is typed goes to several lines.
+    pub in_block: bool,
     /// For `3o`: the count, and the indentation each line gets.
     pub opened: Option<(usize, String)>,
 }
@@ -1214,9 +1216,8 @@ impl Core {
             Key::Enter if !replacing => self.new_line(),
             Key::Ctrl('w') if !replacing => self.host_edit(ops::DELETE_WORD),
             Key::Ctrl('u') if !replacing => self.host_edit(ops::DELETE_LINE),
-            Key::Ctrl('n') => self.ask(Ask::NextCompletion),
-            Key::Ctrl('p') => self.ask(Ask::PreviousCompletion),
-            Key::Ctrl(' ' | '@') => self.ask(Ask::Complete),
+            // (Whoever has a completion menu takes them.)
+            Key::Ctrl('n' | 'p' | ' ' | '@') => Did::Done,
             Key::Text(text) => self.feed(Key::Text(text.replace("\r\n", "\n"))),
             _ => {
                 self.feed(key);

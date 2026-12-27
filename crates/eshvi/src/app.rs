@@ -2,6 +2,7 @@
 
 mod dialogs;
 mod editing;
+mod help;
 mod input;
 mod notice;
 mod panels;
@@ -20,6 +21,7 @@ use ed_syntax::Languages;
 use egui::{Rect, Vec2};
 use grid::{ChunkStyle, Cmdline, Editor, StyledChunk};
 use ui::blink::Blink;
+use ui::decorations::{Decorations, Problems};
 use ui::explorer_view::ExplorerView;
 use ui::file_dialog::{FileDialog, Purpose};
 use ui::fonts::{self, GridFonts};
@@ -126,6 +128,9 @@ pub struct Window {
     // What is around the text.
     messages: MessageView,
     explorer: ExplorerView,
+    /// The files with problems, in the explorer.
+    decos: Decorations,
+    help: help::Help,
     icons: IconTextures,
     held: Held,
     picker: PickerView,
@@ -171,6 +176,7 @@ impl Window {
         let engine = Engine::start(Start {
             folder: opening.folder.clone().unwrap_or_else(|| folders.home().to_owned()),
             recovery: folders.recovery(),
+            logs: folders.logs(),
             clipboard,
             layout: Box::new(Cells),
             languages: languages.clone(),
@@ -218,6 +224,8 @@ impl Window {
             focused: true,
             messages: MessageView::default(),
             explorer,
+            decos: Decorations::default(),
+            help: help::Help::default(),
             icons: IconTextures::default(),
             held: (None, [0.0; 2]),
             picker: PickerView::default(),
@@ -332,7 +340,10 @@ impl Window {
         }
         for news in self.setup.hear() {
             match news {
-                News::Init { set, keymaps } => self.configure(set, keymaps),
+                News::Init { set, keymaps, servers } => {
+                    self.configure(set, keymaps);
+                    self.send(Command::Servers(servers));
+                }
                 News::Languages => self.send(Command::LanguagesChanged),
                 News::Wrong(what) => self.complain(&what),
                 News::Note(what) => self.editor.push_message("echo", &what),
@@ -388,6 +399,16 @@ impl Window {
             Event::RecoveryFound { file, name, time, changed } => self.ask(dialogs::Question::Recover { file, name, time, changed }),
             Event::Languages { what, names } => self.setup.languages(what, names),
             Event::PickFiles => self.pick_files(ctx),
+            Event::Pick(picker) => self.pick(ctx, picker),
+            Event::PickerItems { id, items } => self.found(id, items),
+            Event::Popup(popup) => self.help.set_popup(popup),
+            Event::Signatures(signatures) => self.help.set_signatures(signatures),
+            Event::Completion(completion) => self.help.set_completion(completion),
+            Event::Problems(files) => {
+                self.help.counts = true;
+                self.decos.set_problems(files.into_iter().map(|p| (p.path, Problems { errors: p.errors, warnings: p.warnings })));
+            }
+            Event::Progress(progress) => self.help.progress = progress,
             Event::Exited => {
                 self.leaving = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -483,6 +504,13 @@ impl Window {
             Act::ZoomOut => self.set_zoom(ctx, self.zoom - 1.0),
             Act::ActualSize => self.set_zoom(ctx, 0.0),
             Act::GoToFile => self.pick_files(ctx),
+            Act::Definition => self.send(doing(Do::Definition)),
+            Act::References => self.send(doing(Do::References)),
+            Act::Symbols => self.send(doing(Do::Symbols)),
+            Act::ProjectSymbols => self.send(doing(Do::ProjectSymbols)),
+            Act::Problems => self.send(doing(Do::Problems)),
+            Act::NextProblem => self.send(doing(Do::NextProblem)),
+            Act::PreviousProblem => self.send(doing(Do::PreviousProblem)),
             Act::NextTab => self.send(doing(Do::NextTab)),
             Act::PreviousTab => self.send(doing(Do::PreviousTab)),
             Act::SplitRight => self.send(doing(Do::SplitRight)),
@@ -612,6 +640,7 @@ impl Window {
         self.editor.showmode = chunk(self.frame.as_ref().and_then(|f| f.recording).map(|r| format!("recording @{r}")));
         self.editor.ruler = chunk(self.setup.busy());
         let m = self.renderer.metrics();
+        self.show_help(ctx);
         let line = ui::cmdline::show(ctx, &self.editor, &self.fonts, m, self.room, self.focused, Default::default(), Some(bottom));
         self.show_picker(ctx, m);
         self.messages.show(ctx, &mut self.editor, &self.fonts, m, self.room, line.map(|l| l.rect));

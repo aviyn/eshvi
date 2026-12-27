@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use ed_engine::{places, Cells};
-use ed_proto::{Layout, Mode, Pos, Room, ViewFrame, SEARCH_CURRENT, SEARCH_MATCH, SELECTION};
+use ed_proto::{Layout, Mode, Pos, Room, Severity, ViewFrame, SEARCH_CURRENT, SEARCH_MATCH, SELECTION};
 use grid::{CursorShape, Editor, Grid, HlId, LineCell, ModeInfo};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -86,6 +86,11 @@ pub fn fill(editor: &mut Editor, inks: &mut Inks, theme: &Theme, view: &ViewFram
         add(&mut out, 0);
         if skip == 0 {
             number(&mut out[first], view, line.number, cursor, gutter, theme);
+            if let Some(problem) = line.problem.filter(|_| gutter > 0) {
+                // (Right beside the text there is only room for a thin one.)
+                let mark = if gutter > 1 { "●" } else { "▎" };
+                out[first][0] = Cell { text: mark.into(), style: sign(theme, problem) };
+            }
         }
         let left = if view.wrap { 0 } else { view.left };
         let mut cells = 0;
@@ -149,8 +154,20 @@ impl Default for Cell {
 fn name(theme: &Theme, name: &str) -> Style {
     match name {
         SELECTION | SEARCH_MATCH | SEARCH_CURRENT => theme.ui(name),
+        _ if name.starts_with("diagnostic.") => theme.problem(name),
         _ => theme.syntax(name).unwrap_or_default(),
     }
+}
+
+/// The mark at the left of a line that something is wrong in.
+fn sign(theme: &Theme, severity: Severity) -> Style {
+    let name = match severity {
+        Severity::Error => "error",
+        Severity::Warning => "warning",
+        Severity::Info => "info",
+        Severity::Hint => "hint",
+    };
+    Style { fg: theme.ui(name).fg, ..Style::default() }
 }
 
 /// The spans of a line, asked about from left to right.
@@ -235,6 +252,15 @@ pub fn pos_at(view: &ViewFrame, shown: &Shown, row: usize, col: f32) -> Pos {
     Pos::new(number, past(byte))
 }
 
+/// The row and column of the grid that show `pos`, if any do.
+pub fn cell_of(view: &ViewFrame, shown: &Shown, pos: Pos) -> Option<(usize, usize)> {
+    let line = view.lines.iter().find(|l| l.number == pos.line)?;
+    let (_, of_line, x) = places(&line.text, room(view, shown.columns)).take_while(|(at, ..)| *at <= pos.byte as usize).last()?;
+    let row = shown.rows.iter().position(|r| *r == (pos.line, of_line))?;
+    let x = x.checked_sub(if view.wrap { 0 } else { view.left }).filter(|x| *x as usize <= shown.columns)?;
+    Some((row, shown.gutter + x as usize))
+}
+
 /// How many rows the text moved up from `old` to `new` (down, if negative), when they show some
 /// of the same lines.
 pub fn moved(old: &Shown, new: &Shown) -> i64 {
@@ -274,7 +300,7 @@ mod tests {
     use super::*;
 
     fn view(lines: &[&str]) -> ViewFrame {
-        let lines: Vec<StyledLine> = lines.iter().enumerate().map(|(i, l)| StyledLine { number: i as u32, text: (*l).into(), spans: vec![] }).collect();
+        let lines: Vec<StyledLine> = lines.iter().enumerate().map(|(i, l)| StyledLine { number: i as u32, text: (*l).into(), spans: vec![], problem: None }).collect();
         ViewFrame {
             view: ViewId(1),
             file: FileId(1),
@@ -289,6 +315,7 @@ mod tests {
             number: false,
             relative_number: false,
             cursors: vec![Cursor::default()],
+            within: vec![],
             lines,
         }
     }
@@ -365,6 +392,34 @@ mod tests {
         let (keyword, selection) = (Some(0x9d79d6), Some(0x2b3b51));
         assert_eq!([1, 2, 3, 5, 6].map(|c| look(0, c)), [(keyword, None), (keyword, selection), (None, selection), (None, selection), (None, None)]);
         assert_eq!([look(1, 1), look(1, 2)], [(None, selection), (None, None)]);
+    }
+
+    #[test]
+    fn what_is_wrong_is_marked() {
+        let mut v = view(&["let x", "ok"]);
+        v.number = true;
+        v.lines[0].problem = Some(Severity::Warning);
+        v.lines[0].spans = [(4, 5, "diagnostic.warning"), (0, 3, ed_proto::UNUSED)].map(|(start, end, name)| Span { start, end, name: name.into() }).to_vec();
+        let (text, _, editor) = filled(&v, 14, 2);
+        assert_eq!(text, ["●  1  let x", "   2  ok"]);
+        let look = |col: usize| editor.hl_attr(editor.grids[&7].cell(0, col).unwrap().hl_id).clone();
+        assert_eq!((look(0).foreground, look(0).underline), (Some(0xdbc074), grid::Underline::None));
+        assert_eq!((look(10).special, look(10).underline, look(10).foreground), (Some(0xdbc074), grid::Underline::Curl, None));
+        assert_eq!((look(6).foreground, look(6).underline), (Some(0x738091), grid::Underline::None));
+        v.number = false;
+        assert_eq!(filled(&v, 14, 2).0, ["▎let x", " ok"]);
+    }
+
+    #[test]
+    fn a_cell_for_every_place_that_shows() {
+        let mut v = view(&["abcdefgh", "a\tb"]);
+        let shown = filled(&v, 6, 3).1;
+        for ((line, byte), cell) in [((0, 0), Some((0, 1))), ((0, 5), Some((1, 2))), ((0, 8), Some((1, 5))), ((1, 1), Some((2, 2))), ((1, 2), None), ((2, 0), None)] {
+            assert_eq!(cell_of(&v, &shown, Pos::new(line, byte)), cell, "{line} {byte}");
+        }
+        (v.wrap, v.left) = (false, 3);
+        let shown = filled(&v, 6, 3).1;
+        assert_eq!([2, 3, 5, 8].map(|b| cell_of(&v, &shown, Pos::new(0, b))), [None, Some((0, 1)), Some((0, 3)), None]);
     }
 
     #[test]

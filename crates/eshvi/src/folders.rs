@@ -62,6 +62,11 @@ impl Folders {
         self.state.join("recovery")
     }
 
+    /// What language servers say of themselves: a file each.
+    pub fn logs(&self) -> PathBuf {
+        self.state.join("lsp")
+    }
+
     pub fn bookmarks(&self) -> PathBuf {
         self.state.join("bookmarks.json")
     }

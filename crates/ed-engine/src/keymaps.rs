@@ -2,7 +2,9 @@
 
 use ed_proto::{keys, Key, Keymap, Mode};
 
-#[derive(Default)]
+/// Those that are there unless `init.lua` has others for the same keys.
+const OWN: [(&str, &str); 3] = [("<Space>ss", ":PickSymbols"), ("<Space>sS", ":PickProjectSymbols"), ("<Space>sd", ":PickProblems")];
+
 pub struct Keymaps {
     maps: Vec<Map>,
     /// Keys that could still become one.
@@ -15,10 +17,20 @@ struct Map {
     to: Vec<Key>,
 }
 
+impl Default for Keymaps {
+    fn default() -> Keymaps {
+        let mut maps = Keymaps { maps: Vec::new(), typed: Vec::new() };
+        maps.set(Vec::new());
+        maps
+    }
+}
+
 impl Keymaps {
     pub fn set(&mut self, maps: Vec<Keymap>) {
         self.typed.clear();
-        self.maps = maps.into_iter().map(|m| Map { modes: m.modes, keys: keys(&m.keys), to: target(&m.to) }).collect();
+        let own = OWN.map(|(keys, to)| Keymap { modes: "n".into(), keys: keys.into(), to: to.into() });
+        // (Of two for the same keys, the last one counts.)
+        self.maps = own.into_iter().chain(maps).map(|m| Map { modes: m.modes, keys: keys(&m.keys), to: target(&m.to) }).collect();
     }
 
     pub fn is_waiting(&self) -> bool {
@@ -90,7 +102,7 @@ mod tests {
     fn maps() -> Keymaps {
         let mut maps = Keymaps::default();
         let map = |modes: &str, keys: &str, to: &str| Keymap { modes: modes.into(), keys: keys.into(), to: to.into() };
-        maps.set(vec![map("n", "<Space>ff", "no"), map("n", "<Space>ff", ":PickFiles"), map("nv", "<Space>f", "gg"), map("i", "jk", "<Esc>")]);
+        maps.set(vec![map("n", "<Space>sd", "x"), map("n", "<Space>ff", "no"), map("n", "<Space>ff", ":PickFiles"), map("nv", "<Space>f", "gg"), map("i", "jk", "<Esc>")]);
         maps
     }
 
@@ -107,6 +119,8 @@ mod tests {
         let mut m = maps();
         assert_eq!(typed(&mut m, "<Space>ff", Mode::Normal), keys(":PickFiles<CR>"));
         assert_eq!(typed(&mut m, "x<Space>fx", Mode::Normal), keys("xggx"));
+        // Eshvi's own, and the user's instead of one of those.
+        assert_eq!(typed(&mut m, "<Space>ss<Space>sd", Mode::Normal), keys(":PickSymbols<CR>x"));
         assert_eq!(typed(&mut m, "<Space>f", Mode::Visual), keys("gg"));
         assert_eq!(typed(&mut m, "jjk", Mode::Insert), keys("j<Esc>"));
         assert_eq!(typed(&mut m, "jk", Mode::Insert), [Key::Esc]);

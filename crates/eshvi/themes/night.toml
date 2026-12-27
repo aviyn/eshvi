@@ -2,8 +2,9 @@
 # ~/.config/eshvi/themes and name it in ~/.config/eshvi/config.toml: theme = "mine"
 #
 # A color is "#rrggbb". Instead of one there can be { fg = …, bg = …, bold = true,
-# italic = true, underline = true }. A name that isn't here has the style of its first part:
-# "function.method" that of "function".
+# italic = true, underline = true, wavy = "#rrggbb" }: that is a wavy line under the text, which
+# the color alone of "diagnostic.error" and its like is too. A name that isn't here has the
+# style of its first part: "function.method" that of "function".
 
 [ui]
 background = "#192330"
@@ -21,6 +22,11 @@ error = "#c94f6d"
 warning = "#dbc074"
 info = "#719cd6"
 hint = "#81b29a"
+"diagnostic.error" = "#c94f6d"
+"diagnostic.warning" = "#dbc074"
+"diagnostic.info" = "#719cd6"
+"diagnostic.hint" = "#81b29a"
+"diagnostic.unused" = "#738091"
 
 [syntax]
 attribute = "#dbc074"

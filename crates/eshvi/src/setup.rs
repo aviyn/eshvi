@@ -4,13 +4,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc};
 
-use ed_proto::Keymap;
+use ed_proto::{Keymap, Server};
 use ed_syntax::{Added, Indent, Languages, Place, Source, State};
+
+use crate::config::NEW_INIT;
 
 #[derive(Debug, PartialEq)]
 pub enum News {
     /// What `init.lua` sets.
-    Init { set: Vec<String>, keymaps: Vec<Keymap> },
+    Init { set: Vec<String>, keymaps: Vec<Keymap>, servers: Vec<Server> },
     /// Files can be in other languages now, or have other colors.
     Languages,
     /// Something is wrong, and what.
@@ -72,11 +74,11 @@ impl Setup {
         });
     }
 
-    /// Run `init.lua`, and make the languages it lists or adds ready.
+    /// Run `init.lua` (or the one there would be), and make the languages it lists or adds ready.
     pub fn run(&self) {
         let (path, home) = (self.init.clone(), self.home.clone());
         self.work(move |languages, say| {
-            let (init, error) = ed_lua::init(&path);
+            let (init, error) = ed_lua::init(&path, NEW_INIT, |name| ed_engine::program(name).is_some());
             if let Some(error) = error {
                 say(Heard::News(News::Wrong(error)));
             }
@@ -85,7 +87,7 @@ impl Setup {
             names.extend(init.languages.iter().filter(|l| l.grammar.is_some()).map(|l| l.name.clone()));
             let folder = path.parent().unwrap_or(Path::new(""));
             languages.add(init.languages.into_iter().map(|l| added(l, folder, &home)).collect());
-            say(Heard::News(News::Init { set: init.set, keymaps }));
+            say(Heard::News(News::Init { set: init.set, keymaps, servers: init.servers.into_iter().map(server).collect() }));
             say(Heard::News(News::Languages));
             languages.want(&names, false, &|name, state| say(Heard::Language { name: name.to_owned(), state, asked: false }));
         });
@@ -178,6 +180,13 @@ impl Setup {
     }
 }
 
+/// What `lsp.server` said.
+fn server(server: ed_lua::Server) -> Server {
+    let ed_lua::Server { name, cmd, filetypes, root_markers, settings, init_options, env } = server;
+    let json = |value: Option<_>| value.map_or(String::new(), |v| format!("{v}"));
+    Server { name, cmd, filetypes, root_markers, settings: json(settings), init_options: json(init_options), env }
+}
+
 /// What `language.add` said, with its folder found: from the home folder, or from `init.lua`'s.
 fn added(language: ed_lua::Language, folder: &Path, home: &Path) -> Added {
     let ed_lua::Language { name, extensions, comment, indent, aliases, grammar } = language;
@@ -231,16 +240,18 @@ mod tests {
     fn what_init_lua_sets_and_what_is_wrong_with_it() {
         let dir = Folder::new("init");
         let mut setup = dir.setup();
+        std::fs::write(dir.0.join("init.lua"), "").unwrap();
         setup.run();
-        assert_eq!(all(&mut setup), [News::Init { set: vec![], keymaps: vec![] }, News::Languages]);
-        std::fs::write(dir.0.join("init.lua"), "set.shiftwidth = 2\nkeymap('n', 'Q', ':q')\ntreesitter.install { 'rust', 'klingon' }\nnonsense()").unwrap();
+        assert_eq!(all(&mut setup), [News::Init { set: vec![], keymaps: vec![], servers: vec![] }, News::Languages]);
+        std::fs::write(dir.0.join("init.lua"), "if executable('sh') and not executable('no-such-program') then\nlsp.server('a', { cmd = 'sh', filetypes = 'rust', settings = { b = 1 } }) end set.shiftwidth = 2\nkeymap('n', 'Q', ':q')\ntreesitter.install { 'rust', 'klingon' }\nnonsense()").unwrap();
         setup.run();
+        let servers = vec![Server { name: "a".into(), cmd: vec!["sh".into()], filetypes: vec!["rust".into()], settings: "{\"b\":1}".into(), ..Server::default() }];
         let keymaps = vec![Keymap { modes: "n".into(), keys: "Q".into(), to: ":q".into() }];
         assert_eq!(
             all(&mut setup),
             [
-                News::Wrong("init.lua:4: attempt to call a nil value (global 'nonsense')".into()),
-                News::Init { set: vec!["shiftwidth=2".into()], keymaps },
+                News::Wrong("init.lua:5: attempt to call a nil value (global 'nonsense')".into()),
+                News::Init { set: vec!["shiftwidth=2".into()], keymaps, servers },
                 News::Languages,
                 News::Wrong("klingon has no colors: Eshvi has no grammar of this name".into()),
             ]

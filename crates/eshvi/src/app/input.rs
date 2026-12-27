@@ -94,6 +94,11 @@ impl Window {
                     if key == Key::Escape {
                         self.messages.dismiss_all(&mut self.editor);
                     }
+                    let page = if key == Key::F { 1.0 } else { -1.0 };
+                    if modifiers.ctrl && !modifiers.shift && matches!(key, Key::F | Key::B) && self.help.docs_scroll() {
+                        self.help.view.scroll_doc(page);
+                        continue;
+                    }
                     if let Some(k) = self.keys.key(key, physical_key, modifiers) {
                         keys += &k;
                     }

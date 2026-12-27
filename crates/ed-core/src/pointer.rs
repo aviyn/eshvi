@@ -79,6 +79,13 @@ impl Core {
         }
     }
 
+    /// End whatever is being typed or selected.
+    pub(crate) fn end_typing(&mut self) {
+        self.cancel();
+        self.end_visual();
+        self.leave_insert();
+    }
+
     /// Put the cursor at a byte of the text, with a selection's end.
     fn put_cursor(&mut self, at: usize) {
         if matches!(self.view().state.mode(), Mode::Insert | Mode::Replace) {

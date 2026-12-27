@@ -139,6 +139,7 @@ mod tests {
             relative_number: false,
             cursors: vec![],
             lines: vec![],
+            within: vec![],
         });
         Frame { views: views.collect(), dividers, active: ViewId(1), mode: Mode::Normal, zoomed: false, recording: None }
     }

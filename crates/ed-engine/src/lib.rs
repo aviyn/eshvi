@@ -3,6 +3,7 @@
 
 mod clipboard;
 mod colors;
+mod completion;
 mod disk;
 mod engine;
 mod frame;
@@ -19,6 +20,7 @@ use ed_syntax::Languages;
 
 pub use clipboard::System;
 pub use ed_core::{places, Cells, Clipboard, Private};
+pub use ed_lsp::program;
 
 /// What an engine starts with.
 pub struct Start {
@@ -26,6 +28,8 @@ pub struct Start {
     pub folder: PathBuf,
     /// Where copies of unsaved text go.
     pub recovery: PathBuf,
+    /// Where each language server's log is.
+    pub logs: PathBuf,
     pub clipboard: Box<dyn Clipboard>,
     pub layout: Box<dyn Layout>,
     /// Which languages there are. The GUI has the same ones.
@@ -39,6 +43,8 @@ enum In {
     Command(Command),
     /// There are colors that it stopped waiting for.
     Colors,
+    /// A language server said something.
+    Servers,
     /// Nobody sends commands any more.
     Gone,
 }

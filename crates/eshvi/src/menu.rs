@@ -28,6 +28,13 @@ pub enum Act {
     ZoomOut,
     ActualSize,
     GoToFile,
+    Definition,
+    References,
+    Symbols,
+    ProjectSymbols,
+    Problems,
+    NextProblem,
+    PreviousProblem,
     NextTab,
     PreviousTab,
     SplitRight,
@@ -105,7 +112,23 @@ pub const MENUS: [(&str, &[Item]); 5] = [
             Of("Actual Size", "⌘0", Act::ActualSize),
         ],
     ),
-    ("Go", &[Of("Go to File…", "⌘P", Act::GoToFile), Line, Of("Next Tab", "⇧⌘]", Act::NextTab), Of("Previous Tab", "⇧⌘[", Act::PreviousTab)]),
+    (
+        "Go",
+        &[
+            Of("Go to File…", "⌘P", Act::GoToFile),
+            Of("Go to Definition", "F12", Act::Definition),
+            Of("Go to References", "⇧F12", Act::References),
+            Of("Go to Symbol in File…", "⇧⌘O", Act::Symbols),
+            Of("Go to Symbol in Project…", "", Act::ProjectSymbols),
+            Line,
+            Of("Problems…", "⇧⌘M", Act::Problems),
+            Of("Next Problem", "F8", Act::NextProblem),
+            Of("Previous Problem", "⇧F8", Act::PreviousProblem),
+            Line,
+            Of("Next Tab", "⇧⌘]", Act::NextTab),
+            Of("Previous Tab", "⇧⌘[", Act::PreviousTab),
+        ],
+    ),
     (
         "Window",
         &[
@@ -124,11 +147,14 @@ pub const QUIT: (&str, Act) = ("⌘Q", Act::Quit);
 /// What a key does by its shortcut. (On macOS the menu bar takes most of them before the window
 /// hears of the key.)
 pub fn of_key(key: egui::Key, m: egui::Modifiers) -> Option<Act> {
-    if !m.mac_cmd {
-        return None;
-    }
-    let name = ui::input::key_char(key, false)?.to_ascii_uppercase().to_string();
-    let pressed = ui::shortcut::Shortcut { cmd: true, shift: m.shift, alt: m.alt, ctrl: m.ctrl, key: name };
+    // (F12 and its like go without ⌘.)
+    let function = Some(key.name()).filter(|n| n.len() > 1 && n.starts_with('F') && n[1..].chars().all(|c| c.is_ascii_digit()));
+    let name = match function {
+        Some(name) => name.to_owned(),
+        None if m.mac_cmd => ui::input::key_char(key, false)?.to_ascii_uppercase().to_string(),
+        None => return None,
+    };
+    let pressed = ui::shortcut::Shortcut { cmd: m.mac_cmd, shift: m.shift, alt: m.alt, ctrl: m.ctrl, key: name };
     let items = MENUS.iter().flat_map(|(_, items)| items.iter());
     let all = items.filter_map(|i| if let Of(_, keys, act) = i { Some((*keys, *act)) } else { None }).chain([SETTINGS, QUIT]);
     let found = |(keys, act)| (ui::shortcut::parse_shortcut(keys).as_ref() == Some(&pressed)).then_some(act);

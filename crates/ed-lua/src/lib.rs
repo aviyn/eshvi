@@ -1,8 +1,9 @@
-//! Eshvi's Lua. For now that is `init.lua` with `set`, `keymap`, `treesitter.install` and
-//! `language.add`; plugins and macros are to come.
+//! Eshvi's Lua. For now that is `init.lua` with `set`, `keymap`, `treesitter.install`,
+//! `language.add` and `lsp.server`; plugins and macros are to come.
 //!
-//! Lua code gets no files, programs, network or clock. `init.lua` may name languages (and
-//! later servers), which the app then installs or starts; it can't do either itself.
+//! Lua code gets no files, programs, network or clock. `init.lua` may name languages and
+//! servers, which the app then installs or starts; it can't do either itself. All it can ask of
+//! the world outside is whether there is a program (`executable`).
 
 use std::cell::RefCell;
 use std::path::Path;
@@ -10,6 +11,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use mlua::{HookTriggers, Lua, LuaOptions, StdLib, Value, VmState};
+use serde_json::Value as Json;
 
 /// How long `init.lua` may take, and how much memory.
 const TIME: Duration = Duration::from_secs(2);
@@ -26,6 +28,21 @@ pub struct Init {
     pub keymaps: Vec<[String; 3]>,
     /// `language.add`, in order.
     pub languages: Vec<Language>,
+    /// `lsp.server`, in order.
+    pub servers: Vec<Server>,
+}
+
+/// `lsp.server("rust_analyzer", { cmd = { "rust-analyzer" }, filetypes = { "rust" }, … })`:
+/// what isn't said is `None` or empty.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Server {
+    pub name: String,
+    pub cmd: Vec<String>,
+    pub filetypes: Vec<String>,
+    pub root_markers: Vec<String>,
+    pub settings: Option<Json>,
+    pub init_options: Option<Json>,
+    pub env: Vec<(String, String)>,
 }
 
 /// `language.add("mylang", { extensions = { "ml1" }, comment = "#", indent = 2, grammar = … })`:
@@ -65,23 +82,24 @@ pub enum Place {
     Path(String),
 }
 
-/// Run `init.lua`. An error (its line, and what is wrong) leaves what was asked for before it;
-/// there being no such file is none.
-pub fn init(path: &Path) -> (Init, Option<String>) {
+/// Run `init.lua`, or `without` when there is no such file. An error (its line, and what is
+/// wrong) leaves what was asked for before it. `is_program` says whether there is a program of a
+/// name.
+pub fn init(path: &Path, without: &str, is_program: fn(&str) -> bool) -> (Init, Option<String>) {
     match std::fs::read(path) {
-        Ok(code) => run(&code, TIME),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Init::default(), None),
+        Ok(code) => run(&code, TIME, is_program),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => run(without.as_bytes(), TIME, is_program),
         Err(e) => (Init::default(), Some(format!("init.lua can't be read: {e}"))),
     }
 }
 
-fn run(code: &[u8], time: Duration) -> (Init, Option<String>) {
+fn run(code: &[u8], time: Duration, is_program: fn(&str) -> bool) -> (Init, Option<String>) {
     let init = Rc::new(RefCell::new(Init::default()));
-    let error = evaluate(code, time, &init).err().map(|e| message(&e));
+    let error = evaluate(code, time, is_program, &init).err().map(|e| message(&e));
     (init.take(), error)
 }
 
-fn evaluate(code: &[u8], time: Duration, init: &Rc<RefCell<Init>>) -> mlua::Result<()> {
+fn evaluate(code: &[u8], time: Duration, is_program: fn(&str) -> bool, init: &Rc<RefCell<Init>>) -> mlua::Result<()> {
     let lua = Lua::new_with(StdLib::TABLE | StdLib::STRING | StdLib::MATH | StdLib::UTF8, LuaOptions::default())?;
     lua.set_memory_limit(MEMORY)?;
     let globals = lua.globals();
@@ -138,6 +156,18 @@ fn evaluate(code: &[u8], time: Duration, init: &Rc<RefCell<Init>>) -> mlua::Resu
         Ok(())
     })?)?;
     globals.set("language", language)?;
+    let lsp = lua.create_table()?;
+    let asked = init.clone();
+    lsp.set("server", lua.create_function(move |lua, (name, says): (Value, Value)| {
+        let new = server(&name, &says).map_err(|what| wrong(lua, &format!("lsp.server: {what}")))?;
+        asked.borrow_mut().servers.push(new);
+        Ok(())
+    })?)?;
+    globals.set("lsp", lsp)?;
+    globals.set("executable", lua.create_function(move |lua, name: Value| {
+        let name = text(&name).ok_or_else(|| wrong(lua, "executable takes a program's name, as in executable(\"clangd\")"))?;
+        Ok(is_program(&name))
+    })?)?;
     let end = Instant::now() + time;
     lua.set_hook(HookTriggers::new().every_nth_instruction(10_000), move |lua, _| {
         if Instant::now() < end {
@@ -200,6 +230,56 @@ fn grammar(value: &Value) -> Result<Grammar, String> {
     Ok(Grammar { place, dir })
 }
 
+/// What `lsp.server` was given, or what is wrong with it.
+fn server(name: &Value, says: &Value) -> Result<Server, String> {
+    // (Its log is a file of this name.)
+    let name = text(name).filter(|n| !n.starts_with('.') && n.chars().all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c)));
+    let name = name.ok_or("a server's name has letters, digits, _, - and ., as in lsp.server(\"clangd\", { cmd = { \"clangd\" }, filetypes = { \"c\" } })")?;
+    let mut new = Server { name, ..Server::default() };
+    for (key, value) in fields(says).ok_or("after the name comes a table, such as { cmd = { \"clangd\" }, filetypes = { \"c\" } }")? {
+        match key.as_str() {
+            "cmd" => new.cmd = strings(&value).ok_or("cmd is a list of the program and its arguments, such as { \"clangd\", \"--log=error\" }")?,
+            "filetypes" => new.filetypes = strings(&value).ok_or("filetypes is a list of languages, such as { \"c\", \"cpp\" }")?,
+            "root_markers" => new.root_markers = strings(&value).ok_or("root_markers is a list of files that a project's folder has, such as { \"Cargo.toml\", \".git\" }")?,
+            "settings" => new.settings = Some(json(&value, 0).map_err(|e| format!("settings {e}"))?),
+            "init_options" => new.init_options = Some(json(&value, 0).map_err(|e| format!("init_options {e}"))?),
+            "env" => {
+                let wrong = "env is a table of names and texts, such as { RUST_LOG = \"error\" }";
+                new.env = fields(&value).ok_or(wrong)?.into_iter().map(|(k, v)| Some((k, v.as_string()?.to_str().ok()?.to_owned()))).collect::<Option<_>>().ok_or(wrong)?;
+            }
+            _ => return Err(format!("there is no {key} (but cmd, filetypes, root_markers, settings, init_options and env)")),
+        }
+    }
+    if new.cmd.first().is_none_or(|c| c.is_empty()) {
+        return Err("it needs a cmd: the program to run, such as { \"clangd\" }".into());
+    }
+    if new.filetypes.is_empty() {
+        return Err("it needs filetypes: the languages it is for, such as { \"c\", \"cpp\" }".into());
+    }
+    Ok(new)
+}
+
+/// A value in JSON. (An empty table is an empty list, as it is in Neovim.)
+fn json(value: &Value, depth: usize) -> Result<Json, String> {
+    if depth > 50 {
+        return Err("has too many tables in each other".into());
+    }
+    match value {
+        Value::Boolean(b) => Ok((*b).into()),
+        Value::Integer(n) => Ok((*n).into()),
+        Value::Number(n) => serde_json::Number::from_f64(*n).map(Json::Number).ok_or_else(|| "has a number that isn't one".into()),
+        Value::String(s) => s.to_str().map(|s| s.to_owned().into()).map_err(|_| "has text that isn't UTF-8".into()),
+        Value::Table(t) if t.pairs::<Value, Value>().count() == t.raw_len() => {
+            t.sequence_values::<Value>().map(|v| json(&v.map_err(|e| e.to_string())?, depth + 1)).collect::<Result<_, _>>().map(Json::Array)
+        }
+        Value::Table(_) => {
+            let all = fields(value).ok_or("has a table that is neither a list nor all names")?;
+            all.into_iter().map(|(k, v)| Ok((k, json(&v, depth + 1)?))).collect::<Result<_, String>>().map(Json::Object)
+        }
+        other => Err(format!("has a {}, which a server can't be sent", other.type_name())),
+    }
+}
+
 /// Text, if there is any.
 fn text(value: &Value) -> Option<String> {
     Some(value.as_string()?.to_str().ok()?.to_owned()).filter(|s| !s.is_empty())
@@ -255,8 +335,12 @@ fn message(error: &mlua::Error) -> String {
 mod tests {
     use super::*;
 
+    fn none(_: &str) -> bool {
+        false
+    }
+
     fn ran(code: &str) -> (Vec<String>, Option<String>) {
-        let (init, error) = run(code.as_bytes(), Duration::from_millis(300));
+        let (init, error) = run(code.as_bytes(), Duration::from_millis(300), none);
         (init.grammars, error)
     }
 
@@ -271,13 +355,13 @@ mod tests {
 
     #[test]
     fn options_and_keys() {
-        let (init, error) = run(b"set.shiftwidth = 4\nset.relativenumber = true\nset.wrap = false\nkeymap('n', '<Space>ff', ':PickFiles')\nkeymap({ 'n', 'v' }, 'H', '^')", TIME);
+        let (init, error) = run(b"set.shiftwidth = 4\nset.relativenumber = true\nset.wrap = false\nkeymap('n', '<Space>ff', ':PickFiles')\nkeymap({ 'n', 'v' }, 'H', '^')", TIME, none);
         assert_eq!(error, None);
         assert_eq!(init.set, ["shiftwidth=4", "relativenumber", "nowrap"]);
         let keymaps = [["n", "<Space>ff", ":PickFiles"], ["nv", "H", "^"]].map(|m| m.map(String::from));
         assert_eq!(init.keymaps, keymaps);
         for bad in ["set.wrap = 'no'", "set.wrap = nil", "set.shiftwidth = 1.5", "set['a b'] = 1", "local w = set.wrap", "keymap('z', 'a', 'b')", "keymap('n', 'a')", "keymap('n', '', 'b')", "keymap('n', 'a', function() end)"] {
-            let (init, error) = run(format!("\n{bad}").as_bytes(), TIME);
+            let (init, error) = run(format!("\n{bad}").as_bytes(), TIME, none);
             assert!(init == Init::default() && error.as_deref().is_some_and(|e| e.starts_with("init.lua:2: ")), "{bad}: {error:?}");
         }
     }
@@ -290,6 +374,7 @@ mod tests {
                 language.add("other", { indent = "tab", extensions = "o", grammar = { path = "~/src/x" } })
                 language.add("rust", {})"##,
             TIME,
+            none,
         );
         assert_eq!(error, None);
         let first = Language {
@@ -323,9 +408,54 @@ mod tests {
             ("'x', { grammar = { url = 'https://example.org' } }", "needs its revision"),
             ("'x', { grammar = { url = 'u', revision = 'r', path = 'p' } }", "grammar is {"),
         ] {
-            let (init, error) = run(format!("\nlanguage.add({bad})").as_bytes(), TIME);
+            let (init, error) = run(format!("\nlanguage.add({bad})").as_bytes(), TIME, none);
             assert!(init.languages.is_empty() && error.as_deref().is_some_and(|e| e.starts_with("init.lua:2: language.add: ") && e.contains(says)), "{bad}: {error:?}");
         }
+    }
+
+    #[test]
+    fn servers_are_added() {
+        let (init, error) = run(
+            br##"if executable("there") then
+                    lsp.server("rust_analyzer", { cmd = { "ra", "-v" }, filetypes = { "rust" }, root_markers = { "Cargo.toml", ".git" },
+                        settings = { ["rust-analyzer"] = { check = { command = "clippy" }, n = { 1, 2.5, true }, none = {} } },
+                        init_options = {}, env = { B = "2", A = "" } })
+                end
+                if executable("gone") then lsp.server("gone", { cmd = "gone", filetypes = "c" }) end
+                lsp.server("clangd", { cmd = "clangd", filetypes = { "c", "cpp" } })"##,
+            TIME,
+            |name| name == "there",
+        );
+        assert_eq!(error, None);
+        let list = |all: &[&str]| all.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let first = Server {
+            name: "rust_analyzer".into(),
+            cmd: list(&["ra", "-v"]),
+            filetypes: list(&["rust"]),
+            root_markers: list(&["Cargo.toml", ".git"]),
+            settings: Some(serde_json::json!({ "rust-analyzer": { "check": { "command": "clippy" }, "n": [1, 2.5, true], "none": [] } })),
+            init_options: Some(serde_json::json!([])),
+            env: vec![("A".into(), "".into()), ("B".into(), "2".into())],
+        };
+        assert_eq!(init.servers, [first, Server { name: "clangd".into(), cmd: list(&["clangd"]), filetypes: list(&["c", "cpp"]), ..Server::default() }]);
+        for (bad, says) in [
+            ("'../x', {}", "letters, digits"),
+            ("'x'", "comes a table"),
+            ("'x', { filetypes = 'c' }", "needs a cmd"),
+            ("'x', { cmd = '', filetypes = 'c' }", "needs a cmd"),
+            ("'x', { cmd = 'x' }", "needs filetypes"),
+            ("'x', { cmd = { 1 } }", "cmd is a list"),
+            ("'x', { root = 'x' }", "there is no root "),
+            ("'x', { env = { A = 1 } }", "env is a table"),
+            ("'x', { settings = { f = function() end } }", "settings has a function"),
+            ("'x', { settings = { 1, a = 2 } }", "settings has a table that is neither"),
+            ("'x', { settings = _G }", "settings has"),
+            ("'x', { init_options = 1/0 }", "init_options has a number"),
+        ] {
+            let (init, error) = run(format!("\nlsp.server({bad})").as_bytes(), TIME, none);
+            assert!(init.servers.is_empty() && error.as_deref().is_some_and(|e| e.starts_with("init.lua:2: lsp.server: ") && e.contains(says)), "{bad}: {error:?}");
+        }
+        assert!(run(b"executable()", TIME, none).1.unwrap().starts_with("init.lua:1: executable takes"));
     }
 
     #[test]
@@ -356,8 +486,10 @@ mod tests {
     }
 
     #[test]
-    fn no_file_asks_for_nothing() {
-        assert_eq!(init(Path::new("/no/such/init.lua")), (Init::default(), None));
-        assert!(init(&std::env::temp_dir()).1.unwrap().contains("can't be read"));
+    fn there_need_be_no_file() {
+        let gone = Path::new("/no/such/init.lua");
+        assert_eq!(init(gone, "", none), (Init::default(), None));
+        assert_eq!(init(gone, "treesitter.install 'go'", none).0.grammars, ["go"], "what is said without one");
+        assert!(init(&std::env::temp_dir(), "", none).1.unwrap().contains("can't be read"));
     }
 }

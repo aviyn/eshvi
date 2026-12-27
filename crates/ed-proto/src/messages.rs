@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use crate::{Area, Cursor, Divider, FileId, Mode, Pos, Side, ViewId};
+use crate::{Area, Completion, Cursor, Divider, FileId, Mode, Picker, PickerItem, Popup, Pos, Problems, Progress, Server, Severity, Side, Signatures, ViewId};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -52,6 +52,12 @@ pub enum Command {
     Configure { set: Vec<String>, keymaps: Vec<Keymap> },
     /// A language can be colored now that couldn't be before, or is another one.
     LanguagesChanged,
+    /// The language servers that `init.lua` adds. Those that are as before go on.
+    Servers(Vec<Server>),
+    /// Accept this item of the completion menu.
+    Complete(usize),
+    /// Something else is typed in a picker that is `live`. The answer has the same number.
+    PickerQuery { id: u64, text: String },
     /// Look whether files were changed on disk (the window has the keyboard again).
     CheckFiles,
     Quit(Unsaved),
@@ -75,6 +81,14 @@ pub enum Do {
     PreviousTab,
     SplitRight,
     SplitDown,
+    Definition,
+    References,
+    NextProblem,
+    PreviousProblem,
+    /// Pickers for the names in the file or the project, and for what is wrong.
+    Symbols,
+    ProjectSymbols,
+    Problems,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +149,19 @@ pub enum Event {
     Languages { what: Languages, names: Vec<String> },
     /// `:PickFiles`
     PickFiles,
+    /// Choose one of these places.
+    Pick(Picker),
+    /// What there is for the `PickerQuery` with this number.
+    PickerItems { id: u64, items: Vec<PickerItem> },
+    /// About what the cursor is on, or nothing any more.
+    Popup(Option<Popup>),
+    /// The call that is being typed, for the cursor of the active split.
+    Signatures(Option<Signatures>),
+    Completion(Option<Completion>),
+    /// The files that have problems, open or not.
+    Problems(Vec<Problems>),
+    /// What the language servers work on.
+    Progress(Vec<Progress>),
     /// The engine is through: close the window.
     Exited,
 }
@@ -200,6 +227,8 @@ pub struct ViewFrame {
     pub cursors: Vec<Cursor>,
     /// Those that are on the screen, from `top_line` on.
     pub lines: Vec<StyledLine>,
+    /// The names of the code around the cursor, such as a class and its function.
+    pub within: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -209,6 +238,8 @@ pub struct StyledLine {
     pub text: Arc<str>,
     /// In the order they go on top of each other.
     pub spans: Vec<Span>,
+    /// The worst that is wrong in it.
+    pub problem: Option<Severity>,
 }
 
 /// A part of a line that has a name. Which color a name has is the GUI's to say.
@@ -226,3 +257,5 @@ pub const SELECTION: &str = "selection";
 pub const SEARCH_MATCH: &str = "search.match";
 /// The match that the cursor would go to, or that `:s///c` asks about.
 pub const SEARCH_CURRENT: &str = "search.current";
+/// Code that nothing uses, beside the names of `Severity::span`.
+pub const UNUSED: &str = "diagnostic.unused";

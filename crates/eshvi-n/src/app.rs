@@ -54,7 +54,7 @@ use ui::status_bar::mode_color;
 use crate::style::{self, panel_bg, Chrome, Glyph};
 use tabs::problems_filter_id;
 use ui::style::digits_middle;
-use ui::tab_strip::{cut_title, paint_tab, show_strip_tooltip, tab_width, truncate_chars, TabLook};
+use ui::tab_strip::{cut_title, paint_tab, show_strip_tooltip, tab_width, TabLook};
 use diff::Include;
 
 pub const DEFAULT_FONT_SIZE: f32 = 13.0;
@@ -1640,12 +1640,14 @@ impl VimApp {
             self.popup_anchor = self.editor.cursor_screen_pos();
         }
         if !maximized && picker::editor_popups_shown(self.picker.is_open(), &mut self.lsp) {
+            let syntax = self.lsp.syntax();
             let pc = PopupCtx {
                 editor: &self.editor,
                 fonts: &self.grid_fonts,
                 metrics: m,
                 screen: rect,
                 cursor: cell_pos(self.popup_anchor.0, self.popup_anchor.1),
+                syntax: syntax.as_deref().map(|t| t as _),
             };
             let rects = self.lsp.show(&ctx, &pc);
             self.popup_rects.extend(rects);

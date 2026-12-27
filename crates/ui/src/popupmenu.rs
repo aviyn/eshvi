@@ -83,6 +83,9 @@ pub struct PopupMenuView {
     on_request: bool,
     /// What was asked for: the item's index and its Markdown.
     requested: Option<(i64, String)>,
+    /// The top left of the cell where the word starts, in points, where the text isn't on one
+    /// grid (Eshvi's splits): it goes before the menu's own row and column.
+    pub at: Option<Pos2>,
     /// Where the editor's text ends (the native status bar's top), when the
     /// grid goes on under it: the menu and its documentation stay above.
     pub bottom: Option<f32>,
@@ -183,6 +186,7 @@ impl PopupMenuView {
         // Top-left of the anchor cell, in points. Grid -1 means the external
         // cmdline: anchor under (above, at the bottom) the cmdline box at byte column `col`.
         let (anchor_cell, prefer_above) = match (pm.grid, cmdline) {
+            _ if self.at.is_some() => (self.at.unwrap_or_default(), false),
             (g, Some(c)) if g < 0 => {
                 let p = c.pos_of_byte(pm.col.max(0) as usize);
                 if c.at_bottom {

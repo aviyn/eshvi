@@ -59,7 +59,7 @@ pub enum Out {
     Open { path: String, split: Option<Side>, at: Option<Pos> },
     /// Read the file again (`Core::reload`).
     Read { file: FileId },
-    /// For the language server, or the completion menu.
+    /// For the language servers.
     Ask { what: Ask, view: ViewId, file: FileId, pos: Pos },
     /// `:TSInstall` and its like, with the languages it names.
     Languages { what: Languages, names: Vec<String> },
@@ -71,7 +71,7 @@ pub enum Out {
     Quit,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ask {
     /// `gd`
     Definition,
@@ -86,11 +86,17 @@ pub enum Ask {
     /// `]d` and `[d`
     NextDiagnostic,
     PreviousDiagnostic,
-    /// `Ctrl-Space`
-    Complete,
-    /// `Ctrl-n` and `Ctrl-p`
-    NextCompletion,
-    PreviousCompletion,
+    /// `:PickSymbols`, `:PickProjectSymbols` and `:PickProblems`
+    Symbols,
+    ProjectSymbols,
+    Problems,
+    /// `:Rename name`
+    Rename(String),
+    Format,
+    /// `:LspInfo`, `:LspRestart` and `:LspLog`
+    Info,
+    Restart,
+    Log,
 }
 
 /// What `/` or `n` looks for.
@@ -435,18 +441,34 @@ impl Core {
             id
         });
         let before = self.view().file;
+        if at.is_some() {
+            self.end_typing();
+        }
+        let from = self.place();
         if let Some(side) = split {
             self.split(side);
         }
         self.show(id);
         if let Some(pos) = at {
             self.jump_to(pos);
+            if self.place() != from {
+                self.view_mut().jumps.leave(from);
+            }
+            self.reveal(self.active);
         }
         // The empty file that Eshvi starts with was only there because one has to be.
         if before != id && self.get(before).is_some_and(File::untouched) && self.views.values().all(|v| v.file != before) {
             self.forget(before);
         }
         self.sync();
+        id
+    }
+
+    /// A file that was read gets a tab, and nothing else changes. Its path isn't open yet.
+    pub fn add_file(&mut self, path: &str, contents: &str) -> FileId {
+        let id = FileId(self.id());
+        // (After those that were added before it.)
+        self.files.push(File::new(id, Some(path.to_owned()), contents, self.options.indent));
         id
     }
 
@@ -482,14 +504,59 @@ impl Core {
         let (old, new) = (old.text.to_text(), new.text.to_text());
         if old != new {
             // Only what is between the start and the end they share, so that marks stay.
-            let same = |a: &mut dyn Iterator<Item = (char, char)>| a.take_while(|(a, b)| a == b).map(|(a, _)| a.len_utf8()).sum::<usize>();
-            let start = same(&mut old.chars().zip(new.chars()));
-            let end = same(&mut old[start..].chars().rev().zip(new[start..].chars().rev()));
+            let start = alike(old.chars(), new.chars());
+            let end = alike(old[start..].chars().rev(), new[start..].chars().rev());
             self.change(file, vec![(start..old.len() - end, new[start..new.len() - end].to_owned())]);
         }
         let file = self.files.iter_mut().find(|f| f.id == file).expect("it was there");
         file.history.close();
         self.sync();
+    }
+
+    /// Make changes that a language server says, each to the text as it is now. What is being
+    /// typed goes on, and undoing it undoes them too.
+    pub fn apply(&mut self, id: FileId, mut changes: Vec<(Range<Pos>, String)>) -> Result<(), String> {
+        let Some(file) = self.get(id) else { return Err("The file isn't open any more".into()) };
+        let inserting = self.view().file == id && matches!(self.view().state.mode(), vimlet::Mode::Insert | vimlet::Mode::Replace);
+        // (Those lines are where the insertion started, for vimlet.)
+        if inserting && (self.keys.in_block || self.view().state.mode() == vimlet::Mode::Replace) {
+            return Err("The text can't be changed elsewhere while several lines are typed into, or replaced".into());
+        }
+        changes.sort_by_key(|(range, _)| (range.start, range.end));
+        let mut all: Vec<(Range<usize>, String)> = Vec::new();
+        for (range, new) in changes {
+            let (start, end) = (file.text.at(range.start), file.text.at(range.end));
+            if start > end || all.last().is_some_and(|(before, _)| before.end > start) {
+                return Err("The language server's changes don't fit together, and none was made".into());
+            }
+            // Only what is different, so that marks and the cursor stay.
+            let new = new.replace("\r\n", "\n");
+            let old = file.text.slice(start..end);
+            let head = alike(old.chars(), new.chars());
+            let tail = alike(old[head..].chars().rev(), new[head..].chars().rev());
+            all.push((start + head..end - tail, new[head..new.len() - tail].to_owned()));
+        }
+        all.retain(|(range, new)| !range.is_empty() || !new.is_empty());
+        // A cursor in a changed part stays in its line.
+        let inside = |at: usize| all.iter().any(|(r, _)| r.start < at && at < r.end);
+        let cursors: Vec<(ViewId, Pos)> = self.views.iter().filter(|(_, v)| v.file == id && inside(v.cursor)).map(|(view, v)| (*view, file.text.pos(v.cursor))).collect();
+        if inserting {
+            let start = self.keys.insert_start;
+            let before = all.iter().filter(|(r, _)| r.end <= start && r.start < start);
+            self.keys.insert_start = before.fold(start, |at, (r, new)| at + new.len() - r.len());
+        }
+        self.change(id, all);
+        for (view, pos) in cursors {
+            let at = self.get(id).map_or(0, |f| f.text.at(pos));
+            self.views.get_mut(&view).expect("it was there").cursor = at;
+        }
+        if !inserting && self.view().file == id {
+            let on = self.on_character(self.view().cursor);
+            self.view_mut().cursor = on;
+        }
+        self.sync();
+        self.reveal(self.active);
+        Ok(())
     }
 
     /// Write a file to its own path, or to `path`.
@@ -684,6 +751,11 @@ impl Core {
         self.global_marks.values_mut().filter(|m| m.file == Some(file)).for_each(|m| m.file = None);
         self.out.push(Out::Closed { file });
     }
+}
+
+/// How many bytes both start with.
+fn alike(a: impl Iterator<Item = char>, b: impl Iterator<Item = char>) -> usize {
+    a.zip(b).take_while(|(a, b)| a == b).map(|(a, _)| a.len_utf8()).sum()
 }
 
 impl Default for Core {

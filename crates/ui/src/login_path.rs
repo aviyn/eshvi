@@ -1,11 +1,12 @@
 //! Apps opened from the Finder or the Dock get launchd's PATH
 //! (`/usr/bin:/bin:/usr/sbin:/sbin`): no Homebrew, no `~/.local/bin`, so
-//! `nvim` isn't found, nor the tools Neovim runs (LSP servers, formatters,
-//! git). Started without a terminal, take PATH from the user's shell, the
-//! one a terminal would have. They also start in `/`: work from the home
+//! `nvim` isn't found, nor language servers, formatters and git. Started
+//! without a terminal, take PATH from the user's shell, the one a terminal
+//! would have. They also start in `/`: work from the home
 //! folder instead, as a terminal would (relative paths, `:e`, terminals).
 
 use std::io::{IsTerminal, Read};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -33,7 +34,13 @@ pub fn from_finder(named: bool) -> bool {
         // SAFETY: takes nothing and can't fail.
         return unsafe { libc::getppid() } == 1;
     }
-    !named && !std::io::stdin().is_terminal() && std::env::current_dir().is_ok_and(|d| crate::last_windows::is_home_or_root(&d))
+    !named && !std::io::stdin().is_terminal() && std::env::current_dir().is_ok_and(|d| is_home_or_root(&d))
+}
+
+/// Folders that no work is in, where apps are started.
+pub fn is_home_or_root(folder: &Path) -> bool {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    folder.parent().is_none() || home.is_some_and(|h| folder == h || h.canonicalize().is_ok_and(|h| folder == h))
 }
 
 /// From `/`, where the Finder starts apps, to the home folder.
@@ -41,7 +48,7 @@ pub fn go_home() {
     if !cfg!(unix) || std::io::stdin().is_terminal() {
         return;
     }
-    if std::env::current_dir().is_ok_and(|d| d == std::path::Path::new("/")) {
+    if std::env::current_dir().is_ok_and(|d| d == Path::new("/")) {
         if let Some(home) = std::env::var_os("HOME") {
             let _ = std::env::set_current_dir(home);
         }

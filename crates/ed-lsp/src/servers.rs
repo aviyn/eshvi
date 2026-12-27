@@ -1,0 +1,936 @@
+//! All servers and the files they know. Nothing here waits: questions go out, and the answers
+//! are there later (`hear`).
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::Write;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ed_proto::{Diagnostic, Edit, FileId, Pos, Problems, Progress, Severity, Signatures};
+use ropey::Rope;
+use serde_json::{json, Value};
+
+use crate::client::{Client, Pending, State};
+use crate::position::{self, moved, Encoding};
+use crate::process::{self, Process, Said};
+use crate::read::{self, Change, Item, Location, Symbol, Texts};
+use crate::{uri, Config};
+
+/// How often a server that ended by itself is started again, and how long after.
+const RESTARTS: [Duration; 3] = [Duration::from_millis(100), Duration::from_secs(1), Duration::from_secs(3)];
+/// Once one server answered, the others have this long.
+const PATIENCE: Duration = Duration::from_secs(1);
+/// How many changes are remembered, to move along what was said of the text before them.
+const REMEMBERED: usize = 4000;
+/// More changes than this at once are sent as the whole text.
+const MANY: usize = 500;
+/// How long the servers have to end when Eshvi does.
+const GOODBYE: Duration = Duration::from_millis(400);
+
+#[derive(Clone, Debug)]
+pub enum Question {
+    Hover(Pos),
+    Definition(Pos),
+    References(Pos),
+    Implementation(Pos),
+    /// `typed`: the character that brought it up; `again`: there was one already.
+    Signature { at: Pos, typed: Option<char>, again: bool },
+    Complete { at: Pos, typed: Option<char> },
+    Symbols,
+    ProjectSymbols(String),
+    Rename(Pos, String),
+    /// How many columns an indentation has, and whether it is spaces.
+    Format { columns: u32, spaces: bool },
+}
+
+/// What a request was for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum What {
+    Start,
+    Stop,
+    Hover,
+    Places,
+    Signature,
+    Complete(Pos),
+    Resolve(Pos),
+    Symbols,
+    ProjectSymbols,
+    Rename,
+    Format,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Answer {
+    /// In Markdown.
+    Hover { server: u64, text: String },
+    Places(Vec<Location>),
+    Signatures(Option<Signatures>),
+    /// `more`: there are others once more is typed. `server` is who can say more of them.
+    Completion { server: u64, items: Vec<Item>, more: bool },
+    Item(Box<Item>),
+    Symbols(Vec<Symbol>),
+    ProjectSymbols(Vec<(Location, String, &'static str, String)>),
+    /// The changes to each file.
+    Renamed(Vec<(PathBuf, Vec<Change>)>),
+    Formatted(Vec<Change>),
+    /// It has none, or won't say, and why if that is known.
+    Nothing(Option<String>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum News {
+    /// To the question `ask`. `last`: no other server will answer it. `stale`: the file was
+    /// changed since; places were moved along.
+    Answer { ask: u64, answer: Answer, last: bool, stale: bool },
+    /// Something else is wrong with some file.
+    Diagnostics,
+    /// They work on something else, or on nothing any more.
+    Progress,
+    Message { error: bool, text: String },
+}
+
+/// A file that is open.
+struct Doc {
+    path: PathBuf,
+    uri: String,
+    language: String,
+    /// The window's folder, if the file is in it.
+    folder: Option<PathBuf>,
+    version: u64,
+    text: Rope,
+    /// The changes until now, each with the version and the text before it.
+    past: VecDeque<(u64, Rope, Edit)>,
+    /// The servers it is for, in the order of the settings, and the version that each has.
+    known: Vec<(u64, u64)>,
+    /// What each server says is wrong, moved along to the text as it is now.
+    diagnostics: Vec<(u64, Vec<Diagnostic>)>,
+}
+
+impl Doc {
+    /// What the server `id` says is wrong now. In the order of the servers, whichever says it first.
+    fn wrong(&mut self, id: u64, all: Vec<Diagnostic>) {
+        self.diagnostics.retain(|(i, _)| *i != id);
+        self.diagnostics.push((id, all));
+        self.diagnostics.sort_by_key(|(id, _)| self.known.iter().position(|(i, _)| i == id));
+    }
+
+    /// Where `pos`, which was in the text of `version`, is now.
+    fn now(&self, version: u64, pos: Pos, after: bool) -> Pos {
+        self.past.iter().filter(|(v, ..)| *v >= version).fold(pos, |pos, (_, _, edit)| moved(pos, edit, after))
+    }
+
+    fn range_now(&self, version: u64, range: Range<Pos>) -> Range<Pos> {
+        let (start, end) = (self.now(version, range.start, false), self.now(version, range.end, true));
+        start..end.max(start)
+    }
+
+    /// The text of `version`, unless that was too long ago.
+    fn text_of(&self, version: u64) -> Option<&Rope> {
+        if version == self.version {
+            return Some(&self.text);
+        }
+        self.past.iter().find(|(v, ..)| *v == version).map(|(_, text, _)| text)
+    }
+}
+
+/// A question that some servers haven't answered yet.
+struct Asked {
+    id: u64,
+    left: usize,
+    /// From when on nobody waits for the rest.
+    until: Option<Instant>,
+}
+
+type Inbox = Receiver<(u64, u64, Said)>;
+
+pub struct Servers {
+    configs: Vec<Arc<Config>>,
+    clients: Vec<Client>,
+    docs: HashMap<FileId, Doc>,
+    asked: Vec<Asked>,
+    last_id: u64,
+    said: Sender<(u64, u64, Said)>,
+    inbox: Inbox,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    /// Where each server's log is.
+    logs: PathBuf,
+    news: Vec<News>,
+}
+
+impl Servers {
+    /// `wake` is called when a server said something.
+    pub fn new(logs: PathBuf, wake: impl Fn() + Send + Sync + 'static) -> Servers {
+        let (said, inbox) = channel();
+        Servers {
+            configs: Vec::new(),
+            clients: Vec::new(),
+            docs: HashMap::new(),
+            asked: Vec::new(),
+            last_id: 0,
+            said,
+            inbox,
+            wake: Arc::new(wake),
+            logs,
+            news: Vec::new(),
+        }
+    }
+
+    // Which servers there are.
+
+    /// These are the servers now. Those that are as before go on.
+    pub fn configure(&mut self, configs: Vec<Config>) {
+        let mut all: Vec<Arc<Config>> = Vec::new();
+        for config in configs {
+            // (Of two with the same name, the last one counts.)
+            all.retain(|c| c.name != config.name);
+            let known = self.configs.iter().find(|c| ***c == config).cloned();
+            all.push(known.unwrap_or_else(|| Arc::new(config)));
+        }
+        self.configs = all;
+        let (stay, go) = std::mem::take(&mut self.clients).into_iter().partition(|c: &Client| self.configs.contains(&c.config));
+        self.clients = stay;
+        self.forget(go);
+        self.attach_all();
+    }
+
+    /// End these servers.
+    fn forget(&mut self, clients: Vec<Client>) {
+        if clients.is_empty() {
+            return;
+        }
+        for client in &clients {
+            self.drop_questions(client.pending.values().map(|p| p.ask).collect());
+            for doc in self.docs.values_mut() {
+                doc.known.retain(|(id, _)| *id != client.id);
+                doc.diagnostics.retain(|(id, _)| *id != client.id);
+            }
+        }
+        self.news.extend([News::Diagnostics, News::Progress]);
+        // (Which can take a moment.)
+        std::thread::spawn(move || say_goodbye(clients));
+    }
+
+    /// Start the servers for `file` again, or all.
+    pub fn restart(&mut self, file: Option<FileId>) -> usize {
+        let of: Option<Vec<u64>> = file.map(|f| self.docs.get(&f).map(|d| d.known.iter().map(|(id, _)| *id).collect()).unwrap_or_default());
+        let (go, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut self.clients).into_iter().partition(|c| of.as_ref().is_none_or(|of| of.contains(&c.id)));
+        self.clients = stay;
+        let count = go.len();
+        self.forget(go);
+        self.attach_all();
+        count
+    }
+
+    fn attach_all(&mut self) {
+        let mut files: Vec<FileId> = self.docs.keys().copied().collect();
+        files.sort();
+        files.into_iter().for_each(|f| self.attach(f));
+    }
+
+    /// Find the servers for a file, and start those that aren't there yet.
+    fn attach(&mut self, file: FileId) {
+        let Some(doc) = self.docs.get(&file) else { return };
+        let mut ids = Vec::new();
+        for config in self.configs.iter().filter(|c| c.filetypes.contains(&doc.language)) {
+            let root = root(config, &doc.path, doc.folder.as_deref());
+            let there = self.clients.iter().find(|c| c.config == *config && c.root == root).map(|c| c.id);
+            ids.push(there.unwrap_or_else(|| {
+                self.last_id += 1;
+                self.clients.push(Client::new(self.last_id, config.clone(), root));
+                self.last_id
+            }));
+        }
+        for id in &ids {
+            let (id, doc) = (*id, self.docs.get_mut(&file).expect("it was there"));
+            if doc.known.iter().any(|(i, _)| *i == id) {
+                continue;
+            }
+            doc.known.push((id, doc.version));
+            doc.known.sort_by_key(|(id, _)| ids.iter().position(|i| i == id));
+            let at = self.at(id).expect("it was just found");
+            if self.clients[at].is_running() {
+                tell_of(&self.clients[at], &self.docs[&file]);
+                self.take_up(at, file);
+            } else if self.clients[at].run == 0 {
+                self.start(at);
+            }
+        }
+    }
+
+    fn at(&self, id: u64) -> Option<usize> {
+        self.clients.iter().position(|c| c.id == id)
+    }
+
+    fn log_of(&self, name: &str) -> PathBuf {
+        self.logs.join(format!("{name}.log"))
+    }
+
+    fn log(&self, name: &str, text: &str) {
+        log::info!("{name}: {text}");
+        if let Some(mut file) = process::open_log(&self.log_of(name)) {
+            let _ = writeln!(file, "[eshvi] {text}");
+        }
+    }
+
+    fn start(&mut self, at: usize) {
+        let log = self.log_of(&self.clients[at].config.name);
+        let client = &mut self.clients[at];
+        client.run += 1;
+        let (id, run, said, wake) = (client.id, client.run, self.said.clone(), self.wake.clone());
+        let hear = move |what| {
+            let _ = said.send((id, run, what));
+            wake();
+        };
+        let config = client.config.clone();
+        match Process::start(&config.cmd, &config.env, &client.root, &log, hear) {
+            Ok(process) => {
+                (client.process, client.state) = (Some(process), State::Starting);
+                client.greet();
+                let text = format!("started {} in {}", config.cmd.join(" "), self.clients[at].root.display());
+                self.log(&config.name, &text);
+            }
+            Err(why) => {
+                self.log(&config.name, &why);
+                self.clients[at].state = State::Off(why.clone());
+                self.news.push(News::Message { error: true, text: format!("{} isn't started: {why}", config.name) });
+            }
+        }
+    }
+
+    // What the files are.
+
+    /// This file is open, has this text, and is in this language. One that was open under another
+    /// name, or in another language, is taken for a new one.
+    pub fn open(&mut self, file: FileId, path: &Path, language: &str, folder: &Path, version: u64, text: Rope) {
+        if self.docs.get(&file).is_some_and(|d| d.path == path && d.language == language) {
+            return;
+        }
+        self.close(file);
+        let doc = Doc {
+            path: path.to_owned(),
+            uri: uri::of(path),
+            language: language.to_owned(),
+            folder: Some(folder.to_owned()).filter(|f| path.starts_with(f)),
+            version,
+            text,
+            past: VecDeque::new(),
+            known: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        self.docs.insert(file, doc);
+        self.attach(file);
+    }
+
+    pub fn close(&mut self, file: FileId) {
+        let Some(doc) = self.docs.remove(&file) else { return };
+        for client in self.clients.iter().filter(|c| c.is_running() && doc.known.iter().any(|(id, _)| *id == c.id)) {
+            client.notify("textDocument/didClose", json!({ "textDocument": { "uri": doc.uri } }));
+        }
+    }
+
+    /// `file` was changed. The servers are told with the next `flush`.
+    pub fn edited(&mut self, file: FileId, version: u64, edits: &[Edit]) {
+        let Some(doc) = self.docs.get_mut(&file) else { return };
+        // (It can have been opened with the last of these made.)
+        let new = version.saturating_sub(doc.version) as usize;
+        for edit in &edits[edits.len().saturating_sub(new)..] {
+            let before = doc.text.clone();
+            position::apply(&mut doc.text, edit);
+            doc.past.push_back((doc.version, before, edit.clone()));
+            doc.version += 1;
+            for d in doc.diagnostics.iter_mut().flat_map(|(_, all)| all) {
+                d.start = moved(d.start, edit, false);
+                d.end = moved(d.end, edit, true).max(d.start);
+            }
+        }
+        debug_assert_eq!(doc.version, version);
+        if doc.past.len() > REMEMBERED {
+            doc.past.drain(..doc.past.len() - REMEMBERED);
+        }
+    }
+
+    /// Tell the servers what was changed.
+    pub fn flush(&mut self) {
+        for doc in self.docs.values_mut() {
+            for (id, known) in doc.known.iter_mut().filter(|(_, known)| *known != doc.version) {
+                let Some(client) = self.clients.iter().find(|c| c.id == *id) else { continue };
+                let sync = &client.can["textDocumentSync"];
+                let kind = sync.as_u64().or(sync["change"].as_u64()).unwrap_or(0);
+                let count = (doc.version - *known) as usize;
+                let changes = match kind {
+                    2 if count <= MANY.min(doc.past.len()) => {
+                        let place = |text: &Rope, pos| position::to_server(text, pos, client.encoding);
+                        let one = |(_, text, edit): &(u64, Rope, Edit)| {
+                            json!({ "range": { "start": place(text, edit.start), "end": place(text, edit.old_end) }, "text": edit.inserted })
+                        };
+                        doc.past.range(doc.past.len() - count..).map(one).collect()
+                    }
+                    0 => Vec::new(),
+                    _ => vec![json!({ "text": whole(&doc.text) })],
+                };
+                *known = doc.version;
+                if client.is_running() && !changes.is_empty() {
+                    client.notify("textDocument/didChange", json!({ "textDocument": { "uri": doc.uri, "version": doc.version }, "contentChanges": changes }));
+                }
+            }
+        }
+    }
+
+    /// `file` was written to disk.
+    pub fn saved(&mut self, file: FileId) {
+        self.flush();
+        let Some(doc) = self.docs.get(&file) else { return };
+        for client in self.clients.iter().filter(|c| c.is_running() && doc.known.iter().any(|(id, _)| *id == c.id)) {
+            let save = &client.can["textDocumentSync"]["save"];
+            // (One that only gives a number for what it wants is told of everything.)
+            if client.can["textDocumentSync"].is_number() || save.is_object() || *save == true {
+                let mut params = json!({ "textDocument": { "uri": doc.uri } });
+                if save["includeText"] == true {
+                    params["text"] = whole(&doc.text).into();
+                }
+                client.notify("textDocument/didSave", params);
+            }
+        }
+    }
+
+    // Questions.
+
+    /// Ask the servers for `file`. The number is what the answers have (`News::Answer`); an error
+    /// is why there will be none. What is asked while something is typed (completion, signatures,
+    /// symbols) is only answered for the last time.
+    pub fn ask(&mut self, file: FileId, question: &Question) -> Result<u64, String> {
+        self.flush();
+        let (needs, method, what) = match question {
+            Question::Hover(_) => ("hoverProvider", "textDocument/hover", What::Hover),
+            Question::Definition(_) => ("definitionProvider", "textDocument/definition", What::Places),
+            Question::References(_) => ("referencesProvider", "textDocument/references", What::Places),
+            Question::Implementation(_) => ("implementationProvider", "textDocument/implementation", What::Places),
+            Question::Signature { .. } => ("signatureHelpProvider", "textDocument/signatureHelp", What::Signature),
+            Question::Complete { at, .. } => ("completionProvider", "textDocument/completion", What::Complete(*at)),
+            Question::Symbols => ("documentSymbolProvider", "textDocument/documentSymbol", What::Symbols),
+            Question::ProjectSymbols(_) => ("workspaceSymbolProvider", "workspace/symbol", What::ProjectSymbols),
+            Question::Rename(..) => ("renameProvider", "textDocument/rename", What::Rename),
+            Question::Format { .. } => ("documentFormattingProvider", "textDocument/formatting", What::Format),
+        };
+        let mut able = self.of(file).into_iter().filter(|at| self.clients[*at].has(needs)).collect::<Vec<_>>();
+        if able.is_empty() {
+            return Err(self.why_not(file));
+        }
+        // (Two that change the same text would do it twice.)
+        if matches!(what, What::Rename | What::Format) {
+            able.truncate(1);
+        }
+        self.last_id += 1;
+        let ask = self.last_id;
+        let doc = &self.docs[&file];
+        let mut given_up = Vec::new();
+        for at in &able {
+            let client = &mut self.clients[*at];
+            // Only the last of these is of interest.
+            if matches!(what, What::Complete(_) | What::Signature | What::Symbols | What::ProjectSymbols) {
+                let same = |w: What| std::mem::discriminant(&w) == std::mem::discriminant(&what);
+                let old: Vec<i64> = client.pending.iter().filter(|(_, p)| same(p.what) && p.file == Some(file)).map(|(id, _)| *id).collect();
+                for id in old {
+                    given_up.extend(client.pending.remove(&id).map(|p| p.ask));
+                    client.notify("$/cancelRequest", json!({ "id": id }));
+                }
+            }
+            let encoding = client.encoding;
+            let place = |pos: Pos| position::to_server(&doc.text, pos, encoding);
+            let mut params = json!({ "textDocument": { "uri": doc.uri } });
+            match question {
+                Question::Hover(at) | Question::Definition(at) | Question::Implementation(at) => params["position"] = place(*at),
+                Question::References(at) => (params["position"], params["context"]) = (place(*at), json!({ "includeDeclaration": true })),
+                Question::Signature { at, typed, again } => {
+                    params["position"] = place(*at);
+                    params["context"] = trigger(*typed);
+                    params["context"]["isRetrigger"] = (*again).into();
+                }
+                Question::Complete { at, typed } => {
+                    // (It may only be told of the characters it named.)
+                    let named = client.can[needs]["triggerCharacters"].as_array().into_iter().flatten().filter_map(Value::as_str);
+                    let typed = typed.filter(|c| named.into_iter().any(|t| t.chars().eq([*c])));
+                    (params["position"], params["context"]) = (place(*at), trigger(typed));
+                }
+                Question::Symbols => {}
+                Question::ProjectSymbols(query) => params = json!({ "query": query }),
+                Question::Rename(at, name) => (params["position"], params["newName"]) = (place(*at), name.as_str().into()),
+                Question::Format { columns, spaces } => params["options"] = json!({ "tabSize": columns, "insertSpaces": spaces }),
+            }
+            client.request(method, params, Pending { what, ask, file: Some(file), version: doc.version, text: doc.text.clone() });
+        }
+        self.asked.retain(|a| !given_up.contains(&a.id));
+        self.asked.push(Asked { id: ask, left: able.len(), until: None });
+        Ok(ask)
+    }
+
+    /// Ask `server` for the rest of what it knows about `item`, which was for the word at `at`.
+    /// `None`: that was all.
+    pub fn resolve(&mut self, server: u64, file: FileId, at: Pos, item: &Item) -> Option<u64> {
+        self.flush();
+        let (index, doc) = (self.at(server)?, self.docs.get(&file)?);
+        let client = &mut self.clients[index];
+        if !client.is_running() || client.can["completionProvider"]["resolveProvider"] != true {
+            return None;
+        }
+        self.last_id += 1;
+        let ask = self.last_id;
+        client.request("completionItem/resolve", item.raw.clone(), Pending { what: What::Resolve(at), ask, file: Some(file), version: doc.version, text: doc.text.clone() });
+        self.asked.push(Asked { id: ask, left: 1, until: None });
+        Some(ask)
+    }
+
+    /// The servers for `file`, by their place in the list.
+    fn of(&self, file: FileId) -> Vec<usize> {
+        let known = self.docs.get(&file).map(|d| &d.known[..]).unwrap_or_default();
+        known.iter().filter_map(|(id, _)| self.at(*id)).collect()
+    }
+
+    /// The characters after which the servers for `file` want to be asked for `provider`.
+    pub fn triggers(&self, file: FileId, provider: &str) -> String {
+        let all = self.of(file).into_iter().map(|at| &self.clients[at]).filter(|c| c.is_running());
+        all.flat_map(|c| c.can[provider]["triggerCharacters"].as_array().into_iter().flatten().filter_map(Value::as_str)).collect()
+    }
+
+    /// Whether a server for `file` has `provider`.
+    pub fn can(&self, file: FileId, provider: &str) -> bool {
+        !self.able(file, provider).is_empty()
+    }
+
+    /// The servers for `file` that have `provider`, in the order of the settings, each with the
+    /// number of its run: started again it is another one.
+    pub fn able(&self, file: FileId, provider: &str) -> Vec<(u64, u64)> {
+        self.of(file).into_iter().map(|at| &self.clients[at]).filter(|c| c.has(provider)).map(|c| (c.id, c.run)).collect()
+    }
+
+    fn why_not(&self, file: FileId) -> String {
+        let clients: Vec<&Client> = self.of(file).into_iter().map(|at| &self.clients[at]).collect();
+        let Some(first) = clients.first() else {
+            return match self.docs.get(&file) {
+                Some(doc) => format!("There is no language server for {} (lsp.server in init.lua adds one)", doc.language),
+                None => "There is no language server for this file".into(),
+            };
+        };
+        if clients.iter().any(|c| c.is_running()) {
+            return format!("{} can't do that", clients.iter().map(|c| &*c.config.name).collect::<Vec<_>>().join(" and "));
+        }
+        match &first.state {
+            State::Off(why) => format!("{} isn't running: {why}", first.config.name),
+            _ => format!("{} is still starting", first.config.name),
+        }
+    }
+
+    /// Nobody waits for these answers any more: their servers are gone.
+    fn drop_questions(&mut self, asks: Vec<u64>) {
+        for ask in asks {
+            self.answered(ask, Answer::Nothing(None), false);
+        }
+    }
+
+    fn answered(&mut self, ask: u64, answer: Answer, stale: bool) {
+        let Some(at) = self.asked.iter().position(|a| a.id == ask) else { return };
+        let asked = &mut self.asked[at];
+        asked.left -= 1;
+        let last = asked.left == 0;
+        asked.until = asked.until.or(Some(Instant::now() + PATIENCE));
+        if last {
+            self.asked.remove(at);
+        }
+        self.news.push(News::Answer { ask, answer, last, stale });
+    }
+
+    // What they say.
+
+    /// What there is to do without anybody asking, and when.
+    pub fn next(&self) -> Option<Instant> {
+        let restarts = self.clients.iter().filter_map(|c| match c.state {
+            State::Waiting(at) => Some(at),
+            _ => None,
+        });
+        restarts.chain(self.asked.iter().filter_map(|a| a.until)).min()
+    }
+
+    /// The news since the last time.
+    pub fn hear(&mut self) -> Vec<News> {
+        while let Ok((id, run, said)) = self.inbox.try_recv() {
+            // (Nor of one that was ended because it doesn't want to run.)
+            let of = |c: &Client| c.run == run && !matches!(c.state, State::Off(_) | State::Waiting(_));
+            let Some(at) = self.at(id).filter(|at| of(&self.clients[*at])) else { continue };
+            match said {
+                Said::Message(message) => self.message(at, &message),
+                Said::Gone => self.gone(at),
+            }
+        }
+        let now = Instant::now();
+        for at in 0..self.clients.len() {
+            if matches!(self.clients[at].state, State::Waiting(when) if when <= now) {
+                self.start(at);
+            }
+        }
+        let late: Vec<u64> = self.asked.iter().filter(|a| a.until.is_some_and(|t| t <= now)).map(|a| a.id).collect();
+        for ask in late {
+            self.asked.iter_mut().filter(|a| a.id == ask).for_each(|a| a.left = 1);
+            self.answered(ask, Answer::Nothing(None), false);
+        }
+        std::mem::take(&mut self.news)
+    }
+
+    fn gone(&mut self, at: usize) {
+        let client = &mut self.clients[at];
+        let how = client.process.take().map(Process::end).unwrap_or_default();
+        let asks = client.pending.drain().map(|(_, p)| p.ask).collect();
+        client.tasks.clear();
+        client.said.clear();
+        client.can = Value::Null;
+        client.crashes += 1;
+        let (id, name, crashes) = (client.id, client.config.name.clone(), client.crashes);
+        client.state = match RESTARTS.get(crashes as usize - 1) {
+            Some(wait) => State::Waiting(Instant::now() + *wait),
+            None => State::Off(format!("it ended {crashes} times (:LspLog has what it said, :LspRestart starts it again)")),
+        };
+        self.log(&name, &format!("ended: {how}"));
+        self.docs.values_mut().for_each(|d| d.diagnostics.retain(|(i, _)| *i != id));
+        self.drop_questions(asks);
+        self.news.extend([News::Diagnostics, News::Progress]);
+        self.news.push(match &self.clients[at].state {
+            State::Off(why) => News::Message { error: true, text: format!("{name} stays off: {why}") },
+            _ => News::Message { error: false, text: format!("{name} ended by itself, and is started again") },
+        });
+    }
+
+    fn message(&mut self, at: usize, message: &Value) {
+        let (id, params) = (&message["id"], &message["params"]);
+        match message["method"].as_str() {
+            Some(method) if !id.is_null() => {
+                let client = &self.clients[at];
+                let answer = match method {
+                    "workspace/configuration" => {
+                        let items = params["items"].as_array().into_iter().flatten();
+                        Some(items.map(|i| client.setting(i["section"].as_str())).collect())
+                    }
+                    "workspace/workspaceFolders" => Some(json!([{ "uri": uri::of(&client.root), "name": client.root.file_name().unwrap_or_default().to_string_lossy() }])),
+                    "workspace/applyEdit" => Some(json!({ "applied": false, "failureReason": "Eshvi doesn't do that yet" })),
+                    "client/registerCapability" | "client/unregisterCapability" | "window/workDoneProgress/create" | "window/showMessageRequest" => Some(Value::Null),
+                    _ if method.starts_with("workspace/") && method.ends_with("/refresh") => Some(Value::Null),
+                    _ => None,
+                };
+                if method == "window/showMessageRequest" {
+                    self.shown(at, params);
+                }
+                let mut reply = json!({ "jsonrpc": "2.0", "id": id });
+                match answer {
+                    Some(answer) => reply["result"] = answer,
+                    None => reply["error"] = json!({ "code": -32601, "message": format!("Eshvi has no {method}") }),
+                }
+                self.clients[at].send(reply);
+            }
+            Some("textDocument/publishDiagnostics") => self.published(at, params),
+            Some("$/progress") => {
+                if self.clients[at].progress(params) {
+                    self.news.push(News::Progress);
+                }
+            }
+            Some("window/showMessage") => self.shown(at, params),
+            Some("window/logMessage") => {
+                let name = self.clients[at].config.name.clone();
+                self.log(&name, params["message"].as_str().unwrap_or_default());
+            }
+            Some(_) => {}
+            None => {
+                let pending = id.as_i64().and_then(|id| self.clients[at].pending.remove(&id));
+                if let Some(pending) = pending {
+                    self.answer(at, pending, message);
+                }
+            }
+        }
+    }
+
+    /// It has something to tell the user.
+    fn shown(&mut self, at: usize, params: &Value) {
+        let name = self.clients[at].config.name.clone();
+        let text = params["message"].as_str().unwrap_or_default().trim();
+        self.log(&name, text);
+        // (What isn't at least a warning is in the log.)
+        if let Some(kind @ (1 | 2)) = params["type"].as_u64() {
+            self.news.push(News::Message { error: kind == 1, text: format!("{name}: {text}") });
+        }
+    }
+
+    fn answer(&mut self, at: usize, pending: Pending, message: &Value) {
+        let Pending { what, ask, file, version, text } = pending;
+        let (id, encoding) = (self.clients[at].id, self.clients[at].encoding);
+        let result = &message["result"];
+        if let Some(error) = message.get("error").filter(|e| !e.is_null()) {
+            let (name, why) = (self.clients[at].config.name.clone(), error["message"].as_str().unwrap_or("it gave no reason").trim().to_owned());
+            self.log(&name, &format!("{what:?} failed: {why}"));
+            if what == What::Start {
+                self.clients[at].process = None;
+                self.clients[at].state = State::Off(why.clone());
+                self.news.push(News::Message { error: true, text: format!("{name} isn't running: {why}") });
+            }
+            // (The text changed meanwhile, or it was told not to bother.)
+            let quiet = matches!(error["code"].as_i64(), Some(-32802..=-32800));
+            return self.answered(ask, Answer::Nothing((!quiet).then(|| format!("{name}: {why}"))), false);
+        }
+        let doc = file.and_then(|f| self.docs.get(&f));
+        let stale = doc.is_some_and(|d| d.version != version);
+        // Its changes and places are in the text as it was, which are moved along.
+        let now = |range: Range<Pos>| doc.map_or(range.clone(), |d| d.range_now(version, range));
+        let item_now = |mut item: Item| {
+            // (What is typed goes after where the word starts.)
+            item.start = item.start.map(|s| doc.map_or(s, |d| d.now(version, s, true)));
+            item.more.iter_mut().for_each(|(range, _)| *range = now(range.clone()));
+            item
+        };
+        let docs = &self.docs;
+        let open = |path: &Path| docs.values().find(|d| d.path == *path).map(|d| d.text.clone());
+        let texts = RefCell::new(Texts { open: &open, read: HashMap::new() });
+        let answer = match what {
+            What::Start => return self.started(at, result),
+            What::Stop => return,
+            What::Hover => match read::markdown(&result["contents"]) {
+                hover if hover.is_empty() => Answer::Nothing(None),
+                text => Answer::Hover { server: id, text },
+            },
+            What::Places => Answer::Places(read::locations(result, encoding, &mut texts.borrow_mut())),
+            What::Signature => Answer::Signatures(read::signatures(result)),
+            What::Complete(cursor) => {
+                let (items, more) = read::completion(result, &text, cursor, encoding);
+                Answer::Completion { server: id, items: items.into_iter().map(item_now).collect(), more }
+            }
+            What::Resolve(cursor) => match read::item(result, &text, cursor, encoding) {
+                Some(item) => Answer::Item(Box::new(item_now(item))),
+                None => Answer::Nothing(None),
+            },
+            What::Symbols => {
+                let mut symbols = read::symbols(result, &text, encoding);
+                for s in &mut symbols {
+                    Range { start: s.start, end: s.end } = now(s.start..s.end);
+                    s.at = now(s.at..s.at).start;
+                }
+                Answer::Symbols(symbols)
+            }
+            What::ProjectSymbols => Answer::ProjectSymbols(read::project_symbols(result, encoding, &mut texts.borrow_mut())),
+            What::Rename => match read::workspace_edit(result, encoding, &mut texts.borrow_mut()) {
+                Ok(changes) => Answer::Renamed(changes),
+                Err(why) => Answer::Nothing(Some(why)),
+            },
+            What::Format => Answer::Formatted(read::changes(result, &text, encoding)),
+        };
+        self.answered(ask, answer, stale);
+    }
+
+    /// It is there: now it hears of its settings and files.
+    fn started(&mut self, at: usize, result: &Value) {
+        let client = &mut self.clients[at];
+        client.can = result["capabilities"].clone();
+        client.encoding = if client.can["positionEncoding"] == "utf-8" { Encoding::Utf8 } else { Encoding::Utf16 };
+        client.state = State::Running;
+        client.notify("initialized", json!({}));
+        if let Some(settings) = &client.config.settings {
+            client.notify("workspace/didChangeConfiguration", json!({ "settings": settings }));
+        }
+        let id = client.id;
+        let mut files: Vec<FileId> = self.docs.iter().filter(|(_, d)| d.known.iter().any(|(i, _)| *i == id)).map(|(f, _)| *f).collect();
+        files.sort();
+        for file in files {
+            let doc = self.docs.get_mut(&file).expect("it was there");
+            doc.known.iter_mut().filter(|(i, _)| *i == id).for_each(|(_, known)| *known = doc.version);
+            tell_of(&self.clients[at], doc);
+        }
+        // (Whoever shows a file's symbols can ask for them now.)
+        self.news.push(News::Progress);
+    }
+
+    fn published(&mut self, at: usize, params: &Value) {
+        let Some(path) = params["uri"].as_str().and_then(uri::path) else { return };
+        let said: Vec<Value> = params["diagnostics"].as_array().cloned().unwrap_or_default();
+        let client = &mut self.clients[at];
+        let (id, encoding) = (client.id, client.encoding);
+        let same = |doc: &Doc| doc.path == path || (doc.path.file_name() == path.file_name() && doc.path.canonicalize().is_ok_and(|p| path.canonicalize().is_ok_and(|q| p == q)));
+        if let Some(doc) = self.docs.values_mut().find(|d| same(d)) {
+            // (Without a version it is about the last text that it got.)
+            let last = doc.known.iter().find(|(i, _)| *i == id).map_or(doc.version, |(_, known)| *known);
+            let version = params["version"].as_u64().unwrap_or(last);
+            // One about a text of long ago is followed by another.
+            let Some(text) = doc.text_of(version).cloned() else { return };
+            let of = |v: &Value| {
+                let mut d = read::diagnostic(v, &text, encoding)?;
+                Range { start: d.start, end: d.end } = doc.range_now(version, d.start..d.end);
+                Some(d)
+            };
+            let all = said.iter().filter_map(of).collect();
+            doc.wrong(id, all);
+        }
+        if said.is_empty() {
+            client.said.remove(&path);
+        } else {
+            client.said.insert(path, said);
+        }
+        self.news.push(News::Diagnostics);
+    }
+
+    /// What `client` said of a file before that was opened here.
+    fn take_up(&mut self, at: usize, file: FileId) {
+        let (client, doc) = (&self.clients[at], self.docs.get_mut(&file).expect("it is open"));
+        if let Some(said) = client.said.get(&doc.path) {
+            let all = said.iter().filter_map(|d| read::diagnostic(d, &doc.text, client.encoding)).collect();
+            doc.wrong(client.id, all);
+            self.news.push(News::Diagnostics);
+        }
+    }
+
+    // What there is to show.
+
+    /// What is wrong with `file`, in the order of the text.
+    pub fn diagnostics(&self, file: FileId) -> Vec<Diagnostic> {
+        let mut all: Vec<Diagnostic> = self.docs.get(&file).into_iter().flat_map(|d| d.diagnostics.iter().flat_map(|(_, all)| all.iter().cloned())).collect();
+        all.sort_by_key(|d| (d.start, d.severity));
+        all.dedup();
+        all
+    }
+
+    /// The same, of what is on these lines.
+    pub fn diagnostics_on(&self, file: FileId, lines: Range<u32>) -> Vec<Diagnostic> {
+        let on = |d: &&Diagnostic| d.start.line < lines.end && d.end.line >= lines.start;
+        let mut all: Vec<Diagnostic> = self.docs.get(&file).into_iter().flat_map(|d| d.diagnostics.iter().flat_map(|(_, all)| all.iter().filter(on).cloned())).collect();
+        all.sort_by_key(|d| (d.start, d.severity));
+        all.dedup();
+        all
+    }
+
+    /// What is wrong with each file, open or not, in the order of their paths.
+    pub fn all_diagnostics(&self) -> Vec<(PathBuf, Vec<Diagnostic>)> {
+        let open: BTreeMap<&Path, FileId> = self.docs.iter().map(|(file, d)| (&*d.path, *file)).collect();
+        let mut all: BTreeMap<PathBuf, Vec<Diagnostic>> = open.iter().map(|(path, file)| (path.to_path_buf(), self.diagnostics(*file))).collect();
+        let mut texts = Texts { open: &|_| None, read: HashMap::new() };
+        for client in &self.clients {
+            for (path, said) in client.said.iter().filter(|(p, _)| !open.contains_key(&***p)) {
+                let Some(text) = texts.of(path) else { continue };
+                let found = said.iter().filter_map(|d| read::diagnostic(d, text, client.encoding));
+                all.entry(path.clone()).or_default().extend(found);
+            }
+        }
+        all.into_iter().filter(|(_, found)| !found.is_empty()).collect()
+    }
+
+    /// Where a part of `file` is now, which was there in `version`.
+    pub fn now(&self, file: FileId, version: u64, range: Range<Pos>) -> Range<Pos> {
+        self.docs.get(&file).map_or(range.clone(), |d| d.range_now(version, range))
+    }
+
+    /// How many problems each file has, open or not.
+    pub fn problems(&self) -> Vec<Problems> {
+        let mut all: HashMap<&Path, (u32, u32)> = HashMap::new();
+        for (path, said) in self.clients.iter().flat_map(|c| &c.said) {
+            let count = all.entry(path).or_default();
+            for severity in said.iter().map(read::severity) {
+                count.0 += u32::from(severity == Severity::Error);
+                count.1 += u32::from(severity == Severity::Warning);
+            }
+        }
+        let mut all: Vec<Problems> = all.into_iter().filter(|(_, n)| *n != (0, 0)).map(|(path, (errors, warnings))| Problems { path: path.to_owned(), errors, warnings }).collect();
+        all.sort_by(|a, b| a.path.cmp(&b.path));
+        all
+    }
+
+    /// What they work on.
+    pub fn progress(&self) -> Vec<Progress> {
+        self.clients.iter().filter_map(|c| c.task().map(|(task, percent)| Progress { server: c.config.name.clone(), task, percent })).collect()
+    }
+
+    /// `:LspInfo`
+    pub fn info(&self, file: FileId) -> String {
+        let mut out = Vec::new();
+        let here = self.of(file);
+        if here.is_empty() {
+            out.push(self.why_not(file));
+        }
+        for (at, client) in self.clients.iter().enumerate() {
+            let state = match &client.state {
+                State::Starting => "starting".into(),
+                State::Running => match client.task() {
+                    Some((task, percent)) => format!("running, {task}{}", percent.map_or(String::new(), |p| format!(" {p}%"))),
+                    None => "running".into(),
+                },
+                State::Waiting(_) => "ended, and is started again".into(),
+                State::Off(why) => format!("off: {why}"),
+            };
+            let count = self.docs.values().filter(|d| d.known.iter().any(|(id, _)| *id == client.id)).count();
+            let files = if count == 1 { "1 open file".into() } else { format!("{count} open files") };
+            let this = if here.contains(&at) { ", this one too" } else { "" };
+            out.push(format!("{}: {state}\n  in {} with {files}{this}\n  {}", client.config.name, client.root.display(), client.config.cmd.join(" ")));
+        }
+        for config in self.configs.iter().filter(|c| self.clients.iter().all(|k| k.config != **c)) {
+            out.push(format!("{}: not needed yet, for {}", config.name, config.filetypes.join(", ")));
+        }
+        out.join("\n")
+    }
+
+    /// `:LspLog`: the log of the first server for `file`, or of any.
+    pub fn log_path(&self, file: FileId) -> Option<PathBuf> {
+        let client = self.of(file).first().map(|at| &self.clients[*at]).or(self.clients.first())?;
+        Some(self.log_of(&client.config.name)).filter(|p| p.exists())
+    }
+}
+
+impl Drop for Servers {
+    fn drop(&mut self) {
+        say_goodbye(std::mem::take(&mut self.clients));
+    }
+}
+
+/// Let them end by themselves, for a moment.
+fn say_goodbye(mut clients: Vec<Client>) {
+    for client in clients.iter_mut().filter(|c| c.process.is_some()) {
+        let pending = Pending { what: What::Stop, ask: 0, file: None, version: 0, text: Rope::new() };
+        client.request("shutdown", Value::Null, pending);
+        client.notify("exit", Value::Null);
+    }
+    let end = Instant::now() + GOODBYE;
+    while clients.iter_mut().filter_map(|c| c.process.as_mut()).any(|p| !p.has_ended()) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn trigger(typed: Option<char>) -> Value {
+    match typed {
+        Some(c) => json!({ "triggerKind": 2, "triggerCharacter": c }),
+        None => json!({ "triggerKind": 1 }),
+    }
+}
+
+/// A file's text as servers have it, with a line break at its end.
+fn whole(text: &Rope) -> String {
+    let mut all = text.to_string();
+    all.push('\n');
+    all
+}
+
+fn tell_of(client: &Client, doc: &Doc) {
+    let document = json!({ "uri": doc.uri, "languageId": language_id(&doc.language), "version": doc.version, "text": whole(&doc.text) });
+    client.notify("textDocument/didOpen", json!({ "textDocument": document }));
+}
+
+/// A language's name in the protocol, where that isn't its grammar's.
+fn language_id(language: &str) -> &str {
+    match language {
+        "bash" => "shellscript",
+        "c_sharp" => "csharp",
+        "make" => "makefile",
+        "tsx" => "typescriptreact",
+        other => other,
+    }
+}
+
+/// A file's project: the nearest folder above it with the first of the markers that one has.
+/// Without any it is the window's folder, or the one the file is in.
+fn root(config: &Config, path: &Path, folder: Option<&Path>) -> PathBuf {
+    let own = path.parent().unwrap_or(path);
+    let marked = config.root_markers.iter().find_map(|m| own.ancestors().find(|dir| dir.join(m).exists()));
+    marked.or(folder).unwrap_or(own).to_owned()
+}

@@ -19,7 +19,7 @@ const CHROME: &[(&str, &str)] = &[
     ("app/diff.rs", include_str!("app/diff.rs")),
     ("messages.rs", include_str!("../../ui/src/messages.rs")),
     ("preview.rs", include_str!("preview.rs")),
-    ("lsp_popups.rs", include_str!("lsp_popups.rs")),
+    ("lsp_popups.rs", include_str!("../../ui/src/lsp_popups.rs")),
     ("popupmenu.rs", include_str!("../../ui/src/popupmenu.rs")),
     ("picker.rs", include_str!("../../ui/src/picker.rs")),
     ("picker/preview.rs", include_str!("../../ui/src/picker/preview.rs")),

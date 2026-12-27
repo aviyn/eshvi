@@ -29,5 +29,7 @@ unicode-width.workspace = true
 muda = "0.21"
 
 [dev-dependencies]
+# (The fake language server.)
+ed-lsp = { workspace = true, features = ["fake"] }
 egui_kittest.workspace = true
 serde_json.workspace = true

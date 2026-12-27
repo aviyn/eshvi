@@ -5,12 +5,16 @@ version.workspace = true
 license.workspace = true
 publish = false
 
-# Runs the core on a thread, and reads and writes its files. It knows no colors, fonts or GUI.
+# Runs the core on a thread with the language servers, and reads and writes its files. It knows no colors, fonts or GUI.
 [dependencies]
 ed-core.workspace = true
+ed-lsp.workspace = true
 ed-proto.workspace = true
 ed-syntax.workspace = true
 arboard.workspace = true
 log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+ed-lsp = { workspace = true, features = ["fake"] }

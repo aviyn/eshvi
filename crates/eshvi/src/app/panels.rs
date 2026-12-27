@@ -5,7 +5,7 @@ use std::path::Path;
 use ed_proto::{Command, Do, FileId, Mode, Pos, Side, Tab, Unsaved};
 use egui::{Pos2, Rect, Sense, Vec2};
 use lists::{PickerItem, PickerOpen};
-use ui::decorations::{DecoColors, Decorations};
+use ui::decorations::DecoColors;
 use ui::explorer_view::{self, ExplorerColors, ExplorerView};
 use ui::file_dialog::Purpose;
 use ui::icons::IconTheme;
@@ -18,6 +18,7 @@ use ui::style::{self, Chrome, Glyph};
 use ui::tab_strip::{cut_title, paint_tab, show_strip_tooltip, tab_width, TabLook};
 
 use super::editing::Drag;
+use super::help::query_id;
 use super::{Window, NO_NAME};
 
 /// What a tab says: the file's name, and the folder it is in where two have the same.
@@ -75,9 +76,7 @@ impl Window {
                 let row = side_bar::row_height(self.explorer.font_size);
                 let (reserved, height) = (ExplorerView::header_reserved(row), self.strip_height());
                 let (header, _) = side_bar::header(ui, SideView::Explorer, None, reserved, row, height, &font, &colors, &[], self.explorer.icons());
-                // (Nothing says anything about files yet: no Git, no problems.)
-                let (decos, deco_colors) = (Decorations::default(), DecoColors::from_editor(&self.editor));
-                self.explorer.show(ui, header, &colors, &theme, &self.fonts, &decos, &deco_colors)
+                self.explorer.show(ui, header, &colors, &theme, &self.fonts, &self.decos, &DecoColors::from_editor(&self.editor))
             });
         self.explorer.visible = visible;
         for action in shown.map(|s| s.inner).unwrap_or_default() {
@@ -227,7 +226,7 @@ impl Window {
             mode_color: Some(status_bar::mode_color(kind)),
             branch: None,
             file: status_bar::file_label(name.as_deref().unwrap_or(NO_NAME), tab.is_some_and(|t| t.modified), false),
-            problems: None,
+            problems: self.help.counts.then(|| self.decos.totals()).map(|p| (p.errors, p.warnings)),
             problem_colors: [deco.error, deco.warning],
             filetype,
             progress: status_bar::progress_text(line, lines),
@@ -236,12 +235,28 @@ impl Window {
         };
         let hits = status_bar::paint(&painter, rect, &bar, &Palette::of(chrome), &font, &mut self.icons);
         self.held.1 = hits.held;
+        if let Some(counts) = hits.counts {
+            let resp = ui.interact(counts, egui::Id::unique("eshvi-problems"), Sense::CLICK);
+            if resp.clicked() {
+                self.send(Command::Do(Do::Problems));
+            }
+            if resp.hovered() {
+                show_strip_tooltip(ui.ctx(), counts, "Problems (⇧⌘M)");
+            }
+        }
+        // What the language servers are at, where there is room between the two sides.
+        if let Some(work) = self.help.progress.first().filter(|_| hits.right_start - hits.left_end > 100.0) {
+            let at = Pos2::new(hits.left_end + 18.0, rect.center().y);
+            let text = format!("{}: {}", work.server, work.task);
+            status_bar::paint_work(&painter, at, hits.right_start - 60.0, chrome.fg, &chrome, font, work.percent, &text);
+        }
     }
 
     // The file picker.
 
     pub(super) fn pick_files(&mut self, ctx: &egui::Context) {
         self.pickers += 1;
+        self.help.unsaved.clear();
         let cwd = self.folder.clone().or_else(|| self.explorer.active().map(Path::to_path_buf));
         let Some(cwd) = cwd else {
             return self.editor.push_message("wmsg", "There is no folder to look for files in. File › Open Folder… opens one.");
@@ -302,7 +317,8 @@ impl Window {
             Action::Opened(id) => self.picker.typed(ctx, id, &[]),
             Action::Preview { request, .. } => {
                 if let Subject::Path(path) = request.key {
-                    self.previews.ask(request.req, path, request.lnum, self.theme.clone());
+                    let text = self.help.unsaved.iter().find(|(p, _)| p.as_os_str() == path.as_str()).map(|(_, text)| text.clone());
+                    self.previews.ask(request.req, path, text, request.lnum, self.theme.clone());
                 }
             }
             Action::Cancel(_) => self.picker.close(),
@@ -323,7 +339,8 @@ impl Window {
                     self.send(Command::Open { path, at, beside });
                 }
             }
-            Action::Accept { .. } | Action::Query { .. } | Action::Selected { .. } => {}
+            Action::Query { id, gen, text } => self.send(Command::PickerQuery { id: query_id(id, gen), text }),
+            Action::Accept { .. } | Action::Selected { .. } => {}
         }
     }
 }

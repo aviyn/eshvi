@@ -1326,6 +1326,7 @@ version = "0.2.0"
 dependencies = [
  "arboard",
  "ed-core",
+ "ed-lsp",
  "ed-proto",
  "ed-syntax",
  "log",
@@ -1334,10 +1335,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ed-lsp"
+version = "0.2.0"
+dependencies = [
+ "ed-lsp",
+ "ed-proto",
+ "libc",
+ "log",
+ "ropey",
+ "serde_json",
+]
+
+[[package]]
 name = "ed-lua"
 version = "0.2.0"
 dependencies = [
  "mlua",
+ "serde_json",
 ]
 
 [[package]]
@@ -1731,6 +1745,7 @@ dependencies = [
  "anyhow",
  "arboard",
  "ed-engine",
+ "ed-lsp",
  "ed-lua",
  "ed-proto",
  "ed-syntax",
@@ -3293,6 +3308,9 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 [[package]]
 name = "lists"
 version = "0.2.0"
+dependencies = [
+ "grid",
+]
 
 [[package]]
 name = "litemap"

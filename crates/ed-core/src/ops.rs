@@ -598,7 +598,8 @@ impl Core {
                 if transaction == Transaction::Begin {
                     self.keys.indented = false;
                     self.keys.opened = None;
-                    self.keys.block = self.view().selection.is_some_and(|s| matches!(s.shape, Shape::Block { .. }))
+                    self.keys.in_block = self.view().selection.is_some_and(|s| matches!(s.shape, Shape::Block { .. }));
+                    self.keys.block = self.keys.in_block
                         && matches!(command.map(|c| c.action), Some(Action::Operate { .. }));
                     match command.map(|c| (c.action, c.count)) {
                         Some((Action::Insert(style @ (InsertStyle::OpenBelow | InsertStyle::OpenAbove)), count)) => {

@@ -1758,7 +1758,7 @@ mod tests {
                     ui.ctx().set_theme(if chrome.bg.r() < 128 { egui::Theme::Dark } else { egui::Theme::Light });
                     egui::Frame::new().fill(theme.bg).show(ui, |ui| {
                         ui.set_min_size(ui.available_size());
-                        crate::lsp_popups::LspPopups::style_popup_ui(ui, &theme);
+                        crate::lsp_popups::style_popup_ui(ui, &theme);
                         placed.set(show_table(ui, CommonMarkViewer::new, &mut cache, &align, &rows, true));
                     });
                 });

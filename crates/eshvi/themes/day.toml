@@ -16,6 +16,11 @@ error = "#a5222f"
 warning = "#ac5402"
 info = "#2848a9"
 hint = "#396847"
+"diagnostic.error" = "#a5222f"
+"diagnostic.warning" = "#ac5402"
+"diagnostic.info" = "#2848a9"
+"diagnostic.hint" = "#396847"
+"diagnostic.unused" = "#837a72"
 
 [syntax]
 attribute = "#ac5402"

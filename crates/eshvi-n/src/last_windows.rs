@@ -127,12 +127,7 @@ pub fn fit(place: Place, screens: &[[f32; 4]]) -> Place {
 /// Whether a window on `folder` is one to come back: not `/` or the home folder, where the Dock
 /// starts Eshvi-n and which have no session (`session.lua`).
 pub fn has_session(folder: &Path) -> bool {
-    !is_home_or_root(folder)
-}
-
-pub fn is_home_or_root(folder: &Path) -> bool {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    folder.parent().is_none() || home.is_some_and(|h| folder == h || h.canonicalize().is_ok_and(|h| folder == h))
+    !ui::login_path::is_home_or_root(folder)
 }
 
 #[cfg(test)]

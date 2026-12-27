@@ -53,6 +53,8 @@ fn main() -> anyhow::Result<()> {
         _ => {}
     }
     env_logger::init();
+    // (For language servers, and the compiler of grammars.)
+    ui::login_path::adopt();
     let folders = folders::Folders::from_env().ok_or_else(|| anyhow::anyhow!("there is no home folder: HOME is not set"))?;
     let args: Vec<PathBuf> = args.into_iter().map(PathBuf::from).collect();
     let opening = Opening::from_args(&args, std::env::current_dir().ok(), folders.home()).unwrap_or_else(|why| {

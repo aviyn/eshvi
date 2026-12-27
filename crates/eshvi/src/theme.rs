@@ -26,6 +26,8 @@ pub struct Style {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    /// The color of a wavy line under it.
+    pub wavy: Option<u32>,
 }
 
 impl Style {
@@ -37,6 +39,7 @@ impl Style {
             bold: self.bold || top.bold,
             italic: self.italic || top.italic,
             underline: self.underline || top.underline,
+            wavy: top.wavy.or(self.wavy),
         }
     }
 
@@ -46,7 +49,12 @@ impl Style {
             background: self.bg,
             bold: self.bold,
             italic: self.italic,
-            underline: if self.underline { Underline::Line } else { Underline::None },
+            special: self.wavy,
+            underline: match self {
+                Style { wavy: Some(_), .. } => Underline::Curl,
+                Style { underline: true, .. } => Underline::Line,
+                _ => Underline::None,
+            },
             ..Default::default()
         }
     }
@@ -62,6 +70,10 @@ pub struct Theme {
 
 /// The names in `[ui]` whose color alone is the one behind the text.
 const BEHIND: [&str; 4] = ["selection", "search", "popup.selection", "background"];
+
+/// The names in `[ui]` whose color alone is that of a wavy line under the text, and those whose
+/// color it is in a theme that doesn't have them.
+const UNDER: [(&str, &str); 4] = [("diagnostic.error", "error"), ("diagnostic.warning", "warning"), ("diagnostic.info", "info"), ("diagnostic.hint", "hint")];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -89,6 +101,7 @@ struct Parts {
     italic: bool,
     #[serde(default)]
     underline: bool,
+    wavy: Option<String>,
 }
 
 fn color(text: &str) -> Result<u32, String> {
@@ -102,6 +115,7 @@ fn styles(values: HashMap<String, Value>, behind: &[&str]) -> Result<HashMap<Str
             Value::Color(c) if behind.iter().any(|b| name == *b || name.strip_prefix(b).is_some_and(|rest| rest.starts_with('.'))) => {
                 Style { bg: Some(color(&c)?), ..Style::default() }
             }
+            Value::Color(c) if UNDER.iter().any(|(u, _)| name == *u) => Style { wavy: Some(color(&c)?), ..Style::default() },
             Value::Color(c) => Style { fg: Some(color(&c)?), ..Style::default() },
             Value::Style(p) => Style {
                 fg: p.fg.as_deref().map(color).transpose()?,
@@ -109,6 +123,7 @@ fn styles(values: HashMap<String, Value>, behind: &[&str]) -> Result<HashMap<Str
                 bold: p.bold,
                 italic: p.italic,
                 underline: p.underline,
+                wavy: p.wavy.as_deref().map(color).transpose()?,
             },
         })
     };
@@ -160,6 +175,14 @@ impl Theme {
 
     pub fn ui(&self, name: &str) -> Style {
         find(&self.ui, name).unwrap_or_default()
+    }
+
+    /// How a text looks that something is wrong with (`Severity::span`), or that nothing uses.
+    pub fn problem(&self, name: &str) -> Style {
+        find(&self.ui, name).unwrap_or_else(|| match UNDER.iter().find(|(u, _)| name == *u) {
+            Some((_, like)) => Style { wavy: self.ui(like).fg, ..Style::default() },
+            None => Style { fg: self.ui("line_number").fg, ..Style::default() },
+        })
     }
 
     /// `None`: it is plain text.
@@ -253,6 +276,20 @@ mod tests {
         assert_eq!(theme.ui("selection"), Style { bg: Some(0x2b3b51), ..Style::default() });
         assert_eq!(theme.ui("line_number"), fg(0x71839b));
         assert_eq!(theme.ui("no.such"), Style::default());
+    }
+
+    #[test]
+    fn what_is_wrong_has_a_wavy_line() {
+        let wavy = |c| Style { wavy: Some(c), ..Style::default() };
+        let own = Theme::own();
+        assert_eq!((own.problem("diagnostic.error"), own.problem("diagnostic.unused")), (wavy(0xc94f6d), fg(0x738091)));
+        assert_eq!((own.problem("diagnostic.error").attr().underline, own.problem("diagnostic.error").attr().special), (Underline::Curl, Some(0xc94f6d)));
+        // A theme that doesn't have the names, and one that says more.
+        let mut theme = Theme::parse("[ui]\nbackground = \"#000000\"\nforeground = \"#ffffff\"\nwarning = \"#010203\"\nline_number = \"#040506\"\n\"diagnostic.hint\" = { wavy = \"#070809\", bold = true }").unwrap();
+        assert_eq!((theme.problem("diagnostic.warning"), theme.problem("diagnostic.unused")), (wavy(0x010203), fg(0x040506)));
+        assert_eq!(theme.problem("diagnostic.hint"), Style { bold: true, ..wavy(0x070809) });
+        theme.ui.clear();
+        assert_eq!(theme.problem("diagnostic.error"), Style::default());
     }
 
     #[test]

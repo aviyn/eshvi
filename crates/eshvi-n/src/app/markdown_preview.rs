@@ -50,7 +50,7 @@ impl VimApp {
         theme.fg = fg;
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layer_id(painter.layer_id()));
         child.set_clip_rect(rect.intersect(painter.clip_rect()));
-        LspPopups::style_popup_ui(&mut child, &theme);
+        crate::lsp_popups::style_popup_ui(&mut child, &theme);
         // Prose in the UI font, headings bold and up to 1.6 times its size
         // (egui_commonmark sizes them between Body and Heading), bold text
         // further from the background than the rest (`emphasis`).

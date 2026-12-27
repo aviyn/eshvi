@@ -130,37 +130,9 @@ impl VimApp {
             (None, Some(percent)) => (percent, String::new()),
             (None, None) => return,
         };
-        let chrome = Chrome::from_editor(&self.editor);
-        let accent = chrome.accent;
-        let (w, h) = (self.status_font_size * 3.5, 4.0);
-        let track = Rect::from_min_size(Pos2::new(left_center.x, left_center.y - h / 2.0), Vec2::new(w, h));
-        painter.rect_filled(track, style::round(h), chrome.shade(chrome.panel, style::ON));
-        let fill = match percent {
-            Some(p) => Rect::from_min_size(track.min, Vec2::new(w * p as f32 / 100.0, h)),
-            None => {
-                // A third of the track sliding across, over and over.
-                let t = (painter.ctx().input(|i| i.time) * 0.8).fract() as f32;
-                let x = track.min.x + (w * 4.0 / 3.0) * t - w / 3.0;
-                Rect::from_x_y_ranges(x.max(track.min.x)..=(x + w / 3.0).min(track.max.x), track.y_range())
-            }
-        };
-        if fill.width() > 0.0 {
-            painter.rect_filled(fill, style::round(h), accent);
-        }
-        if percent.is_none() {
-            painter.ctx().request_repaint_after(std::time::Duration::from_millis(33));
-        }
-        if !text.is_empty() {
-            let mut font = self.grid_fonts.sidebar_font_id(false);
-            font.size = self.status_font_size;
-            let x = track.max.x + 8.0;
-            let room = ((max_x - x - 200.0) / (font.size * 0.55)).max(8.0) as usize;
-            let text = match percent {
-                Some(p) => format!("{} {p}%", truncate_chars(&text, room)),
-                None => truncate_chars(&text, room),
-            };
-            painter.text(Pos2::new(x, left_center.y), egui::Align2::LEFT_CENTER, text, font, chrome.dim(fg));
-        }
+        let mut font = self.grid_fonts.sidebar_font_id(false);
+        font.size = self.status_font_size;
+        ui::status_bar::paint_work(painter, left_center, max_x - 200.0, fg, &Chrome::from_editor(&self.editor), font, percent.map(u32::from), &text);
     }
 
     /// VS Code-style problems indicator: the error and warning icons (VS

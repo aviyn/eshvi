@@ -1,4 +1,4 @@
-//! What trees and pickers show, as plain data. The shared panels (`ui`) draw it, and each app fills
+//! What trees, pickers and the popups at the cursor show, as plain data. The shared panels (`ui`) draw it, and each app fills
 //! it its own way: eshvi-n from Neovim's messages (`nvim-bridge`), eshvi itself.
 
 /// What `gui_tree_set` carries.
@@ -248,4 +248,54 @@ pub struct PreviewSpan {
     pub fg: Option<u32>,
     pub bold: bool,
     pub italic: bool,
+}
+
+/// A part of a signature.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Parameter {
+    /// Byte range of the parameter in the signature label.
+    pub start: usize,
+    pub end: usize,
+    pub documentation: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Signature {
+    pub label: String,
+    pub documentation: String,
+    pub parameters: Vec<Parameter>,
+    /// Per-signature active parameter (overrides the global one).
+    pub active_parameter: Option<usize>,
+}
+
+/// The functions that a call can be of.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SignatureHelp {
+    pub signatures: Vec<Signature>,
+    pub active_signature: usize,
+    pub active_parameter: Option<usize>,
+}
+
+impl SignatureHelp {
+    pub fn active(&self) -> Option<(&Signature, Option<usize>)> {
+        let sig = self.signatures.get(self.active_signature).or(self.signatures.first())?;
+        Some((sig, sig.active_parameter.or(self.active_parameter)))
+    }
+}
+
+/// Something that is wrong at the cursor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Diagnostic {
+    pub severity: grid::Severity,
+    pub message: String,
+    pub source: String,
+    pub code: String,
+}
+
+/// The popups at the cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PopupKind {
+    Hover,
+    Signature,
+    Diagnostic,
 }

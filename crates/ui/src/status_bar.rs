@@ -206,6 +206,37 @@ pub fn paint_problem_counts(
     Rect::from_min_max(Pos2::new(left_center.x - pad, y - size / 2.0 - pad), Pos2::new(right + pad, y + size / 2.0 + pad))
 }
 
+/// Work in progress: a small bar (filled to the percentage, or a moving segment when there is
+/// none), and what it is. The text is cut to end before `max_x`, but for its first few letters.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_work(p: &Painter, left_center: Pos2, max_x: f32, fg: Color32, chrome: &Chrome, font: FontId, percent: Option<u32>, text: &str) {
+    let (w, h) = (font.size * 3.5, 4.0);
+    let track = Rect::from_min_size(Pos2::new(left_center.x, left_center.y - h / 2.0), Vec2::new(w, h));
+    p.rect_filled(track, style::round(h), chrome.shade(chrome.panel, style::ON));
+    let fill = match percent {
+        Some(n) => Rect::from_min_size(track.min, Vec2::new(w * n.min(100) as f32 / 100.0, h)),
+        None => {
+            // A third of the track sliding across, over and over.
+            let t = (p.ctx().input(|i| i.time) * 0.8).fract() as f32;
+            let x = track.min.x + (w * 4.0 / 3.0) * t - w / 3.0;
+            Rect::from_x_y_ranges(x.max(track.min.x)..=(x + w / 3.0).min(track.max.x), track.y_range())
+        }
+    };
+    if fill.width() > 0.0 {
+        p.rect_filled(fill, style::round(h), chrome.accent);
+    }
+    if percent.is_none() {
+        p.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+    }
+    if !text.is_empty() {
+        let x = track.max.x + 8.0;
+        let room = ((max_x - x) / (font.size * 0.55)).max(8.0) as usize;
+        let text = crate::tab_strip::truncate_chars(text, room);
+        let text = percent.map_or(text.clone(), |n| format!("{text} {n}%"));
+        p.text(Pos2::new(x, left_center.y), Align2::LEFT_CENTER, text, font, chrome.dim(fg));
+    }
+}
+
 /// Draw the bar in `rect` (one row, at the window's bottom edge).
 pub fn paint(p: &Painter, rect: Rect, bar: &Bar, pal: &Palette, font: &FontId, icons: &mut IconTextures) -> Hits {
     p.rect_filled(rect, 0.0, pal.bg);

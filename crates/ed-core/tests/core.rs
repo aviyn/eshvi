@@ -92,7 +92,7 @@ fn asking_for_what_a_language_server_knows() {
     let (mut core, file) = with("one two\n");
     let view = core.active();
     core.keys("wgdgrgIKgl]d[d");
-    core.keys("i<C-Space><C-n><C-p>");
+    core.keys(":PickSymbols<CR>:PickProjectSymbols<CR>:PickProblems<CR>:Rename new<CR>:Format<CR>:LspInfo<CR>:LspRestart<CR>:LspLog<CR>");
     let asked: Vec<Ask> = core
         .take()
         .into_iter()
@@ -105,7 +105,74 @@ fn asking_for_what_a_language_server_knows() {
         })
         .collect();
     use Ask::*;
-    assert_eq!(asked, [Definition, References, Implementation, Hover, Diagnostic, NextDiagnostic, PreviousDiagnostic, Complete, NextCompletion, PreviousCompletion]);
+    assert_eq!(asked, [Definition, References, Implementation, Hover, Diagnostic, NextDiagnostic, PreviousDiagnostic, Symbols, ProjectSymbols, Problems, Rename("new".into()), Format, Info, Restart, Log]);
+    core.keys(":Rename<CR>");
+    assert!(matches!(&core.take()[..], [Out::Message { error: true, .. }]));
+    // What a completion menu would take does nothing without one.
+    core.keys("i<C-Space><C-n><C-p><Esc>");
+    assert_eq!((core.take(), core.text(file).as_str()), (vec![], "one two"));
+}
+
+fn on(line: u32, from: u32, to: u32) -> std::ops::Range<Pos> {
+    Pos::new(line, from)..Pos::new(line, to)
+}
+
+#[test]
+fn changes_that_a_language_server_makes() {
+    let (mut core, file) = with("one two\none\n");
+    let view = core.active();
+    core.keys("wma");
+    core.apply(file, vec![(on(1, 0, 3), "three".into()), (on(0, 0, 3), "1\n2".into()), (on(0, 0, 0), "a".into())]).unwrap();
+    assert_eq!(core.text(file), "a1\n2 two\nthree");
+    assert_eq!(core.cursors(view)[0].pos, Pos::new(1, 2));
+    core.keys("u");
+    assert_eq!(core.text(file), "one two\none");
+    // None of those that don't fit.
+    assert!(core.apply(file, vec![(on(0, 0, 3), "".into()), (on(0, 2, 4), "".into())]).is_err());
+    assert_eq!(core.text(file), "one two\none");
+    // The whole text again, as formatters do: the cursor stays in its line.
+    core.keys("jl");
+    core.apply(file, vec![(Pos::new(0, 0)..Pos::new(1, 3), "1 two\n\n one!".into())]).unwrap();
+    assert_eq!(core.text(file), "1 two\n\n one!");
+    assert_eq!(core.cursors(view)[0].pos.line, 1);
+}
+
+#[test]
+fn an_import_is_added_while_typing() {
+    let (mut core, file) = with("x\ny\n");
+    let view = core.active();
+    core.keys("jAfo");
+    core.apply(file, vec![(on(0, 0, 0), "import é\n".into())]).unwrap();
+    assert_eq!((core.text(file).as_str(), core.cursors(view)[0].pos), ("import é\nx\nyfo", Pos::new(2, 3)));
+    core.keys("o<C-w>z");
+    assert_eq!(core.text(file), "import é\nx\nyz", "Ctrl-w goes back to where the insertion started");
+    core.keys("<Esc>k.");
+    assert_eq!(core.text(file), "import é\nxz\nyz");
+    core.keys("uu");
+    assert_eq!(core.text(file), "x\ny");
+    // What is typed into several lines at once isn't disturbed.
+    core.keys("gg<C-v>jIa");
+    assert!(core.apply(file, vec![(on(0, 0, 0), "import é\n".into())]).is_err());
+    core.keys("<Esc>");
+    assert_eq!(core.text(file), "ax\nay");
+}
+
+#[test]
+fn a_place_in_a_file_is_a_jump() {
+    let (mut core, a) = with(&"x\n".repeat(200));
+    let view = core.active();
+    core.resize(view, 20, 80);
+    core.keys("5Gi");
+    core.open("/a", "", None, Some(Pos::new(150, 1)));
+    assert_eq!((core.mode(), core.cursors(view)[0].pos), (Mode::Normal, Pos::new(150, 0)));
+    assert!((131..=150).contains(&core.top(view)));
+    let b = core.add_file("/b", "b\n");
+    assert_eq!((core.file_of(view), core.files()), (Some(a), vec![a, b]));
+    core.open("/b", "", None, Some(Pos::new(0, 0)));
+    core.keys("<C-o>");
+    assert_eq!((core.file_of(view), core.cursors(view)[0].pos.line), (Some(a), 150));
+    core.keys("<C-o>");
+    assert_eq!(core.cursors(view)[0].pos.line, 4);
 }
 
 #[test]
