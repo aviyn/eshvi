@@ -137,7 +137,7 @@ impl Random {
 #[ignore = "needs Vim; compares random keys"]
 fn random_keys() {
     let number = |name: &str, or: u64| std::env::var(name).ok().and_then(|n| n.parse().ok()).unwrap_or(or);
-    let mut random = Random((number("SEED", 1) * 0x9E37_79B9_7F4A_7C15) | 1);
+    let mut random = Random(number("SEED", 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let (texts, commands) = (lines("random_texts.txt"), lines("random_keys.txt"));
     let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
     let only = std::env::var("ONLY").ok();

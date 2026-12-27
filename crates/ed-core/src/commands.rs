@@ -8,7 +8,7 @@ use vimlet::{Register, Shape};
 
 use crate::ex::{self, Address, Base};
 use crate::registers::Name;
-use crate::splits::Side;
+use ed_proto::Side;
 use crate::{Core, Languages, Out};
 
 /// The names, and the shortest way to write each.
@@ -18,6 +18,7 @@ const NAMES: &[(&str, &str)] = &[
     ("wq", "wq"),
     ("xit", "x"),
     ("quit", "q"),
+    ("close", "clo"),
     ("qall", "qa"),
     ("quitall", "quita"),
     ("edit", "e"),
@@ -35,6 +36,7 @@ const NAMES: &[(&str, &str)] = &[
     ("normal", "norm"),
     ("nohlsearch", "noh"),
     ("set", "se"),
+    ("PickFiles", "PickFiles"),
     ("TSInstall", "TSInstall"),
     ("TSUpdate", "TSUpdate"),
     ("TSUninstall", "TSUninstall"),
@@ -78,6 +80,7 @@ impl Core {
             "wq" => return self.write_and_close(path(), command.bang),
             "xit" if self.modified(file) || path().is_some() => return self.write_and_close(path(), command.bang),
             "quit" | "xit" => return self.close(self.active, command.bang),
+            "close" => return self.close_split(),
             "qall" | "quitall" => {
                 if !command.bang {
                     self.files().into_iter().try_for_each(|f| self.keep_changes(f))?;
@@ -128,6 +131,7 @@ impl Core {
             "normal" => return self.normal(lines.is_some().then_some(within), args),
             "nohlsearch" => self.unlit = true,
             "set" => return self.set(words),
+            "PickFiles" => self.out.push(Out::PickFiles),
             "TSInstall" | "TSUpdate" | "TSUninstall" => {
                 let names: Vec<String> = words.split_whitespace().map(str::to_owned).collect();
                 let what = match *name {
@@ -352,7 +356,7 @@ impl Core {
 
     // Files.
 
-    fn write(&mut self, file: ed_proto::FileId, path: Option<String>, force: bool) -> Result<(), String> {
+    pub(crate) fn write(&mut self, file: ed_proto::FileId, path: Option<String>, force: bool) -> Result<(), String> {
         let of = self.files.iter_mut().find(|f| f.id == file).ok_or("The file isn't open")?;
         if path.is_none() && of.path.is_none() {
             return Err("This file has no name yet (:w name)".into());

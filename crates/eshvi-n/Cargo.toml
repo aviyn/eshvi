@@ -38,18 +38,8 @@ pulldown-cmark.workspace = true
 syntect.workspace = true
 serde.workspace = true
 toml.workspace = true
-resvg.workspace = true
 serde_json.workspace = true
-ignore.workspace = true
-# The picker's fuzzy ranking (`picker/rank.rs`).
-nucleo-matcher.workspace = true
-# The picker's grep (`picker/grep.rs`): ripgrep's libraries, in process.
-grep-searcher.workspace = true
-grep-regex.workspace = true
-grep-matcher.workspace = true
 notify.workspace = true
-trash.workspace = true
-rfd.workspace = true
 winit.workspace = true
 # Clipboard text for Edit › Paste into a GUI text field.
 arboard.workspace = true

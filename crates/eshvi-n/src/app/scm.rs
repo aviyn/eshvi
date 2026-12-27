@@ -192,7 +192,7 @@ impl VimApp {
             }
             Action::ChooseFolder(path) => self.explorer.choose(&path),
             Action::CopyText(text) => ctx.copy_text(text),
-            Action::Reveal(path) => actions::reveal_in_file_manager(&path),
+            Action::Reveal(path) => ui::platform::reveal_in_file_manager(&path),
             Action::SendToAgent(path) => {
                 self.set_focus(Focus::Editor);
                 let path = path.to_string_lossy();

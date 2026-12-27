@@ -227,11 +227,7 @@ pub struct Coloring {
     pub fg: Color32,
 }
 
-/// The file's language as its extension (syntect finds a grammar by it).
-pub fn language(path: &str) -> &str {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    name.rsplit_once('.').map_or(name, |(_, ext)| ext)
-}
+pub use ui::code::language;
 
 /// A file with more lines than this (on its longer side) is sent as its diff
 /// first and its colors after: coloring takes far longer than diffing (half a

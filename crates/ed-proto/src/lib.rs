@@ -1,9 +1,11 @@
-//! The types Eshvi's engine and its GUI share. The commands and events themselves come with
-//! the engine; so far these are what the core (`ed-core`) needs.
+//! The types Eshvi's engine and its GUI share: the commands that go in, the events that come out
+//! (`messages.rs`), and what those and the core (`ed-core`) are made of.
 
 mod key;
+mod messages;
 
 pub use key::{keys, Key};
+pub use messages::*;
 
 /// A place in a file: its line, and the byte in that line, both from 0. Never a column on the
 /// screen, nor a count of characters.
@@ -31,6 +33,8 @@ pub struct Cursor {
 pub struct Selection {
     pub anchor: Pos,
     pub shape: Shape,
+    /// A block that goes to the end of each of its lines, as after `$`.
+    pub to_ends: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -71,6 +75,39 @@ pub struct Area {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Down,
+    Up,
+    Right,
+}
+
+impl Side {
+    /// Beside, not above or below.
+    pub fn across(self) -> bool {
+        matches!(self, Side::Left | Side::Right)
+    }
+
+    pub fn after(self) -> bool {
+        matches!(self, Side::Right | Side::Down)
+    }
+}
+
+/// The line between two parts of the window, which can be moved.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Divider {
+    /// Which one it is, as long as no split comes, goes or moves.
+    pub id: u32,
+    /// The parts are beside each other, so it goes down; else it goes across.
+    pub across: bool,
+    /// Where it is, in shares of the window: `at` in the direction it moves in, and `from` and
+    /// `to` in the other.
+    pub at: f32,
+    pub from: f32,
+    pub to: f32,
 }
 
 /// One change to a file's text: what was from `start` to `old_end` now is from `start` to

@@ -1,0 +1,160 @@
+//! `config.toml`: fonts, the theme and the panels. (Editing, keys and languages are
+//! `init.lua`'s.) The names are those of Eshvi-n's settings where they mean the same.
+
+use std::path::Path;
+
+use serde::Deserialize;
+use ui::fonts::FontSpec;
+use ui::picker::PreviewPlacement;
+use ui::scrollbar;
+
+use crate::theme;
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    /// A file in `themes`, or one of Eshvi's own.
+    pub theme: String,
+    /// The text's, as in `"JetBrains Mono:h14"`.
+    pub font: Option<String>,
+    /// That of tabs, panels and popups.
+    pub ui_font: Option<String>,
+    pub alt_is_meta: bool,
+    pub cursor_blink: bool,
+    pub smooth_scroll: bool,
+    pub scrollbar: scrollbar::Mode,
+    pub explorer: Explorer,
+    pub picker: Picker,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            theme: theme::DEFAULT.to_owned(),
+            font: None,
+            ui_font: None,
+            alt_is_meta: true,
+            cursor_blink: true,
+            smooth_scroll: true,
+            scrollbar: scrollbar::Mode::Auto,
+            explorer: Explorer::default(),
+            picker: Picker::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Explorer {
+    /// Whether it shows when a window opens on a folder.
+    pub visible: bool,
+    pub width: f32,
+    pub font_size: Option<f32>,
+    pub show_ignored: bool,
+    pub nesting: bool,
+}
+
+impl Default for Explorer {
+    fn default() -> Self {
+        Self { visible: true, width: 240.0, font_size: None, show_ignored: false, nesting: true }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Picker {
+    pub preview: PreviewPlacement,
+}
+
+/// What a new `config.toml` says.
+pub const NEW: &str = r##"# Eshvi's looks. What is commented out is what there is without it.
+# (How it edits, its keys and languages are in init.lua beside this file.)
+
+# "night", "day", or a file of your own: themes/mine.toml here is "mine".
+# theme = "night"
+
+# font = "JetBrains Mono:h14"
+# ui_font = "Inter:h13"
+
+# alt_is_meta = true
+# cursor_blink = true
+# smooth_scroll = true
+# scrollbar = "auto"            # or "always", "never"
+
+[explorer]
+# visible = true
+# width = 240
+# font_size = 13
+# show_ignored = false
+# nesting = true
+
+[picker]
+# preview = "auto"              # or "beside", "under"
+"##;
+
+/// What a new `init.lua` says.
+pub const NEW_INIT: &str = r##"-- How Eshvi edits. (Its looks are in config.toml beside this file.)
+
+-- set.shiftwidth = 4
+-- set.relativenumber = true
+
+-- keymap("n", "<Space>ff", ":PickFiles")
+
+-- Languages to have colors for, beside those that come with Eshvi.
+-- treesitter.install({ "cpp", "bash", "markdown" })
+"##;
+
+impl Config {
+    /// The settings in the file; without one, those there are without it. An error comes with
+    /// those too.
+    pub fn load(path: &Path) -> (Config, Option<String>) {
+        match std::fs::read_to_string(path) {
+            Ok(text) => match toml::from_str(&text) {
+                Ok(config) => (config, None),
+                Err(e) => (Config::default(), Some(format!("{} has an error, so none of it is used. {}", path.display(), e.to_string().trim_end()))),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Config::default(), None),
+            Err(e) => (Config::default(), Some(format!("{} can't be read: {e}", path.display()))),
+        }
+    }
+
+    pub fn font(&self) -> FontSpec {
+        self.font.as_deref().and_then(|f| FontSpec::parse_guifont(f, SIZE)).unwrap_or_else(|| FontSpec::default_with_size(SIZE))
+    }
+
+    pub fn ui_font(&self) -> Option<FontSpec> {
+        self.ui_font.as_deref().and_then(|f| FontSpec::parse_guifont(f, 13.0))
+    }
+}
+
+/// The text's size, in points.
+const SIZE: f32 = 14.0;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_file_says_what_there_is_without_it() {
+        assert_eq!(toml::from_str::<Config>(NEW).unwrap(), Config::default());
+        // Also with the lines in use, but for the fonts, which have no name of their own then.
+        let used: String = NEW.lines().map(|l| l.strip_prefix("# ").filter(|l| l.contains(" = ") && !l.contains("font =") && !l.contains("font_size")).unwrap_or(l)).collect::<Vec<_>>().join("\n");
+        assert!(used.contains("\nwidth = 240\n"));
+        assert_eq!(toml::from_str::<Config>(&used).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn an_error_is_said_and_nothing_of_the_file_used() {
+        let dir = std::env::temp_dir().join(format!("eshvi-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        assert_eq!(Config::load(&path), (Config::default(), None));
+        std::fs::write(&path, "theme = \"day\"\nfont = \"Menlo:h12\"\n[explorer]\nvisible = false").unwrap();
+        let (config, none) = Config::load(&path);
+        assert_eq!((config.theme.as_str(), config.explorer.visible, config.font().size, none), ("day", false, 12.0, None));
+        std::fs::write(&path, "theme = \"day\"\nfnt = 1").unwrap();
+        let (config, error) = Config::load(&path);
+        assert!(config == Config::default() && error.is_some_and(|e| e.contains("config.toml") && e.contains("fnt")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

@@ -1,25 +1,6 @@
 //! How the window is divided among splits.
 
-use ed_proto::{Area, ViewId};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Side {
-    Left,
-    Down,
-    Up,
-    Right,
-}
-
-impl Side {
-    /// Beside, not above or below.
-    fn across(self) -> bool {
-        matches!(self, Side::Left | Side::Right)
-    }
-
-    fn after(self) -> bool {
-        matches!(self, Side::Right | Side::Down)
-    }
-}
+use ed_proto::{Area, Divider, Side, ViewId};
 
 #[derive(Clone, Debug)]
 enum Node {
@@ -92,6 +73,35 @@ impl Splits {
         self.root.flatten();
     }
 
+    /// Put `view` at `side` of `target`, with half of its room.
+    pub fn move_beside(&mut self, view: ViewId, target: ViewId, side: Side) {
+        if view != target && self.root.has(target) && self.remove(view) {
+            self.split(target, view, side);
+        }
+    }
+
+    /// Each gets the other's place.
+    pub fn swap(&mut self, a: ViewId, b: ViewId) {
+        self.zoomed = None;
+        self.root.swap(a, b);
+    }
+
+    /// The lines between splits; none while one is zoomed.
+    pub fn dividers(&self) -> Vec<Divider> {
+        let mut found = Vec::new();
+        if self.zoomed.is_none() {
+            self.root.dividers(WHOLE, &mut found);
+        }
+        found
+    }
+
+    /// Move a line to `at`, or to the middle of its two sides.
+    pub fn move_divider(&mut self, id: u32, at: Option<f32>) {
+        if self.zoomed.is_none() {
+            self.root.move_divider(&mut { id }, at, WHOLE);
+        }
+    }
+
     /// The split that is at `side` of `view`: of several, the one beside its middle.
     pub fn beside(&self, view: ViewId, side: Side) -> Option<ViewId> {
         let areas = self.all();
@@ -132,6 +142,15 @@ impl Splits {
     }
 }
 
+/// The part of `area` that starts at `from` of it and has `share` of it.
+fn part(area: Area, across: bool, from: f32, share: f32) -> Area {
+    if across {
+        Area { x: area.x + area.width * from, width: area.width * share, ..area }
+    } else {
+        Area { y: area.y + area.height * from, height: area.height * share, ..area }
+    }
+}
+
 impl Node {
     fn areas(&self, area: Area, out: &mut Vec<(ViewId, Area)>) {
         match self {
@@ -139,15 +158,62 @@ impl Node {
             Node::Group { across, parts } => {
                 let mut from = 0.0;
                 for (share, node) in parts {
-                    let part = if *across {
-                        Area { x: area.x + area.width * from, width: area.width * share, ..area }
-                    } else {
-                        Area { y: area.y + area.height * from, height: area.height * share, ..area }
-                    };
-                    node.areas(part, out);
+                    node.areas(part(area, *across, from, *share), out);
                     from += share;
                 }
             }
+        }
+    }
+
+    /// The lines after each part of a group but its last, then those in the parts: a line's
+    /// place in this order is its number.
+    fn dividers(&self, area: Area, out: &mut Vec<Divider>) {
+        let Node::Group { across, parts } = self else { return };
+        let mut from = 0.0;
+        for (share, _) in &parts[..parts.len() - 1] {
+            from += share;
+            let id = out.len() as u32;
+            out.push(if *across {
+                Divider { id, across: true, at: area.x + area.width * from, from: area.y, to: area.y + area.height }
+            } else {
+                Divider { id, across: false, at: area.y + area.height * from, from: area.x, to: area.x + area.width }
+            });
+        }
+        let mut from = 0.0;
+        for (share, node) in parts {
+            node.dividers(part(area, *across, from, *share), out);
+            from += share;
+        }
+    }
+
+    /// `left` is how many lines there are before the one to move. Whether it was in here.
+    fn move_divider(&mut self, left: &mut u32, at: Option<f32>, area: Area) -> bool {
+        let Node::Group { across, parts } = self else { return false };
+        let i = *left as usize;
+        if i + 1 >= parts.len() {
+            *left -= parts.len() as u32 - 1;
+            let mut from = 0.0;
+            return parts.iter_mut().any(|(share, node)| {
+                let inside = part(area, *across, from, *share);
+                from += *share;
+                node.move_divider(left, at, inside)
+            });
+        }
+        let before: f32 = parts[..i].iter().map(|(share, _)| share).sum();
+        let both = parts[i].0 + parts[i + 1].0;
+        let (start, size) = if *across { (area.x, area.width) } else { (area.y, area.height) };
+        let least = LEAST.min(both / 2.0);
+        parts[i].0 = at.map_or(both / 2.0, |at| ((at - start) / size - before).clamp(least, both - least));
+        parts[i + 1].0 = both - parts[i].0;
+        true
+    }
+
+    fn swap(&mut self, a: ViewId, b: ViewId) {
+        match self {
+            Node::View(v) if *v == a => *v = b,
+            Node::View(v) if *v == b => *v = a,
+            Node::View(_) => {}
+            Node::Group { parts, .. } => parts.iter_mut().for_each(|(_, n)| n.swap(a, b)),
         }
     }
 
@@ -288,6 +354,32 @@ mod tests {
         assert_eq!(splits.beside(V[2], Side::Up), Some(V[1]));
         assert_eq!(splits.beside(V[2], Side::Right), None);
         assert!([Some(V[1]), Some(V[2])].contains(&splits.beside(V[0], Side::Right)));
+    }
+
+    #[test]
+    fn lines_between_splits_and_moving_beside_one() {
+        let mut splits = Splits::new(V[0]);
+        assert_eq!(splits.dividers(), []);
+        splits.split(V[0], V[1], Side::Right);
+        splits.split(V[1], V[2], Side::Down);
+        splits.split(V[1], V[3], Side::Right);
+        let lines = |s: &Splits| s.dividers().iter().map(|d| (d.id, d.across, [d.at, d.from, d.to].map(|n| (n * 100.0).round() as i32))).collect::<Vec<_>>();
+        assert_eq!(lines(&splits), [(0, true, [50, 0, 100]), (1, false, [50, 50, 100]), (2, true, [75, 0, 50])]);
+        splits.move_divider(2, Some(0.6));
+        splits.move_divider(1, Some(0.2));
+        assert_eq!(areas(&splits), [(0, [0, 0, 50, 100]), (1, [50, 0, 10, 20]), (3, [60, 0, 40, 20]), (2, [50, 20, 50, 80])]);
+        splits.move_divider(0, Some(0.0));
+        assert_eq!(areas(&splits)[0].1[2], 5);
+        splits.move_divider(0, None);
+        splits.move_divider(9, Some(0.3));
+        assert_eq!(areas(&splits)[0].1[2], 50);
+        splits.swap(V[0], V[2]);
+        assert_eq!(areas(&splits).iter().map(|a| a.0).collect::<Vec<_>>(), [2, 1, 3, 0]);
+        splits.move_beside(V[3], V[2], Side::Up);
+        assert_eq!(areas(&splits), [(3, [0, 0, 50, 50]), (2, [0, 50, 50, 50]), (1, [50, 0, 50, 20]), (0, [50, 20, 50, 80])]);
+        splits.move_beside(V[3], V[3], Side::Up);
+        splits.move_beside(V[3], V[4], Side::Up);
+        assert_eq!(areas(&splits).len(), 4);
     }
 
     #[test]

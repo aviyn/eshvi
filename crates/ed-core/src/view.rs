@@ -15,6 +15,11 @@ pub struct View {
     pub state: EditingState,
     /// The first line that is shown.
     pub top: usize,
+    /// How many of that line's rows are above the first that is shown. Only a line that is
+    /// longer than the split is high has any.
+    pub skip: u32,
+    /// The first column that is shown, where lines aren't wrapped.
+    pub left: u32,
     pub rows: u32,
     pub columns: u32,
     pub look: Look,
@@ -38,6 +43,8 @@ impl View {
             selection: None,
             state: normal(),
             top: 0,
+            skip: 0,
+            left: 0,
             rows: 24,
             columns: 80,
             look,

@@ -389,81 +389,6 @@ pub(super) fn strip_shown(showtabline: i64, tab_pages: usize, allowed: bool) -> 
         }
 }
 
-/// What the strips' tabs are drawn with (the agent panel's, the bottom panel's and the tab
-/// pages'): the theme, the color of what the current tab joins, whether the strip's
-/// owner has the keyboard (the accent), and the strip's height.
-pub(super) struct TabLook<'a> {
-    pub chrome: &'a Chrome,
-    pub content_bg: egui::Color32,
-    pub focused: bool,
-    pub height: f32,
-}
-
-/// Where a painted tab's "×" slot is, and whether the pointer is on the tab.
-pub(super) struct TabHit {
-    pub slot: Rect,
-    pub hovered: bool,
-}
-
-/// A tab's width: its padding, icon, gap, title and the slot after it (the dot, or the
-/// "×" while hovered).
-pub(super) fn tab_width(icon_w: f32, title_w: f32, slot_w: f32) -> f32 {
-    (style::TAB_PAD + icon_w + style::GAP + 4.0 + slot_w + style::TAB_PAD * 0.5 + title_w).round()
-}
-
-/// `text` as one line in `color`, ending in "…" where it would pass `max`.
-pub(super) fn cut_title(painter: &egui::Painter, text: &str, font: &egui::FontId, color: egui::Color32, max: f32) -> std::sync::Arc<egui::Galley> {
-    let mut title = painter.layout_no_wrap(text.to_owned(), font.clone(), color);
-    let mut keep = text.chars().count();
-    while title.size().x > max && keep > 1 {
-        keep -= 1;
-        title = painter.layout_no_wrap(truncate_chars(text, keep), font.clone(), color);
-    }
-    title
-}
-
-/// One tab of a strip, in `rect`: the current one joined to the content below (the accent
-/// while `look.focused`), a divider after it, the icon (`draw_icon`, given its square and
-/// the text color), the title, and at the end "×" while the pointer is on the tab, else
-/// `dot` if there is one. `hover` is the pointer, if over the strip.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn paint_tab(
-    painter: &egui::Painter,
-    look: &TabLook,
-    rect: Rect,
-    current: bool,
-    title: std::sync::Arc<egui::Galley>,
-    color: egui::Color32,
-    icon_w: f32,
-    hover: Option<Pos2>,
-    dot: Option<egui::Color32>,
-    draw_icon: &mut dyn FnMut(&egui::Painter, Rect, egui::Color32),
-) -> TabHit {
-    let chrome = look.chrome;
-    let pad = style::TAB_PAD;
-    if current {
-        style::paint_current_tab(painter, rect, look.focused, chrome, look.content_bg);
-    }
-    style::paint_tab_divider(painter, rect, chrome);
-    let icon = Rect::from_min_size(Pos2::new(rect.min.x + pad, rect.center().y - icon_w / 2.0), Vec2::splat(icon_w));
-    draw_icon(painter, icon, color);
-    painter.galley(Pos2::new(icon.max.x + style::GAP, rect.center().y - title.size().y / 2.0), title, color);
-    let close_w = style::button_size(look.height);
-    let slot = Rect::from_center_size(Pos2::new(rect.max.x - pad * 0.5 - close_w / 2.0, rect.center().y), Vec2::splat(close_w));
-    let hovered = hover.is_some_and(|p| rect.contains(p));
-    if hovered {
-        let on = hover.is_some_and(|p| slot.contains(p));
-        let surface = style::tab_fill(chrome, look.content_bg, current, look.focused);
-        style::glyph_button(painter, Glyph::Cross, slot.center(), look.height, chrome, surface, on);
-    } else if let Some(c) = dot {
-        painter.circle_filled(slot.center(), TAB_DOT, c);
-    }
-    TabHit { slot, hovered }
-}
-
-/// The radius of the dot a tab shows in place of its "×".
-const TAB_DOT: f32 = 3.0;
-
 /// A button at the right of a window's file-tab row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WinbarButton {
@@ -554,46 +479,14 @@ pub(super) fn home_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(Into::into)
 }
 
-/// A tooltip under a button painted on a strip (no egui widget to hang
-/// it on), after the pointer rested on it as long as egui's own wait.
-pub(super) fn show_strip_tooltip(ctx: &egui::Context, button: Rect, text: &str) {
-    let delay = ctx.global_style().interaction.tooltip_delay as f64;
-    if ctx.input(|i| i.pointer.time_since_last_movement() as f64) < delay {
-        ctx.request_repaint_after(std::time::Duration::from_secs_f64(delay));
-        return;
-    }
-    let id = egui::Id::unique(("eshvi-strip-tip", button.min.x as i32));
-    egui::Tooltip::always_open(ctx.clone(), egui::LayerId::background(), id, egui::PopupAnchor::Position(button.center_bottom()))
-        .show(|ui| ui.add(egui::Label::new(text).wrap_mode(egui::TextWrapMode::Extend)));
-}
-
 /// The Problems filter field's egui id (it keeps keyboard focus).
 pub(super) fn problems_filter_id() -> egui::Id {
     egui::Id::unique("eshvi-problems-filter")
 }
 
-/// Height of the digits' middle in a one-line galley: its baseline less
-/// half a digit (digits are about cap height, 0.7 of the font size).
-pub(super) fn digits_middle(galley: &egui::Galley, font_size: f32) -> f32 {
-    let baseline = galley
-        .rows
-        .first()
-        .and_then(|r| r.row.glyphs.first().map(|g| r.pos.y + g.pos.y))
-        .unwrap_or(galley.size().y * 0.8);
-    baseline - 0.35 * font_size
-}
-
 /// A file icon's size beside a label in `font` (tabs, pills).
 pub(super) fn file_icon_size(font: &egui::FontId) -> f32 {
     style::file_icon_size(font)
-}
-
-/// `text` cut to `max` characters, with "…" when cut.
-pub(super) fn truncate_chars(text: &str, max: usize) -> String {
-    match text.char_indices().nth(max) {
-        Some((i, _)) => format!("{}…", &text[..i]),
-        None => text.to_owned(),
-    }
 }
 
 /// Tab rects laid out left to right in `strip` with the given widths, and

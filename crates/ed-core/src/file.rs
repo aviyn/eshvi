@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use ed_proto::{Edit, FileId, Pos};
+use ed_proto::{Edit, FileId, Pos, Room};
 
 use crate::marks::moved;
 use crate::options::Indent;
@@ -61,6 +61,11 @@ impl File {
             indent,
             writing: None,
         }
+    }
+
+    /// Room for a whole line in one row.
+    pub fn endless(&self) -> Room {
+        Room { width: f32::MAX, tab: self.indent.tabstop, wrap: false }
     }
 
     /// What goes to disk.

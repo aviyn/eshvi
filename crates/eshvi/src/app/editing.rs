@@ -1,0 +1,526 @@
+//! The splits: their text, the rows with their files' names, the lines between them, and the
+//! mouse on all of these.
+
+use std::time::{Duration, Instant};
+
+use ed_proto::{Command, Do, FileId, Place, Pos, Press, Tab, ViewId};
+use egui::{CursorIcon, Modifiers, Pos2, Rect, Sense, Vec2};
+use grid::{Cursor, Scrolled};
+use ui::icons::IconTheme;
+use ui::input::{wheel_step, WHEEL_NOTCH_ROWS};
+use ui::renderer::{rgb, GridRenderer, LayerStyle};
+use ui::scrollbar::{Bar, Target};
+use ui::style::{self, Chrome, SplitButton};
+use ui::tab_strip::{cut_title, show_strip_tooltip};
+
+use super::{grid_of, OnGrid, Window, NO_NAME};
+use crate::splits::{self, Placed, Splits};
+use crate::text;
+
+/// What the mouse moves with its button down.
+pub enum Drag {
+    /// The end of a selection.
+    Text { view: ViewId, last: Pos },
+    /// A line between two splits, from its place `start`.
+    Line { id: u32, across: bool, start: f32, at: f32 },
+    /// A split, by its file's name. It is only a click until it has moved a little.
+    Header { view: ViewId, from: Pos2, moving: bool },
+    /// A file by its tab, to a split or beside one.
+    Tab { file: FileId, from: Pos2, moving: bool },
+    Bar,
+}
+
+/// How far a header or a tab is moved before it is a drag.
+const SLACK: f32 = 6.0;
+/// The dot of a file that isn't saved.
+const DOT: f32 = 3.0;
+
+/// Clicks and drags, without egui's focus (which Tab would move to).
+fn mouse() -> Sense {
+    Sense::CLICK | Sense::DRAG
+}
+
+/// The mouse as it is in this frame.
+struct Mouse {
+    pos: Option<Pos2>,
+    pressed: bool,
+    middle: bool,
+    down: bool,
+    modifiers: Modifiers,
+}
+
+/// What the mouse is on.
+enum Over {
+    Text(Placed),
+    Header(Placed),
+    /// Of its header.
+    Button(Placed),
+    Line(splits::Line),
+}
+
+impl Window {
+    /// The height of every strip of tabs or buttons, as in Eshvi-n.
+    pub(super) fn strip_height(&self) -> f32 {
+        (self.explorer.font_size * 2.4).round()
+    }
+
+    /// The panels' font.
+    pub(super) fn panel_font(&self, bold: bool) -> egui::FontId {
+        let mut font = self.fonts.sidebar_font_id(bold);
+        font.size = self.explorer.font_size;
+        font
+    }
+
+    pub(super) fn show_splits(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let painter = ui.painter_at(self.room);
+        painter.rect_filled(self.room, 0.0, rgb(self.theme.background));
+        self.renderer.begin_frame(&ctx, &self.editor);
+        if let Some(last) = self.scroll_clock {
+            let now = Instant::now();
+            let on = self.renderer.animate_scroll(now.duration_since(last).as_secs_f32());
+            self.scroll_clock = on.then_some(now);
+            if on {
+                ctx.request_repaint();
+            }
+        }
+        let Some(frame) = &self.frame else { return };
+        let m = self.renderer.metrics();
+        let cell = Vec2::new(m.width, m.height);
+        let header = (self.strip_height() * 0.85).round();
+        self.splits = splits::place(frame, self.room, header, cell);
+        self.fill(cell);
+
+        // (Made in this order: of two in the same place, the later one has the mouse.)
+        let mut over = None;
+        for placed in self.splits.placed.clone() {
+            let on = |rect: Rect, what: &str| ui.interact(rect, egui::Id::unique(("eshvi-split", what, placed.view.0)), mouse()).contains_pointer();
+            if on(placed.text, "text") {
+                over = Some(Over::Text(placed));
+            }
+            if on(placed.header, "header") {
+                let on_button = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| split_button(&placed).contains(p));
+                over = Some(if on_button { Over::Button(placed) } else { Over::Header(placed) });
+            }
+        }
+        for line in self.splits.lines.clone() {
+            if ui.interact(line.grab, egui::Id::unique(("eshvi-line", line.id)), mouse()).contains_pointer() {
+                over = Some(Over::Line(line));
+            }
+        }
+
+        self.follow_mouse(&ctx, over.as_ref());
+        self.follow_wheel(&ctx, over.as_ref());
+
+        let (blink_on, next) = self.blink.state(&self.editor);
+        if let Some(next) = next.filter(|_| self.focused) {
+            ctx.request_repaint_after(next);
+        }
+        let active = self.frame.as_ref().map(|f| f.active);
+        let typing_here = self.focused && !self.explorer.focused && !self.picker.is_open();
+        for placed in self.splits.placed.clone() {
+            let clip = painter.with_clip_rect(placed.text.intersect(painter.clip_rect()));
+            self.renderer.paint_grid(&clip, &self.editor, grid_of(placed.view), placed.text.min, LayerStyle::default());
+            let cursor = self.shown.get(&placed.view).is_some_and(|s| s.shown.cursor.is_some());
+            if active == Some(placed.view) && cursor && self.editor.cmdline.is_empty() && (blink_on || !typing_here) {
+                self.renderer.paint_cursor(&clip, &self.editor, placed.text.min, typing_here);
+            }
+            self.paint_header(&painter, &placed, over.as_ref());
+        }
+        self.paint_lines(&painter, over.as_ref());
+        self.paint_bars(&ctx, &painter);
+        self.paint_landing(&ctx, &painter);
+        let grids = &self.editor.grids;
+        self.renderer.retain_grids(&|id| grids.contains_key(&id));
+    }
+
+    /// Put the text on the grids, and tell the engine how much room each split has.
+    fn fill(&mut self, cell: Vec2) {
+        let Some(frame) = &self.frame else { return };
+        let there = |view: &ViewId| frame.views.iter().any(|v| v.view == *view);
+        if self.stale {
+            self.shown.retain(|v, _| there(v));
+            self.sizes.retain(|v, _| there(v));
+            let grids: Vec<u64> = frame.views.iter().map(|v| grid_of(v.view)).collect();
+            self.editor.grids.retain(|id, _| grids.contains(id));
+        }
+        let mut glides = false;
+        for view in &frame.views {
+            let Some(placed) = self.splits.get(view.view) else { continue };
+            let size = placed.cells(cell);
+            let room = (size.1 as u32, size.0.saturating_sub(text::gutter(view) + text::SPARE).max(1) as u32);
+            if self.sizes.insert(view.view, room) != Some(room) {
+                self.engine.send(Command::ViewSize { view: view.view, rows: room.0, columns: room.1 });
+            }
+            let before = self.shown.get(&view.view);
+            if !self.stale && before.is_some_and(|b| b.size == size) {
+                continue;
+            }
+            let grid = grid_of(view.view);
+            let shown = text::fill(&mut self.editor, &mut self.inks, &self.theme, view, grid, size.0, size.1);
+            if let Some(before) = before.filter(|b| b.file == view.file && b.size == size && b.shown.columns == shown.columns) {
+                let rows = text::moved(&before.shown, &shown);
+                // The keyboard pushing the cursor along at the edge: it stays in its row, so the
+                // text steps. A glide at the keys' rate would shake that line.
+                let pushed = rows.abs() <= 2 && before.shown.cursor.map(|c| c.0) == shown.cursor.map(|c| c.0);
+                let by_mouse = self.scrolled.is_some_and(|t| t.elapsed() < Duration::from_millis(250));
+                if rows != 0 && self.config.smooth_scroll && (by_mouse || !pushed) {
+                    self.renderer.begin_scroll(Scrolled { grid, top: 0, bot: size.1, rows });
+                    glides = true;
+                } else if rows != 0 {
+                    self.renderer.end_scroll(grid);
+                }
+            } else {
+                self.renderer.end_scroll(grid);
+            }
+            if view.view == frame.active {
+                if let Some((row, col)) = shown.cursor {
+                    self.editor.cursor = Cursor { grid, row, col };
+                }
+            }
+            self.shown.insert(view.view, OnGrid { file: view.file, size, shown });
+        }
+        self.editor.mode_idx = text::mode_index(frame.mode);
+        self.stale = false;
+        if glides {
+            // (The clock starts now, not at the last frame, which may be long ago.)
+            self.scroll_clock.get_or_insert_with(Instant::now);
+        }
+    }
+
+    // The mouse.
+
+    /// The place in the text of `view` nearest to `pos`.
+    fn pos_in(&self, view: ViewId, pos: Pos2) -> Option<Pos> {
+        let placed = self.splits.get(view)?;
+        let shown = &self.shown.get(&view)?.shown;
+        let frame = self.frame.as_ref()?.views.iter().find(|v| v.view == view)?;
+        let m = self.renderer.metrics();
+        let at = pos - placed.text.min;
+        let row = (at.y / m.height).floor().max(0.0) as usize;
+        let last = shown.rows.len().saturating_sub(1);
+        // (Outside of the split, the row at that edge.)
+        let row = if placed.text.y_range().contains(pos.y) { row } else { row.min(last) };
+        Some(text::pos_at(frame, shown, row, at.x / m.width))
+    }
+
+    fn follow_mouse(&mut self, ctx: &egui::Context, over: Option<&Over>) {
+        let mouse = ctx.input(|i| Mouse {
+            pos: i.pointer.latest_pos(),
+            pressed: i.pointer.primary_pressed(),
+            middle: i.pointer.button_pressed(egui::PointerButton::Middle),
+            down: i.pointer.primary_down(),
+            modifiers: i.modifiers,
+        });
+        let Some(pos) = mouse.pos else { return };
+        match over {
+            Some(Over::Header(p) | Over::Button(p)) if mouse.middle && !self.is_active(p.view) => self.send(Command::CloseView(p.view)),
+            _ => {}
+        }
+        if let (true, Some(over)) = (mouse.pressed, over) {
+            self.press(pos, mouse.modifiers, over);
+        } else if mouse.down {
+            self.drag_to(ctx, pos);
+        }
+        if !mouse.down {
+            self.release(pos);
+        }
+        let icon = match (&self.drag, over) {
+            (Some(Drag::Line { across, .. }), _) | (None, Some(Over::Line(splits::Line { across, .. }))) => {
+                if *across { CursorIcon::ResizeHorizontal } else { CursorIcon::ResizeVertical }
+            }
+            (Some(Drag::Header { moving: true, .. } | Drag::Tab { moving: true, .. }), _) => CursorIcon::Grabbing,
+            (Some(Drag::Text { .. }), _) => CursorIcon::Text,
+            (None, Some(Over::Text(_))) if !self.scrollbars.dragging() => CursorIcon::Text,
+            (None, Some(Over::Button(_))) => CursorIcon::PointingHand,
+            _ => return,
+        };
+        ctx.set_cursor_icon(icon);
+    }
+
+    fn press(&mut self, pos: Pos2, Modifiers { shift, alt, .. }: Modifiers, over: &Over) {
+        self.explorer.focused = false;
+        let times = self.clicks.press(Instant::now(), pos);
+        match over {
+            Over::Text(placed) => {
+                let (taken, moved) = self.scrollbars.press(pos);
+                if taken {
+                    self.drag = Some(Drag::Bar);
+                    self.scroll_bar_to(moved);
+                } else if let Some(at) = self.pos_in(placed.view, pos) {
+                    self.send(Command::Pointer { view: placed.view, pos: at, press: if shift { Press::Extend } else { Press::Down(times) } });
+                    self.drag = Some(Drag::Text { view: placed.view, last: at });
+                }
+            }
+            Over::Button(placed) => match self.button_does(placed.view, alt) {
+                // (The keyboard stays where it is.)
+                SplitButton::Close => self.send(Command::CloseView(placed.view)),
+                split => {
+                    self.send(Command::FocusView(placed.view));
+                    self.send(Command::Do(if split == SplitButton::Down { Do::SplitDown } else { Do::SplitRight }));
+                }
+            },
+            Over::Header(placed) => {
+                self.send(Command::FocusView(placed.view));
+                self.drag = Some(Drag::Header { view: placed.view, from: pos, moving: false });
+            }
+            Over::Line(line) if times == 2 => self.send(Command::BalanceSplits(Some(line.id))),
+            Over::Line(line) => self.drag = Some(Drag::Line { id: line.id, across: line.across, start: line.at, at: line.at }),
+        }
+    }
+
+    fn is_active(&self, view: ViewId) -> bool {
+        self.frame.as_ref().is_some_and(|f| f.active == view)
+    }
+
+    /// What the button of a split's header does: the split whose tab is selected makes another,
+    /// the others close. With ⌥ there is always another one, below.
+    fn button_does(&self, view: ViewId, alt: bool) -> SplitButton {
+        if alt {
+            SplitButton::Down
+        } else if self.is_active(view) {
+            SplitButton::Right
+        } else {
+            SplitButton::Close
+        }
+    }
+
+    fn drag_to(&mut self, ctx: &egui::Context, pos: Pos2) {
+        let room = self.room;
+        let mut command = None;
+        match &mut self.drag {
+            Some(Drag::Text { view, last }) => {
+                let (view, last) = (*view, *last);
+                // Above or below the split it goes on by itself.
+                let Some(text) = self.splits.get(view).map(|p| p.text) else { return };
+                let beyond = if pos.y < text.min.y { -1 } else { i32::from(pos.y > text.max.y) };
+                if beyond != 0 {
+                    self.scrolled = Some(Instant::now());
+                    self.send(Command::Scroll { view, lines: beyond, columns: 0 });
+                    ctx.request_repaint_after(Duration::from_millis(30));
+                }
+                if let Some(at) = self.pos_in(view, pos).filter(|at| *at != last) {
+                    self.drag = Some(Drag::Text { view, last: at });
+                    command = Some(Command::Pointer { view, pos: at, press: Press::Drag });
+                }
+            }
+            Some(Drag::Line { id, across, at, .. }) => {
+                let to = Splits::share(room, *across, pos);
+                let far = (to - *at).abs() * if *across { room.width() } else { room.height() };
+                if far >= 1.0 {
+                    *at = to;
+                    command = Some(Command::ResizeSplit { divider: *id, at: to });
+                }
+            }
+            Some(Drag::Header { from, moving, .. }) => *moving |= from.distance(pos) > SLACK && self.splits.placed.len() > 1,
+            Some(Drag::Tab { from, moving, .. }) => *moving |= from.distance(pos) > SLACK,
+            Some(Drag::Bar) => {
+                let moved = self.scrollbars.drag_to(pos);
+                self.scroll_bar_to(moved);
+            }
+            None => {}
+        }
+        command.into_iter().for_each(|c| self.send(c));
+    }
+
+    fn scroll_bar_to(&mut self, moved: Option<(Bar, i64)>) {
+        if let Some((Bar::Win(view), line)) = moved {
+            self.scrolled = Some(Instant::now());
+            self.send(Command::ScrollTo { view: ViewId(view as u32), line: line.max(0) as u32 });
+        }
+    }
+
+    fn release(&mut self, pos: Pos2) {
+        self.scrollbars.release();
+        match self.drag.take() {
+            Some(Drag::Header { view, moving: true, .. }) => {
+                if let Some((target, to, _)) = self.splits.drop_at(Some(view), pos) {
+                    self.send(Command::MoveSplit { view, target, to });
+                }
+            }
+            Some(Drag::Tab { file, moving: true, .. }) => {
+                if let Some((view, to, _)) = self.splits.drop_at(None, pos) {
+                    let beside = match to {
+                        Place::Beside(side) => Some(side),
+                        Place::Swap => None,
+                    };
+                    self.explorer.focused = false;
+                    self.send(Command::ShowFile { file, view, beside });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `Esc` with the button down: as it was before.
+    pub(super) fn end_drag(&mut self) {
+        self.scrollbars.release();
+        if let Some(Drag::Line { id, start, .. }) = self.drag.take() {
+            self.send(Command::ResizeSplit { divider: id, at: start });
+        }
+    }
+
+    fn follow_wheel(&mut self, ctx: &egui::Context, over: Option<&Over>) {
+        if let Some(Over::Text(placed)) = over {
+            let m = self.renderer.metrics();
+            let mut moved = Vec2::ZERO;
+            ctx.input(|i| {
+                for event in &i.events {
+                    if let egui::Event::MouseWheel { unit, delta, .. } = event {
+                        moved += match unit {
+                            egui::MouseWheelUnit::Point => Vec2::new(delta.x / m.width, delta.y / m.height),
+                            egui::MouseWheelUnit::Line => *delta * WHEEL_NOTCH_ROWS,
+                            egui::MouseWheelUnit::Page => *delta * placed.text.height() / m.height,
+                        };
+                    }
+                }
+            });
+            if moved != Vec2::ZERO {
+                let before = self.wheel.filter(|(v, _)| *v == placed.view).map_or(Vec2::ZERO, |(_, left)| left);
+                // (Down the sheet is up the file.)
+                self.wheel = Some((placed.view, before - moved));
+            }
+        }
+        let Some((view, left)) = self.wheel else { return };
+        let ((columns, x), (lines, y)) = (wheel_step(left.x), wheel_step(left.y));
+        self.wheel = Some((view, Vec2::new(x, y)));
+        if (columns, lines) != (0, 0) {
+            self.scrolled = Some(Instant::now());
+            self.send(Command::Scroll { view, lines: lines as i32, columns: columns as i32 });
+        }
+        if x.abs() >= 1.0 || y.abs() >= 1.0 {
+            ctx.request_repaint();
+        }
+    }
+
+    // Painting.
+
+    /// The folders that a file is in and its name, for its split's header.
+    fn header_parts(&self, tab: &Tab) -> (Vec<String>, String) {
+        let Some(path) = &tab.path else { return (Vec::new(), NO_NAME.into()) };
+        let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        let parent = path.parent().unwrap_or(path);
+        let inside = self.folder.as_deref().and_then(|f| ui::folders::shown(parent, f, &self.explorer.folders()));
+        let shown = inside.unwrap_or_else(|| self.folders.show(parent));
+        (shown.split('/').filter(|p| !p.is_empty()).map(str::to_owned).collect(), name)
+    }
+
+    fn paint_header(&mut self, painter: &egui::Painter, placed: &Placed, over: Option<&Over>) {
+        let Some(frame) = &self.frame else { return };
+        let Some(tab) = frame.views.iter().find(|v| v.view == placed.view).and_then(|v| self.tab(v.file)).cloned() else { return };
+        let active = frame.active == placed.view;
+        let chrome = Chrome::from_editor(&self.editor);
+        let rect = placed.header;
+        let fill = if active { chrome.shade(chrome.panel, style::SUBTLE) } else { chrome.panel };
+        // (Up to the line in the middle of the column between two splits.)
+        let half = (self.renderer.metrics().width / 2.0).ceil();
+        let wide = rect.expand2(Vec2::new(half, 0.0)).intersect(self.room);
+        painter.rect_filled(wide, 0.0, fill);
+        let painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+        let font = self.panel_font(false);
+        let color = chrome.text(active);
+        let (dirs, name) = self.header_parts(&tab);
+        let icon = style::file_icon_size(&font);
+        let button = split_button(placed);
+        let from = rect.min.x + style::TAB_PAD;
+        let icon_rect = Rect::from_center_size(Pos2::new(from + icon / 2.0, rect.center().y), Vec2::splat(icon));
+        self.paint_icon(&painter, IconTheme::get().file_icon(&name), icon_rect);
+        let mut x = icon_rect.max.x + style::GAP;
+        // (A dot after the name while it isn't saved.)
+        let dot = if tab.modified { style::GAP + 2.0 * DOT } else { 0.0 };
+        let room = (button.min.x - style::GAP - x - dot).max(font.size);
+        let name = cut_title(&painter, &name, &font, color, room);
+        // As many of the folders as there is room for, the nearest ones.
+        let before = (0..=dirs.len()).find_map(|skip| {
+            let mut shown: Vec<&str> = dirs[skip..].iter().map(String::as_str).collect();
+            if skip > 0 {
+                shown.insert(0, "…");
+            }
+            let text: String = shown.iter().map(|d| format!("{d} › ")).collect();
+            let galley = painter.layout_no_wrap(text, font.clone(), chrome.faint());
+            (galley.size().x + name.size().x <= room).then_some(galley)
+        });
+        for galley in before.into_iter().chain([name]) {
+            let size = galley.size();
+            painter.galley(Pos2::new(x, rect.center().y - size.y / 2.0), galley, color);
+            x += size.x;
+        }
+        if tab.modified {
+            painter.circle_filled(Pos2::new(x + style::GAP + DOT, rect.center().y), DOT, color);
+        }
+        let on = matches!(over, Some(Over::Button(p)) if p.view == placed.view);
+        let does = self.button_does(placed.view, painter.ctx().input(|i| i.modifiers.alt));
+        style::split_button(&painter, does, button.center(), rect.height(), &chrome, fill, on);
+        if on {
+            let tip = match does {
+                SplitButton::Right => "Split Right (⌘\\)\n⌥ click: Split Down",
+                SplitButton::Down => "Split Down",
+                SplitButton::Close => "Close Split\n⌥ click: Split Down",
+            };
+            show_strip_tooltip(painter.ctx(), button, tip);
+        }
+    }
+
+    pub(super) fn paint_icon(&mut self, painter: &egui::Painter, icon: &str, rect: Rect) {
+        let px = (rect.width() * painter.ctx().pixels_per_point()).round() as u32;
+        if let Some(tex) = self.icons.get(painter.ctx(), icon, px) {
+            painter.image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), egui::Color32::WHITE);
+        }
+    }
+
+    fn paint_lines(&self, painter: &egui::Painter, over: Option<&Over>) {
+        let chrome = Chrome::from_editor(&self.editor);
+        let mut lit = None;
+        for line in &self.splits.lines {
+            let dragged = matches!(self.drag, Some(Drag::Line { id, .. }) if id == line.id);
+            let hovered = self.drag.is_none() && matches!(over, Some(Over::Line(l)) if l.id == line.id);
+            if dragged || hovered {
+                lit = Some(line);
+                continue;
+            }
+            painter.line_segment([line.from, line.to], egui::Stroke::new(style::HAIRLINE, chrome.line()));
+        }
+        // (On top of those it meets.)
+        if let Some(line) = lit {
+            painter.line_segment([line.from, line.to], egui::Stroke::new(2.0, chrome.accent));
+        }
+    }
+
+    fn paint_bars(&mut self, ctx: &egui::Context, painter: &egui::Painter) {
+        let Some(frame) = &self.frame else { return };
+        let (fg, bg) = (rgb(self.theme.foreground), rgb(self.theme.background));
+        let targets = frame.views.iter().filter_map(|v| {
+            let area = self.splits.get(v.view)?.text;
+            let last = v.lines.last().map_or(v.top_line, |l| l.number);
+            Some(Target { bar: Bar::Win(v.view.0.into()), area, top: v.top_line.into(), bottom: i64::from(last) + 1, lines: v.line_count.into(), fg, bg })
+        });
+        let targets = targets.collect();
+        self.scrollbars.paint(ctx, painter, targets);
+    }
+
+    /// Where the split or the file that is dragged would go.
+    fn paint_landing(&self, ctx: &egui::Context, painter: &egui::Painter) {
+        let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) else { return };
+        let chrome = Chrome::from_editor(&self.editor);
+        let split = match self.drag {
+            Some(Drag::Header { view, moving: true, .. }) => Some(view),
+            Some(Drag::Tab { file, moving: true, .. }) => {
+                let name = self.tab(file).map_or_else(String::new, |t| self.header_parts(t).1);
+                style::paint_dragged(ctx, pos, name, self.panel_font(false), chrome.shade(chrome.panel, style::ON), chrome.fg);
+                None
+            }
+            _ => return,
+        };
+        let Some((_, to, rect)) = self.splits.drop_at(split, pos) else { return };
+        let accent = chrome.accent;
+        painter.rect_filled(rect, 0.0, accent.gamma_multiply(if to == Place::Swap { 0.15 } else { 0.22 }));
+        painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, accent), egui::StrokeKind::Inside);
+    }
+}
+
+/// The button at the right of a split's header.
+fn split_button(placed: &Placed) -> Rect {
+    let rect = placed.header;
+    let size = style::button_size(rect.height());
+    Rect::from_center_size(Pos2::new(rect.max.x - style::TAB_PAD * 0.5 - size / 2.0, rect.center().y), Vec2::splat(size))
+}

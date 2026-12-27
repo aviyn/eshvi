@@ -13,7 +13,7 @@ impl VimApp {
     pub(super) fn track_file_drag(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let dragging = ctx.input(|i| !i.raw.hovered_files.is_empty());
         let dropped = ctx.input(|i| !i.raw.dropped_files.is_empty());
-        self.explorer.drop_pos = (dragging || dropped).then(|| drag_position(ctx, frame)).flatten();
+        self.explorer.drop_pos = (dragging || dropped).then(|| ui::platform::drag_position(ctx, frame)).flatten();
         if dragging {
             // Nothing else wakes the app while the pointer moves.
             ctx.request_repaint_after(Duration::from_millis(33));
@@ -92,26 +92,6 @@ impl VimApp {
 /// What was dropped: the files to open, and the rest (folders).
 fn files_and_folders(paths: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<PathBuf>) {
     paths.into_iter().partition(|p| p.is_file())
-}
-
-#[cfg(target_os = "macos")]
-fn drag_position(ctx: &egui::Context, frame: &eframe::Frame) -> Option<Pos2> {
-    use objc2_app_kit::NSView;
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let Ok(RawWindowHandle::AppKit(handle)) = frame.window_handle().map(|h| h.as_raw()) else { return None };
-    // SAFETY: eframe's content view, alive for this frame, on the main thread.
-    let view: &NSView = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
-    let window = view.window()?;
-    let height = window.contentView()?.frame().size.height;
-    // In the window's coordinates, from its bottom as AppKit counts.
-    let at = window.mouseLocationOutsideOfEventStream();
-    let zoom = ctx.zoom_factor();
-    Some(Pos2::new(at.x as f32 / zoom, (height - at.y) as f32 / zoom))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn drag_position(ctx: &egui::Context, _frame: &eframe::Frame) -> Option<Pos2> {
-    ctx.pointer_hover_pos()
 }
 
 #[cfg(test)]

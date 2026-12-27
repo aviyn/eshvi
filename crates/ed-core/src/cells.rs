@@ -6,8 +6,8 @@ use unicode_width::UnicodeWidthStr;
 
 pub struct Cells;
 
-/// Every character of `line` with where it is, then the line's end.
-fn places<'a>(line: &'a str, room: Room) -> impl Iterator<Item = (usize, u32, u32)> + 'a {
+/// Every character of `line` with where it is (its byte, row and cell), then the line's end.
+pub fn places<'a>(line: &'a str, room: Room) -> impl Iterator<Item = (usize, u32, u32)> + 'a {
     let width = (room.width as u32).max(1);
     let tab = room.tab.max(1);
     // Cells since the line's start, for tabs; then the place.

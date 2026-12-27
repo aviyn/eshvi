@@ -23,3 +23,15 @@ pub fn themes() -> [(&'static str, Chrome, PopupTheme); 2] {
         ("light", Chrome::new(light.0, light.1, accent), popup(mix(light.0, Color32::BLACK, 0.04), light.1)),
     ]
 }
+
+/// The system UI font in front of egui's, which has no "⋯" or "⌘": the
+/// sidebar's font, as far as these pictures go.
+pub fn system_font(ctx: &egui::Context) {
+    use egui::epaint::text::FontPriority;
+    for (file, priority) in [("SFNS.ttf", FontPriority::Highest), ("Apple Symbols.ttf", FontPriority::Lowest)] {
+        let Ok(bytes) = std::fs::read(format!("/System/Library/Fonts/{file}")) else { continue };
+        let family = egui::FontFamily::Proportional;
+        let insert = egui::FontInsert::new(file, egui::FontData::from_owned(bytes), vec![egui::InsertFontFamily { family, priority }]);
+        ctx.add_font(insert);
+    }
+}

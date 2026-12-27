@@ -131,7 +131,7 @@ fn wheel_delta(ui: &egui::Ui, row_h: f32, page: f32) -> Vec2 {
                 egui::Event::MouseWheel { unit, delta, modifiers, .. } => {
                     let d = match unit {
                         egui::MouseWheelUnit::Point => *delta,
-                        egui::MouseWheelUnit::Line => *delta * row_h * WHEEL_NOTCH_ROWS,
+                        egui::MouseWheelUnit::Line => *delta * row_h * ui::input::WHEEL_NOTCH_ROWS,
                         egui::MouseWheelUnit::Page => *delta * page,
                     };
                     Some(if modifiers.shift && d.x == 0.0 { Vec2::new(d.y, 0.0) } else { d })
@@ -141,9 +141,6 @@ fn wheel_delta(ui: &egui::Ui, row_h: f32, page: f32) -> Vec2 {
             .fold(Vec2::ZERO, |a, b| a + b)
     })
 }
-
-/// Rows a notch of a mouse wheel scrolls (as in the editor).
-const WHEEL_NOTCH_ROWS: f32 = 3.0;
 
 /// How near the divider between the sides the pointer grabs it, in points.
 const DIVIDER_GRAB: f32 = 4.0;

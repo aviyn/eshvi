@@ -91,7 +91,9 @@ impl Scrollbars {
             return;
         }
         let now = Instant::now();
-        let hover = ctx.input(|i| i.pointer.hover_pos());
+        // (A bar doesn't light up under a drag of something else, as selecting text.)
+        let elsewhere = self.drag.is_none() && ctx.input(|i| i.pointer.any_down());
+        let hover = ctx.input(|i| i.pointer.hover_pos()).filter(|_| !elsewhere);
         let mut fading = false;
         self.seen.retain(|bar, _| targets.iter().any(|t| t.bar == *bar));
         for t in targets {

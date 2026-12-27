@@ -95,6 +95,30 @@ fn a_grammar_is_compiled_once_and_used_after_a_restart() {
 }
 
 #[test]
+fn a_newer_version_is_installed_when_asked_and_a_language_removed() {
+    let p = Place::new("update");
+    let old = p.languages(&p.publish("1.0.0"));
+    want(&old, &["notes"], false);
+    let update = |languages: &Languages, names: &[String]| {
+        let said = Mutex::new(Vec::new());
+        languages.update(names, &|_, state| said.lock().unwrap().push(state));
+        said.into_inner().unwrap()
+    };
+    assert_eq!(update(&old, &[]), [State::Ready], "there is no newer one");
+    let new = p.languages(&p.publish("2.0.0"));
+    assert_eq!(states(&new, false), [State::Ready]);
+    assert_eq!(update(&new, &[]), [State::Downloading, State::Compiling, State::Ready]);
+    assert_eq!(std::fs::read_to_string(p.0.join("grammars/notes/version")).unwrap(), "2.0.0");
+    assert!(colored(&new, "notes"));
+    assert_eq!((new.name("NT"), new.name("rs"), new.name("x")), (Some("notes"), Some("rust"), None));
+    assert_eq!(new.uninstall("nt"), Ok(()));
+    assert!(!colored(&new, "notes") && !p.0.join("grammars/notes").exists());
+    assert_eq!(new.uninstall("nt"), Err("nt isn't installed".into()));
+    assert_eq!(new.uninstall("rust"), Err("rust is part of Eshvi".into()));
+    assert!(matches!(&update(&new, &["klingon".into()])[..], [State::Failed { .. }]));
+}
+
+#[test]
 fn a_library_that_is_gone_is_made_again() {
     let p = Place::new("gone");
     let list = p.publish("1.0.0");

@@ -19,6 +19,7 @@ mod numbers;
 mod objects;
 mod ops;
 mod options;
+mod pointer;
 mod registers;
 mod screen;
 mod search;
@@ -33,11 +34,11 @@ use std::ops::Range;
 
 use ed_proto::{Area, Cursor, Edit, FileId, Layout, Mode, Pos, Selection, Shape, ViewId};
 
-pub use cells::Cells;
+pub use cells::{places, Cells};
 pub use options::{Indent, Look, Options};
 pub use registers::{Clipboard, Private};
 pub use search::Style;
-pub use splits::Side;
+pub use ed_proto::{Languages, Side};
 
 use file::File;
 use registers::{Name, Registers};
@@ -62,6 +63,8 @@ pub enum Out {
     Ask { what: Ask, view: ViewId, file: FileId, pos: Pos },
     /// `:TSInstall` and its like, with the languages it names.
     Languages { what: Languages, names: Vec<String> },
+    /// `:PickFiles`
+    PickFiles,
     /// The file isn't open any more.
     Closed { file: FileId },
     /// The last file was closed, or `:qa`.
@@ -88,13 +91,6 @@ pub enum Ask {
     /// `Ctrl-n` and `Ctrl-p`
     NextCompletion,
     PreviousCompletion,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Languages {
-    Install,
-    Update,
-    Uninstall,
 }
 
 /// What `/` or `n` looks for.
@@ -309,6 +305,23 @@ impl Core {
         self.views.get(&view).map_or(0, |v| v.top)
     }
 
+    /// How many rows of that line are above the split's first, and how many columns left of it.
+    pub fn skipped(&self, view: ViewId) -> (u32, u32) {
+        self.views.get(&view).map_or((0, 0), |v| (v.skip, v.left))
+    }
+
+    /// How many lines of `view` show, and one that shows in part.
+    pub fn shown(&self, view: ViewId) -> usize {
+        let Some(v) = self.views.get(&view) else { return 0 };
+        let last = self.get(v.file).map_or(0, |f| f.text.last_line());
+        let bottom = self.bottom(v, v.top.min(last));
+        (bottom + 2).min(last + 1) - v.top.min(last)
+    }
+
+    pub fn indent_of(&self, file: FileId) -> Indent {
+        self.get(file).map_or(self.options.indent, |f| f.indent)
+    }
+
     pub fn look(&self, view: ViewId) -> Look {
         self.views.get(&view).map_or(self.options.look, |v| v.look)
     }
@@ -324,8 +337,34 @@ impl Core {
                 vimlet::Shape::Line => Shape::Lines,
                 vimlet::Shape::Block { .. } => Shape::Block,
             },
+            to_ends: matches!(s.shape, vimlet::Shape::Block { .. }) && view.want.is_some_and(|(x, at)| x == f32::MAX && at == view.cursor),
         });
         vec![Cursor { pos: file.text.pos(view.cursor), selection }]
+    }
+
+    /// What is selected, in `lines` of the active split: a line and its bytes, which end one
+    /// past the line's end where its line break is selected too.
+    pub fn selected_on(&self, lines: Range<usize>) -> Vec<(usize, Range<usize>)> {
+        let (view, text) = (self.view(), &self.file().text);
+        let Some(selection) = view.selection else { return Vec::new() };
+        let lines = lines.start..lines.end.min(text.lines());
+        if matches!(selection.shape, vimlet::Shape::Block { .. }) {
+            let ranges = self.block_target(selection, Some(lines)).ranges;
+            return ranges.iter().map(|r| r.as_range()).map(|r| {
+                let line = text.line_of(r.start);
+                (line, r.start - text.start(line)..r.end - text.start(line))
+            }).collect();
+        }
+        let (a, b) = (selection.anchor.0.min(view.cursor), selection.anchor.0.max(view.cursor));
+        let (first, last) = (text.line_of(a), text.line_of(b));
+        let whole = selection.shape == vimlet::Shape::Line;
+        let of = |line: usize| {
+            let (start, end) = (text.start(line), text.end(line));
+            let from = if whole || line > first { 0 } else { a - start };
+            let to = if whole || line < last || b >= end { end + 1 } else { vimlet::TextSource::next_grapheme(text, b) };
+            (line, from..to - start)
+        };
+        (first.max(lines.start)..(last + 1).min(lines.end)).map(of).collect()
     }
 
     /// What is typed after `/` so far, or was searched for last, in `lines` of `view`.
@@ -406,8 +445,33 @@ impl Core {
         id
     }
 
+    /// An empty file with no name, in the active split.
+    pub fn new_file(&mut self) -> FileId {
+        let id = FileId(self.id());
+        let tab = self.files.iter().position(|f| f.id == self.view().file).map_or(0, |i| i + 1);
+        self.files.insert(tab, File::new(id, None, "", self.options.indent));
+        self.select(id);
+        id
+    }
+
+    /// A file has another path now.
+    pub fn rename(&mut self, file: FileId, path: Option<&str>) {
+        if let Some(file) = self.files.iter_mut().find(|f| f.id == file) {
+            file.path = path.map(str::to_owned);
+        }
+    }
+
     /// The file on disk has `contents` now, and so should this. It is a change to undo.
     pub fn reload(&mut self, file: FileId, contents: &str) {
+        self.replace(file, contents);
+        if let Some(file) = self.files.iter_mut().find(|f| f.id == file) {
+            let state = file.history.state();
+            file.history.set_saved(state);
+        }
+    }
+
+    /// Give a file another text, which isn't saved. It is a change to undo.
+    pub fn replace(&mut self, file: FileId, contents: &str) {
         let Some(old) = self.get(file) else { return };
         let new = File::new(file, None, contents, self.options.indent);
         let (old, new) = (old.text.to_text(), new.text.to_text());
@@ -420,9 +484,33 @@ impl Core {
         }
         let file = self.files.iter_mut().find(|f| f.id == file).expect("it was there");
         file.history.close();
-        let state = file.history.state();
-        file.history.set_saved(state);
         self.sync();
+    }
+
+    /// Write a file to its own path, or to `path`.
+    pub fn save(&mut self, file: FileId, path: Option<String>, force: bool) {
+        if let Err(error) = self.write(file, path, force) {
+            self.complain(error);
+        }
+    }
+
+    /// `:set`, for all files and splits there are and will be.
+    pub fn configure(&mut self, arg: &str) -> Result<(), String> {
+        let before = self.options;
+        self.options.set(arg)?;
+        let Options { indent, look, .. } = self.options;
+        if indent != before.indent {
+            self.files.iter_mut().for_each(|f| f.indent = indent);
+        }
+        if look != before.look {
+            self.views.values_mut().for_each(|v| v.look = look);
+        }
+        Ok(())
+    }
+
+    /// Whether a command was begun that needs more keys.
+    pub fn is_pending(&self) -> bool {
+        self.keys.is_pending() || self.view().state.has_pending_input()
     }
 
     /// How writing a file went, which `Out::Write` asked for: to `path`, or why it didn't.
@@ -459,7 +547,7 @@ impl Core {
         let view = self.view_mut();
         view.file = file;
         view.cursor = cursor;
-        view.top = 0;
+        (view.top, view.skip, view.left) = (0, 0, 0);
         view.jumps.shows(file);
         self.center();
     }
@@ -504,6 +592,7 @@ impl Core {
         let from = self.view();
         let mut view = View::new(from.file, from.look);
         (view.cursor, view.top, view.rows, view.columns) = (from.cursor, from.top, from.rows, from.columns);
+        (view.skip, view.left) = (from.skip, from.left);
         view.jumps = from.jumps.clone();
         self.views.insert(new, view);
         self.focus(new);
@@ -532,6 +621,15 @@ impl Core {
             self.keep_changes(file)?;
         }
         self.close_file(file);
+        Ok(())
+    }
+
+    /// `:close`: only the split, never its file.
+    fn close_split(&mut self) -> Result<(), String> {
+        if self.views.len() < 2 {
+            return Err("This is the only split".into());
+        }
+        self.remove_view(self.active);
         Ok(())
     }
 

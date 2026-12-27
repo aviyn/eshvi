@@ -5,6 +5,8 @@
 /// and aren't in it.)
 const CHROME: &[(&str, &str)] = &[
     ("app/tabs.rs", include_str!("app/tabs.rs")),
+    ("tab_strip.rs", include_str!("../../ui/src/tab_strip.rs")),
+    ("status_bar.rs", include_str!("../../ui/src/status_bar.rs")),
     ("app/file_pill.rs", include_str!("app/file_pill.rs")),
     ("app/bottom_panel.rs", include_str!("app/bottom_panel.rs")),
     ("app/chrome.rs", include_str!("app/chrome.rs")),
@@ -19,13 +21,13 @@ const CHROME: &[(&str, &str)] = &[
     ("preview.rs", include_str!("preview.rs")),
     ("lsp_popups.rs", include_str!("lsp_popups.rs")),
     ("popupmenu.rs", include_str!("../../ui/src/popupmenu.rs")),
-    ("picker.rs", include_str!("picker.rs")),
-    ("picker/preview.rs", include_str!("picker/preview.rs")),
+    ("picker.rs", include_str!("../../ui/src/picker.rs")),
+    ("picker/preview.rs", include_str!("../../ui/src/picker/preview.rs")),
     ("cmdline.rs", include_str!("../../ui/src/cmdline.rs")),
-    ("explorer_view.rs", include_str!("explorer_view.rs")),
+    ("explorer_view.rs", include_str!("../../ui/src/explorer_view.rs")),
     ("scm_view.rs", include_str!("scm_view.rs")),
-    ("side_bar.rs", include_str!("side_bar.rs")),
-    ("tree_view.rs", include_str!("tree_view.rs")),
+    ("side_bar.rs", include_str!("../../ui/src/side_bar.rs")),
+    ("tree_view.rs", include_str!("../../ui/src/tree_view.rs")),
     ("terminal_view.rs", include_str!("terminal_view.rs")),
 ];
 

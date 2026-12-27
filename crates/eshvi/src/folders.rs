@@ -48,6 +48,41 @@ impl Folders {
         self.config.join("init.lua")
     }
 
+    pub fn config_toml(&self) -> PathBuf {
+        self.config.join("config.toml")
+    }
+
+    /// The user's own themes: a file each.
+    pub fn themes(&self) -> PathBuf {
+        self.config.join("themes")
+    }
+
+    /// Copies of text that isn't saved.
+    pub fn recovery(&self) -> PathBuf {
+        self.state.join("recovery")
+    }
+
+    pub fn bookmarks(&self) -> PathBuf {
+        self.state.join("bookmarks.json")
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    /// Make the settings' files where there are none: `init.lua` first (`eshvi_ns`).
+    pub fn make_settings(&self) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.config)?;
+        for (path, text) in [(self.init_lua(), crate::config::NEW_INIT), (self.config_toml(), crate::config::NEW)] {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+                Ok(mut file) => std::io::Write::write_all(&mut file, text.as_bytes())?,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
     /// The user's own languages: a folder each.
     pub fn languages(&self) -> PathBuf {
         self.config.join("languages")
@@ -129,6 +164,18 @@ mod tests {
         h.write(".config/eshvi/config.toml");
         h.write(".local/state/eshvi/recovery/x");
         assert_eq!(h.found(), None);
+    }
+
+    #[test]
+    fn new_settings_are_eshvis_and_old_ones_stay() {
+        let h = Home::new("settings");
+        let folders = Folders::under(&h.0);
+        folders.make_settings().unwrap();
+        assert_eq!(h.found(), None);
+        std::fs::write(folders.config_toml(), "theme = \"day\"").unwrap();
+        folders.make_settings().unwrap();
+        assert_eq!(std::fs::read_to_string(folders.config_toml()).unwrap(), "theme = \"day\"");
+        assert_eq!(std::fs::read_to_string(folders.init_lua()).unwrap(), crate::config::NEW_INIT);
     }
 
     #[test]

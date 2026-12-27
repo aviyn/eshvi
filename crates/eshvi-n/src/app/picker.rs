@@ -46,7 +46,7 @@ impl VimApp {
             code: &code,
             problems: self.problem_colors(),
             preview: self.config.picker.preview,
-            syntax: syntax.as_deref(),
+            syntax: syntax.as_deref().map(|t| t as &dyn ui::code::CodeColors),
         };
         let actions = self.picker.show(ctx, &look, &mut self.icons);
         if let Some(rect) = self.picker.rect() {

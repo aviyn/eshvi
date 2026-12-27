@@ -1,0 +1,613 @@
+//! The window with a real engine behind it, used with keys and the mouse.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use ed_engine::Private;
+use egui::{Event as Ev, Key, Modifiers, PointerButton, Pos2};
+use egui_kittest::Harness;
+
+use super::*;
+use crate::splits::Placed;
+
+/// A home folder of its own, with a folder to work in.
+struct Home(PathBuf);
+
+impl Home {
+    fn new(files: &[(&str, &str)]) -> Self {
+        static HOMES: AtomicUsize = AtomicUsize::new(0);
+        let home = std::env::temp_dir().join(format!("eshvi-window-{}-{}", HOMES.fetch_add(1, Ordering::Relaxed), std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("work")).unwrap();
+        let home = Self(home.canonicalize().unwrap());
+        for (path, text) in files {
+            home.write(path, text);
+        }
+        home
+    }
+
+    fn write(&self, path: &str, text: &str) {
+        let path = self.0.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn read(&self, path: &str) -> String {
+        std::fs::read_to_string(self.0.join(path)).unwrap()
+    }
+
+    fn open(&self, files: &[&str]) -> Win {
+        let opening = Opening { folder: Some(self.0.join("work")), files: files.iter().map(|f| self.0.join("work").join(f)).collect() };
+        let folders = self.0.clone();
+        let h = Harness::builder().with_size(Vec2::new(900.0, 500.0)).build_ui_state(
+            move |ui, window: &mut Option<Window>| {
+                let ctx = ui.ctx().clone();
+                window.get_or_insert_with(|| Window::new(&ctx, Folders::under(&folders), opening.clone(), Box::new(Private::default()))).show(ui, None);
+            },
+            None,
+        );
+        let mut win = Win { h };
+        win.until("the fonts and the text are there", |w| w.pending_fonts.is_none() && !w.shown.is_empty() && !w.tabs.is_empty());
+        if !files.is_empty() {
+            let n = files.len();
+            win.until("the files are open", |w| w.tabs.len() == n && w.tabs.iter().all(|t| t.path.is_some()));
+        }
+        win.settle();
+        win
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Win {
+    h: Harness<'static, Option<Window>>,
+}
+
+impl Win {
+    fn w(&self) -> &Window {
+        self.h.state().as_ref().unwrap()
+    }
+
+    /// Draw frames until `is` holds.
+    #[track_caller]
+    fn until(&mut self, what: &str, is: impl Fn(&Window) -> bool) {
+        let end = Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            self.h.step();
+            if is(self.w()) {
+                return;
+            }
+            assert!(Instant::now() < end, "not so after 10 seconds: {what}\n{}", self.all());
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// Let the engine answer whatever it was sent.
+    fn settle(&mut self) {
+        for _ in 0..12 {
+            self.h.step();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn event(&mut self, event: Ev) {
+        self.h.input_mut().events.push(event);
+    }
+
+    fn typed(&mut self, text: &str) {
+        self.event(Ev::Text(text.into()));
+        self.h.step();
+    }
+
+    fn key(&mut self, key: Key, modifiers: Modifiers) {
+        for pressed in [true, false] {
+            self.event(Ev::Key { key, physical_key: None, pressed, repeat: false, modifiers });
+            self.h.step();
+        }
+    }
+
+    fn cmd(&mut self, key: Key, more: Modifiers) {
+        self.key(key, Modifiers { mac_cmd: true, command: true, ..more });
+    }
+
+    fn button(&mut self, pos: Pos2, pressed: bool) {
+        self.event(Ev::PointerMoved(pos));
+        self.event(Ev::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        self.h.step();
+    }
+
+    fn to(&mut self, pos: Pos2) {
+        self.event(Ev::PointerMoved(pos));
+        self.h.step();
+    }
+
+    fn click(&mut self, pos: Pos2) {
+        // (What is under the pointer is known from the frame before.)
+        self.to(pos);
+        self.button(pos, true);
+        self.button(pos, false);
+    }
+
+    fn drag(&mut self, from: Pos2, to: Pos2) {
+        self.to(from);
+        self.button(from, true);
+        self.to(from.lerp(to, 0.5));
+        self.to(to);
+        self.button(to, false);
+    }
+
+    /// The first split that is the active one, or that isn't.
+    fn split(&self, active: bool) -> Placed {
+        let now = self.w().frame.as_ref().unwrap().active;
+        self.placed().iter().find(|p| (p.view == now) == active).copied().unwrap()
+    }
+
+    fn click_button(&mut self, active: bool) {
+        let at = self.split(active).header.right_center() - Vec2::new(ui::style::TAB_PAD * 0.5 + 8.0, 0.0);
+        self.click(at);
+    }
+
+    fn placed(&self) -> &[Placed] {
+        &self.w().splits.placed
+    }
+
+    /// The middle of a cell of a split's text.
+    fn cell(&self, split: usize, row: usize, col: usize) -> Pos2 {
+        let m = self.w().renderer.metrics();
+        let gutter = self.w().shown[&self.placed()[split].view].shown.gutter;
+        self.placed()[split].text.min + Vec2::new((gutter + col) as f32 * m.width + 1.0, (row as f32 + 0.5) * m.height)
+    }
+
+    /// The text that a split shows, without its numbers.
+    fn text(&self, split: usize) -> String {
+        let view = self.placed()[split].view;
+        let skip = self.w().shown[&view].shown.gutter;
+        let rows = self.w().editor.grid_text(grid_of(view));
+        let rows: Vec<String> = rows.iter().map(|r| r.chars().skip(skip).collect::<String>().trim_end().to_owned()).collect();
+        rows.join("\n").trim_end().to_owned()
+    }
+
+    fn all(&self) -> String {
+        let messages: Vec<String> = self.w().editor.messages.iter().map(|m| m.text()).collect();
+        format!("{:?}\n{messages:?}", self.w().editor.grids.keys().map(|g| self.w().editor.grid_text(*g)).collect::<Vec<_>>())
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.w().tabs.iter().map(|t| t.path.as_deref().and_then(Path::file_name).map_or(NO_NAME.into(), |n| n.to_string_lossy().into_owned())).collect()
+    }
+
+    fn act(&mut self, act: Act) {
+        let ctx = self.h.ctx.clone();
+        self.h.state_mut().as_mut().unwrap().act(&ctx, act);
+        self.settle();
+    }
+
+    fn chosen(&mut self, purpose: Purpose, path: Option<PathBuf>) {
+        let ctx = self.h.ctx.clone();
+        let w = self.h.state_mut().as_mut().unwrap();
+        assert_eq!(w.wanted.take(), Some(purpose));
+        w.chosen(&ctx, purpose, path);
+        self.settle();
+    }
+
+    fn message(&self) -> String {
+        self.w().editor.messages.last().map(|m| m.text()).unwrap_or_default()
+    }
+}
+
+const CMD_SHIFT: Modifiers = Modifiers { shift: true, ..Modifiers::NONE };
+
+#[test]
+fn a_file_is_edited_and_saved() {
+    let home = Home::new(&[("work/a.txt", "one\ntwo\n")]);
+    let mut w = home.open(&["a.txt"]);
+    assert_eq!(w.text(0), "one\ntwo");
+    w.typed("A");
+    w.typed(" more");
+    w.until("the text shows", |w| w.mode() == Mode::Insert && w.tabs[0].modified);
+    assert_eq!(w.text(0), "one more\ntwo");
+    w.key(Key::Escape, Modifiers::NONE);
+    w.typed(":w");
+    w.until("the command line shows", |w| w.editor.cmdline.first().is_some_and(|l| l.firstc == ":" && l.text() == "w"));
+    w.key(Key::Enter, Modifiers::NONE);
+    w.until("it is saved", |w| !w.tabs[0].modified && w.editor.cmdline.is_empty());
+    assert_eq!(home.read("work/a.txt"), "one more\ntwo\n");
+    assert_eq!(w.w().title, "a.txt — work");
+}
+
+#[test]
+fn two_files_side_by_side_are_resized_and_moved_with_the_mouse() {
+    let home = Home::new(&[("work/a.txt", "aaa\n"), ("work/b.txt", "bbb\n")]);
+    let mut w = home.open(&["a.txt", "b.txt"]);
+    w.cmd(Key::Backslash, Modifiers::NONE);
+    w.until("there are two", |w| w.splits.placed.len() == 2);
+    w.typed(":e a.txt");
+    w.key(Key::Enter, Modifiers::NONE);
+    w.settle();
+    assert_eq!((w.text(0), w.text(1)), ("bbb".into(), "aaa".into()));
+
+    // The line between them.
+    let line = w.w().splits.lines[0];
+    let from = line.from.lerp(line.to, 0.5);
+    let before = w.placed()[0].text.width();
+    w.drag(from, from + Vec2::new(-100.0, 0.0));
+    w.settle();
+    assert!((before - w.placed()[0].text.width() - 100.0).abs() < 3.0, "{} {}", before, w.placed()[0].text.width());
+    // Twice: the same room for both.
+    let line = w.w().splits.lines[0];
+    let at = line.from.lerp(line.to, 0.5);
+    w.click(at);
+    w.click(at);
+    w.settle();
+    assert!((w.placed()[0].text.width() - w.placed()[1].text.width()).abs() < 3.0);
+    // Esc: as it was.
+    let line = w.w().splits.lines[0];
+    let at = line.from.lerp(line.to, 0.5);
+    w.to(at);
+    w.button(at, true);
+    w.to(at + Vec2::new(80.0, 0.0));
+    w.settle();
+    assert!((w.w().splits.lines[0].from.x - line.from.x - 80.0).abs() < 3.0);
+    w.key(Key::Escape, Modifiers::NONE);
+    w.settle();
+    assert!((w.w().splits.lines[0].from.x - line.from.x).abs() < 2.0);
+    w.button(at, false);
+
+    // A header onto the middle of the other: they change places.
+    let (from, to) = (w.placed()[0].header.center(), w.placed()[1].all().center());
+    w.drag(from, to);
+    w.settle();
+    assert_eq!((w.text(0), w.text(1)), ("aaa".into(), "bbb".into()));
+    // Onto its lower edge: below it.
+    let (from, to) = (w.placed()[0].header.center(), w.placed()[1].text.center_bottom() - Vec2::new(0.0, 10.0));
+    w.drag(from, to);
+    w.settle();
+    let mut rows: Vec<(f32, String)> = (0..2).map(|i| (w.placed()[i].text.min.y, w.text(i))).collect();
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!([&rows[0].1, &rows[1].1], ["bbb", "aaa"]);
+    assert_eq!(w.placed()[0].text.width(), w.placed()[1].text.width());
+    // The other split's button closes it, and its file stays open.
+    let kept = w.w().active().unwrap().file;
+    w.click_button(false);
+    w.until("there is one", |w| w.splits.placed.len() == 1);
+    assert_eq!((w.names(), w.w().active().unwrap().file), (vec!["a.txt".into(), "b.txt".into()], kept));
+    // The one whose tab is selected can't be closed so: it makes another beside it.
+    let text = w.text(0);
+    for splits in [2, 3] {
+        w.click_button(true);
+        w.until("there is one more", |w| w.splits.placed.len() == splits);
+        w.settle();
+        assert!((0..splits).all(|i| w.text(i) == text && w.placed()[i].text.min.y == w.placed()[0].text.min.y));
+    }
+    // With ⌥ there is another one below.
+    w.event(Ev::ModifiersChanged(Modifiers::ALT));
+    w.click_button(true);
+    w.event(Ev::ModifiersChanged(Modifiers::NONE));
+    w.until("there are four", |w| w.splits.placed.len() == 4);
+    let top = w.placed().iter().map(|p| p.text.min.y).fold(f32::MAX, f32::min);
+    assert_eq!(w.placed().iter().filter(|p| p.text.min.y == top).count(), 3);
+    let active = w.w().frame.as_ref().unwrap().active;
+    for left in [3, 2, 1] {
+        w.click_button(false);
+        w.until("one less", |w| w.splits.placed.len() == left);
+        w.settle();
+    }
+    assert_eq!((w.names(), w.w().frame.as_ref().unwrap().active), (vec!["a.txt".into(), "b.txt".into()], active));
+}
+
+#[test]
+fn a_file_goes_to_a_split_by_its_tab() {
+    let home = Home::new(&[("work/a.txt", "aaa\n"), ("work/b.txt", "bbb\n")]);
+    let mut w = home.open(&["a.txt", "b.txt"]);
+    // (The first tab, over its name.)
+    let tab = |w: &Win| Pos2::new(w.w().room.min.x + 50.0, w.w().room.min.y - 15.0);
+    assert_eq!(w.text(0), "bbb");
+    // To the right edge: a split beside the one there.
+    let to = w.placed()[0].text.right_center() - Vec2::new(20.0, 0.0);
+    let from = tab(&w);
+    w.drag(from, to);
+    w.until("there are two", |w| w.splits.placed.len() == 2);
+    w.settle();
+    assert_eq!((w.text(0), w.text(1), w.split(true).view), ("bbb".into(), "aaa".into(), w.placed()[1].view));
+    // Into the middle: that split shows it.
+    let to = w.placed()[0].text.center();
+    w.drag(from, to);
+    w.settle();
+    assert_eq!((w.text(0), w.text(1), w.split(true).view), ("aaa".into(), "aaa".into(), w.placed()[0].view));
+    // Esc, and somewhere else: nothing.
+    w.act(Act::NextTab);
+    w.settle();
+    let before = (w.text(0), w.text(1));
+    w.to(from);
+    w.button(from, true);
+    w.to(to);
+    w.key(Key::Escape, Modifiers::NONE);
+    w.button(to, false);
+    w.drag(from, from + Vec2::new(60.0, 0.0));
+    w.settle();
+    assert_eq!(((w.text(0), w.text(1)), w.placed().len()), (before, 2));
+    // A click is still a click.
+    w.click(from);
+    w.settle();
+    assert_eq!((w.text(0).as_str(), w.placed().len()), ("aaa", 2));
+}
+
+#[test]
+fn a_split_of_the_same_file_closes_without_the_file() {
+    let home = Home::new(&[("work/a.txt", "one\n")]);
+    let mut w = home.open(&["a.txt"]);
+    w.typed("x");
+    w.settle();
+    let middle = |w: &mut Win, active: bool| {
+        let pos = w.split(active).header.center();
+        w.to(pos);
+        for pressed in [true, false] {
+            w.event(Ev::PointerButton { pos, button: PointerButton::Middle, pressed, modifiers: Modifiers::NONE });
+            w.h.step();
+        }
+    };
+    type Way<'a> = (&'a str, &'a dyn Fn(&mut Win));
+    let ways: [Way; 7] = [
+        ("button", &|w| w.click_button(false)),
+        ("middle click", &|w| middle(w, false)),
+        ("menu", &|w| w.act(Act::CloseOtherSplits)),
+        ("⌘W", &|w| w.act(Act::Close)),
+        (":q", &|w| {
+            w.typed(":q");
+            w.key(Key::Enter, Modifiers::NONE);
+        }),
+        (":close", &|w| {
+            w.typed(":close");
+            w.key(Key::Enter, Modifiers::NONE);
+        }),
+        ("Ctrl-w c", &|w| {
+            w.key(Key::W, Modifiers::CTRL);
+            w.typed("c");
+        }),
+    ];
+    for (name, close) in ways {
+        w.act(Act::SplitRight);
+        w.until("there are two", |w| w.splits.placed.len() == 2);
+        w.settle();
+        close(&mut w);
+        w.settle();
+        // (Unsaved as it is, and nothing is asked.)
+        assert_eq!((w.placed().len(), w.names(), w.text(0).as_str(), w.w().questions.len()), (1, vec!["a.txt".into()], "ne", 0), "{name}");
+        assert!(w.w().tabs[0].modified, "{name}");
+    }
+    // The mouse doesn't close the split whose tab is selected.
+    w.act(Act::SplitRight);
+    w.until("there are two", |w| w.splits.placed.len() == 2);
+    middle(&mut w, true);
+    w.settle();
+    assert_eq!(w.placed().len(), 2);
+}
+
+#[test]
+fn the_mouse_puts_the_cursor_and_selects() {
+    let home = Home::new(&[("work/a.txt", "one two three\nfour five\n")]);
+    let mut w = home.open(&["a.txt"]);
+    let at = |w: &Win| w.w().active().unwrap().cursors[0];
+    let place = w.cell(0, 1, 5);
+    w.click(place);
+    w.settle();
+    assert_eq!(at(&w).pos, ed_proto::Pos::new(1, 5));
+    // From the first line's second word into the next line.
+    let (from, to) = (w.cell(0, 0, 4), w.cell(0, 1, 3));
+    w.drag(from, to);
+    w.settle();
+    assert_eq!((w.w().mode(), at(&w).pos, at(&w).selection.unwrap().anchor), (Mode::Visual, ed_proto::Pos::new(1, 3), ed_proto::Pos::new(0, 4)));
+    // Twice: a word.
+    w.key(Key::Escape, Modifiers::NONE);
+    let place = w.cell(0, 0, 5);
+    std::thread::sleep(std::time::Duration::from_millis(450));
+    w.click(place);
+    w.click(place);
+    w.settle();
+    assert_eq!((at(&w).selection.unwrap().anchor.byte, at(&w).pos.byte), (4, 6));
+}
+
+#[test]
+fn the_wheel_and_the_bar_scroll() {
+    let text: String = (1..=300).map(|n| format!("line {n}\n")).collect();
+    let home = Home::new(&[("work/a.txt", &text)]);
+    let mut w = home.open(&["a.txt"]);
+    let at = w.placed()[0].text.center();
+    w.to(at);
+    w.event(Ev::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, -2.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Modifiers::NONE });
+    w.until("six lines", |w| w.active().unwrap().top_line == 6);
+    assert!(w.text(0).starts_with("line 7\n"), "{}", w.text(0));
+    // A click on the bar's track, at its end.
+    let end = w.placed()[0].text.right_bottom() - Vec2::new(5.0, 2.0);
+    w.click(end);
+    w.until("the last line", |w| w.active().unwrap().lines.last().unwrap().number == 299);
+}
+
+#[test]
+fn closing_asks_about_what_is_not_saved() {
+    let home = Home::new(&[("work/a.txt", "one\n"), ("work/b.txt", "two\n")]);
+    let mut w = home.open(&["a.txt", "b.txt"]);
+    w.typed("x");
+    w.act(Act::New);
+    w.typed("inew");
+    w.key(Key::Escape, Modifiers::NONE);
+    w.until("both have changes", |w| w.tabs.iter().filter(|t| t.modified).count() == 2);
+    w.act(Act::Quit);
+    assert_eq!(w.w().questions.len(), 1);
+    // The keys are the question's.
+    w.typed("dd");
+    w.key(Key::Escape, Modifiers::NONE);
+    w.settle();
+    assert!(w.w().questions.is_empty() && !w.w().leaving);
+    assert_eq!(w.text(0), "new");
+    // Save: the one without a name asks for one, then all is closed.
+    w.act(Act::Quit);
+    w.key(Key::Enter, Modifiers::NONE);
+    w.settle();
+    // (Not after all.)
+    w.chosen(Purpose::SaveAs, None);
+    assert!(!w.w().leaving && w.w().saving.is_none());
+    w.act(Act::Quit);
+    w.key(Key::Enter, Modifiers::NONE);
+    w.settle();
+    w.chosen(Purpose::SaveAs, Some(home.0.join("work/c.txt")));
+    w.until("the window closes", |w| w.leaving);
+    assert_eq!((home.read("work/b.txt").as_str(), home.read("work/c.txt").trim_end()), ("wo\n", "new"));
+    assert_eq!(std::fs::read_dir(home.0.join(".local/state/eshvi/recovery")).map_or(0, |d| d.count()), 0);
+}
+
+#[test]
+fn unsaved_text_comes_back_after_a_crash() {
+    let home = Home::new(&[("work/a.txt", "one\n")]);
+    let mut w = home.open(&["a.txt"]);
+    w.typed("cwunsaved");
+    w.until("it is changed", |w| w.tabs[0].modified);
+    // (The engine is dropped without `Quit`, as when the window is gone.)
+    drop(w);
+    assert_eq!(home.read("work/a.txt"), "one\n");
+    let mut w = home.open(&["a.txt"]);
+    w.until("it is asked", |w| !w.questions.is_empty());
+    assert_eq!(w.text(0), "one");
+    w.key(Key::Enter, Modifiers::NONE);
+    w.until("it is back", |w| w.tabs[0].modified);
+    assert_eq!(w.text(0), "unsaved");
+}
+
+#[test]
+fn a_file_without_a_name_asks_for_one() {
+    let home = Home::new(&[]);
+    let mut w = home.open(&[]);
+    w.typed("ihello");
+    w.cmd(Key::S, Modifiers::NONE);
+    w.settle();
+    w.chosen(Purpose::SaveAs, Some(home.0.join("work/new.txt")));
+    w.until("it has its name", |w| w.tabs[0].path.is_some() && !w.tabs[0].modified);
+    assert_eq!(home.read("work/new.txt").trim_end(), "hello");
+}
+
+#[test]
+fn the_picker_opens_files() {
+    let home = Home::new(&[("work/src/main.rs", "fn main() {}\n"), ("work/src/other.rs", ""), ("work/a.txt", "a\n"), ("work/b.txt", "b\n")]);
+    let mut w = home.open(&["a.txt", "b.txt"]);
+    w.cmd(Key::P, Modifiers::NONE);
+    let selected = |w: &Window, name: &str| w.picker.state().row.is_some_and(|r| r.text.ends_with(name));
+    w.until("there are files", |w| w.picker.state().row.is_some());
+    w.typed("main");
+    w.until("it is found", |w| selected(w, "main.rs"));
+    w.key(Key::Enter, Modifiers::NONE);
+    w.until("it is open", |w| w.tabs.len() == 3);
+    assert_eq!((w.text(0).as_str(), w.w().picker.is_open()), ("fn main() {}", false));
+    // One that is open already.
+    w.typed(":PickFiles");
+    w.key(Key::Enter, Modifiers::NONE);
+    w.until("the picker is open", |w| w.picker.is_open());
+    w.settle();
+    w.typed("a.txt");
+    w.until("it is found", |w| selected(w, "a.txt"));
+    w.key(Key::Enter, Modifiers::NONE);
+    w.settle();
+    assert_eq!((w.text(0).as_str(), w.w().tabs.len()), ("a", 3));
+}
+
+#[test]
+fn keys_go_to_the_explorer_while_it_has_the_keyboard() {
+    let home = Home::new(&[("work/a.txt", "one\n"), ("work/b.txt", "two\n")]);
+    let mut w = home.open(&["a.txt"]);
+    w.cmd(Key::E, CMD_SHIFT);
+    assert!(w.w().explorer.focused);
+    w.key(Key::ArrowDown, Modifiers::NONE);
+    w.key(Key::Enter, Modifiers::NONE);
+    w.until("the next file is open", |w| w.tabs.len() == 2);
+    w.settle();
+    assert_eq!((w.text(0).as_str(), w.w().explorer.focused), ("two", false));
+    w.cmd(Key::B, Modifiers::NONE);
+    assert!(!w.w().explorer.visible);
+}
+
+#[test]
+fn settings_are_followed_when_they_are_saved() {
+    let home = Home::new(&[("work/a.txt", "one\n"), (".config/eshvi/init.lua", "keymap('n', 'Q', ':sp')\n")]);
+    let mut w = home.open(&["a.txt"]);
+    w.typed("Q");
+    w.until("the key does what init.lua says", |w| w.splits.placed.len() == 2);
+    w.act(Act::Settings);
+    w.until("the settings are open", |w| w.tabs.iter().any(|t| t.path.as_ref().is_some_and(|p| p.ends_with("config.toml"))));
+    w.settle();
+    let night = w.w().theme.background;
+    w.typed("ggOtheme = \"day\"");
+    w.key(Key::Escape, Modifiers::NONE);
+    w.typed(":w");
+    w.key(Key::Enter, Modifiers::NONE);
+    w.until("the theme is another", |w| w.theme.background != night);
+    // A mistake is said, and nothing changes.
+    let day = w.w().theme.background;
+    w.typed("ggIx");
+    w.key(Key::Escape, Modifiers::NONE);
+    w.act(Act::Save);
+    assert!(w.message().contains("config.toml") && w.w().theme.background == day, "{}", w.message());
+    // And init.lua.
+    w.typed(":e ~/x");
+    w.key(Key::Escape, Modifiers::NONE);
+    home.write(".config/eshvi/init.lua", "nonsense()");
+    w.h.state_mut().as_mut().unwrap().setup.run();
+    w.until("it is wrong", |w| w.editor.messages.iter().any(|m| m.text().starts_with("init.lua:1:")));
+}
+
+#[test]
+fn a_key_closes_a_list_and_typing_in_a_name_field_is_not_the_texts() {
+    let home = Home::new(&[("work/a.txt", "one\n")]);
+    let mut w = home.open(&["a.txt"]);
+    // (No command of the engine lists anything yet.)
+    w.h.state_mut().as_mut().unwrap().editor.push_message("list_cmd", "one\ntwo");
+    w.settle();
+    // ⌘C copies it and leaves it there.
+    w.h.input_mut().events.push(Ev::Copy);
+    w.settle();
+    assert!(MessageView::dialog_open(&w.w().editor));
+    w.typed("l");
+    w.settle();
+    assert!(!MessageView::dialog_open(&w.w().editor));
+    w.typed(":nosuch");
+    w.key(Key::Enter, Modifiers::NONE);
+    w.until("the error shows", |w| w.editor.messages.iter().any(|m| m.is_error()));
+}
+
+#[test]
+fn pictures() {
+    let rust = "//! A file to look at.\n\nuse std::path::Path;\n\n/// Adds up what is in `items`, and says so when there is nothing to add up, which makes this a long line.\npub fn sum(items: &[u32]) -> u32 {\n\titems.iter().sum()\n}\n\nfn main() {\n    let items = [1, 2, 3];\n    println!(\"{}\", sum(&items));\n}\n";
+    let home = Home::new(&[("work/src/main.rs", rust), ("work/src/lib.rs", "pub mod a;\npub mod b;\n"), ("work/README.md", "# Eshvi\n\nSome text.\n"), ("work/Cargo.toml", "[package]\nname = \"work\"\n")]);
+    let mut w = home.open(&["src/main.rs", "README.md"]);
+    let quiet = |w: &mut Win| {
+        // (The cursor doesn't blink, and the bars are gone.)
+        let window = w.h.state_mut().as_mut().unwrap();
+        window.blink.enabled = false;
+        window.scrollbars.mode = ui::scrollbar::Mode::Never;
+        w.h.input_mut().events.push(Ev::PointerGone);
+        w.settle();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        w.settle();
+    };
+    w.act(Act::SplitRight);
+    w.typed(":e src/main.rs");
+    w.key(Key::Enter, Modifiers::NONE);
+    w.settle();
+    w.typed("Gkkkwvjj");
+    w.settle();
+    quiet(&mut w);
+    w.h.snapshot("two_splits");
+    w.key(Key::Escape, Modifiers::NONE);
+    w.typed("/items");
+    w.settle();
+    quiet(&mut w);
+    w.h.snapshot("searching");
+    w.key(Key::Escape, Modifiers::NONE);
+    w.typed("x");
+    w.act(Act::Close);
+    w.act(Act::Close);
+    w.act(Act::Quit);
+    quiet(&mut w);
+    w.h.snapshot("asking");
+}

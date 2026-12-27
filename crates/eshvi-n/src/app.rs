@@ -9,6 +9,8 @@ use nvim_bridge::{Bridge, BridgeEvent, RpcValue, SpawnOptions, UiCommand};
 
 use crate::cmdline;
 use crate::focus::Focus;
+use ui::blink::Blink;
+use ui::input::{wheel_step, WHEEL_NOTCH_ROWS};
 use crate::config::Config;
 use crate::debug::Screenshotter;
 use crate::explorer_view::{self, ExplorerColors, ExplorerView};
@@ -48,9 +50,11 @@ mod tabs;
 mod term_debug;
 mod windows;
 
-use chrome::mode_color;
+use ui::status_bar::mode_color;
 use crate::style::{self, panel_bg, Chrome, Glyph};
-use tabs::{digits_middle, problems_filter_id, truncate_chars};
+use tabs::problems_filter_id;
+use ui::style::digits_middle;
+use ui::tab_strip::{cut_title, paint_tab, show_strip_tooltip, tab_width, truncate_chars, TabLook};
 use diff::Include;
 
 pub const DEFAULT_FONT_SIZE: f32 = 13.0;
@@ -349,41 +353,6 @@ struct FrameHits {
 impl FrameHits {
     fn clear(&mut self) {
         *self = Self::default();
-    }
-}
-
-/// Cursor blinking per 'guicursor' (blinkwait/blinkon/blinkoff).
-struct Blink {
-    enabled: bool,
-    /// When the cursor last moved or changed mode.
-    since: Instant,
-    key: (u64, usize, usize, usize),
-}
-
-impl Blink {
-    /// Whether the cursor is visible now, and when that next changes.
-    fn state(&mut self, editor: &Editor) -> (bool, Option<Duration>) {
-        let key = (editor.cursor.grid, editor.cursor.row, editor.cursor.col, editor.mode_idx);
-        if key != self.key {
-            self.key = key;
-            self.since = Instant::now();
-        }
-        let Some(mode) = editor.current_mode() else { return (true, None) };
-        let (wait, on, off) = (mode.blinkwait, mode.blinkon, mode.blinkoff);
-        if !self.enabled || wait == 0 || on == 0 || off == 0 {
-            return (true, None);
-        }
-        let t = self.since.elapsed().as_millis() as u64;
-        if t < wait {
-            return (true, Some(Duration::from_millis(wait - t)));
-        }
-        // After blinkwait: off for blinkoff, then on for blinkon, repeating.
-        let phase = (t - wait) % (on + off);
-        if phase < off {
-            (false, Some(Duration::from_millis(off - phase)))
-        } else {
-            (true, Some(Duration::from_millis(on + off - phase)))
-        }
     }
 }
 
@@ -700,7 +669,7 @@ impl VimApp {
             focus: Focus::Editor,
             bottom: bottom_panel::BottomPanel::new(),
             agents: agent_panel::NativeAgents::new(agent_panel::tools(&config.agent.command, &config.agent.commands)),
-            blink: Blink { enabled: config.cursor_blink.unwrap_or(true), since: Instant::now(), key: (0, 0, 0, 0) },
+            blink: Blink::new(config.cursor_blink.unwrap_or(true)),
             config,
         };
         // (Queued until Neovim is up.)
@@ -1405,7 +1374,7 @@ impl VimApp {
         }
         if let Some(h) = self.titlebar {
             if !ctx.input(|i| i.viewport().fullscreen).unwrap_or(false) {
-                self.lights_middle = chrome::center_traffic_lights(frame, h / 2.0);
+                self.lights_middle = ui::title_bar::center_traffic_lights(frame, h / 2.0);
             }
         }
         self.show_titlebar(ui);

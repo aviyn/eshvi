@@ -20,6 +20,7 @@ use crate::fonts::GridFonts;
 use crate::git::{After, Commit, CommitStats, Details, Entry, Op, Operation, Repo};
 use crate::icons::{IconTextures, IconTheme};
 use crate::popup::{mix, PopupTheme};
+use crate::side_bar::{pane_body, title_button};
 use crate::style::{self, Chrome, Glyph, Icon};
 
 /// Space before the first and after the last thing in a row (the
@@ -29,8 +30,6 @@ const MARGIN: f32 = 10.0;
 const MAX_LANES: usize = 6;
 /// The message box grows to this many lines, then scrolls.
 const MESSAGE_ROWS: f32 = 10.0;
-/// How much of the room below the buttons the graph takes, until it's resized.
-const GRAPH_SHARE: f32 = 0.35;
 
 /// What the panel asks the app to do.
 #[derive(Debug, PartialEq)]
@@ -315,22 +314,6 @@ pub enum MainButton {
     Sync { ahead: u32, behind: u32 },
     /// Nothing to do.
     Idle,
-}
-
-/// Button `n` from the right of a title bar: its rect, its response, and the
-/// color to draw it in. One that can't be used now is faded and still takes the
-/// click, so it doesn't reach the bar behind it: the caller ignores it.
-pub(crate) fn title_button(ui: &egui::Ui, colors: &ExplorerColors, row_h: f32, title: Rect, n: f32, name: &str, tip: &str, enabled: bool) -> (Rect, egui::Response, Color32) {
-    let rect = Rect::from_center_size(Pos2::new(title.max.x - 18.0 - n * row_h, title.center().y), Vec2::splat(row_h));
-    let resp = ui.interact(rect, Id::unique(("eshvi-scm-header", name)), Sense::CLICK).on_hover_text(tip);
-    if !enabled {
-        return (rect, resp, colors.dim.gamma_multiply(style::DISABLED));
-    }
-    if resp.hovered() {
-        ui.painter().rect_filled(rect.shrink(2.0), style::RADIUS, colors.hover);
-    }
-    let color = if resp.hovered() { colors.fg } else { colors.dim };
-    (rect, resp, color)
 }
 
 pub fn main_button(repo: &Repo) -> MainButton {
@@ -694,13 +677,6 @@ fn lane_width(look: &Look) -> f32 {
 /// Where lane `lane` runs, in a row at `rect` (the last lane takes the rest).
 fn lane_x(rect: Rect, lane: usize, lane_w: f32) -> f32 {
     rect.min.x + MARGIN + lane.min(MAX_LANES - 1) as f32 * lane_w + lane_w / 2.0
-}
-
-/// The height of a pane at the foot of a view (the Graph, the Outline), of the
-/// room `rest` below the buttons: what it was dragged to or its share, leaving
-/// the lists at least a few rows.
-pub(crate) fn pane_body(rest: f32, row_h: f32, dragged: Option<f32>) -> f32 {
-    dragged.unwrap_or(rest * GRAPH_SHARE).max(row_h * 3.0).min((rest - row_h * 5.0).max(0.0))
 }
 
 /// A menu's list of `rows` items: as tall as it is, scrolling only when

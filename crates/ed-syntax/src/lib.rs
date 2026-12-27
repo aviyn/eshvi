@@ -59,6 +59,13 @@ impl Languages {
         self.list.iter().map(|l| l.name.as_str())
     }
 
+    /// The name of the language that a code fence or a file extension calls `lang`, whether or
+    /// not it is installed.
+    pub fn name(&self, lang: &str) -> Option<&str> {
+        let lang = lang.to_ascii_lowercase();
+        builtin::find(&lang).map(|b| b.name).or_else(|| self.list.iter().find(|l| l.is(&lang)).map(|l| l.name.as_str()))
+    }
+
     /// The spans of `text`, in order and not overlapping, in the language that a code fence or
     /// a file extension calls `lang`; `None` when there's no such language here (or not yet).
     /// What is in no span is plain text.

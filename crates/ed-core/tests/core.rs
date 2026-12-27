@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 
 use ed_core::{Ask, Cells, Clipboard, Core, Languages, Options, Out, Side};
-use ed_proto::{FileId, Mode, Pos, Shape};
+use ed_proto::{FileId, Mode, Place, Pos, Press, Shape};
 
 fn with(text: &str) -> (Core, FileId) {
     let mut core = Core::new();
@@ -277,6 +277,16 @@ fn splits_have_their_own_cursors() {
     assert_eq!((core.active(), core.areas().len(), core.files().len()), (first, 1, 1));
     core.keys("<C-w>s<C-w>v:only<CR>");
     assert_eq!((core.areas().len(), core.take().contains(&Out::Quit)), (1, false));
+    // Only the split, and never the last one.
+    for close in ["<C-w>c", ":close<CR>", ":clo<CR>"] {
+        core.keys("<C-w>v");
+        core.keys(close);
+        assert_eq!((core.areas().len(), core.files().len()), (1, 1), "{close}");
+        core.take();
+        core.keys(close);
+        assert_eq!((core.areas().len(), core.files().len()), (1, 1), "{close}");
+        assert!(core.take().iter().any(|o| matches!(o, Out::Message { error: true, text } if text == "This is the only split")), "{close}");
+    }
 }
 
 #[test]
@@ -513,4 +523,181 @@ fn nothing_else_uses_vimlet() {
         let manifest = std::fs::read_to_string(path.join("Cargo.toml")).unwrap_or_default();
         assert!(path.ends_with("ed-core") || !manifest.contains("vimlet"), "{}", path.display());
     }
+}
+
+// The mouse.
+
+fn cursor(core: &Core) -> (Pos, Option<Pos>) {
+    let c = core.cursors(core.active())[0];
+    (c.pos, c.selection.map(|s| s.anchor))
+}
+
+#[test]
+fn clicks_put_the_cursor_and_select() {
+    let mut core = with("one two\nthree four\nfive").0;
+    let view = core.active();
+    core.pointer(view, Pos::new(1, 6), Press::Down(1));
+    assert_eq!((core.mode(), cursor(&core)), (Mode::Normal, (Pos::new(1, 6), None)));
+    // Past the line's end is its last character.
+    core.pointer(view, Pos::new(0, 7), Press::Down(1));
+    assert_eq!(cursor(&core).0, Pos::new(0, 6));
+    core.pointer(view, Pos::new(1, 2), Press::Down(2));
+    assert_eq!((core.mode(), cursor(&core)), (Mode::Visual, (Pos::new(1, 4), Some(Pos::new(1, 0)))));
+    core.pointer(view, Pos::new(1, 2), Press::Down(3));
+    assert_eq!((core.mode(), cursor(&core).0.line), (Mode::VisualLine, 1));
+    core.keys("d");
+    assert_eq!(core.text(core.file_of(view).unwrap()), "one two\nfive");
+    // A click ends what was begun.
+    core.keys("d");
+    core.pointer(view, Pos::new(0, 4), Press::Down(1));
+    core.keys("w");
+    assert_eq!(core.text(core.file_of(view).unwrap()), "one two\nfive");
+    core.keys("/tw");
+    core.pointer(view, Pos::new(0, 1), Press::Down(1));
+    assert_eq!((core.mode(), core.line()), (Mode::Normal, None));
+}
+
+#[test]
+fn dragging_selects_and_goes_back() {
+    let mut core = with("one two\nthree four\nfive").0;
+    let view = core.active();
+    core.pointer(view, Pos::new(0, 4), Press::Down(1));
+    core.pointer(view, Pos::new(0, 4), Press::Drag);
+    assert_eq!(core.mode(), Mode::Normal);
+    core.pointer(view, Pos::new(1, 2), Press::Drag);
+    assert_eq!((core.mode(), cursor(&core)), (Mode::Visual, (Pos::new(1, 2), Some(Pos::new(0, 4)))));
+    core.pointer(view, Pos::new(0, 1), Press::Drag);
+    assert_eq!(cursor(&core), (Pos::new(0, 1), Some(Pos::new(0, 4))));
+    core.keys("y");
+    assert_eq!(core.register('"'), Some(("ne t".into(), false)));
+    core.pointer(view, Pos::new(0, 0), Press::Down(1));
+    core.pointer(view, Pos::new(0, 2), Press::Extend);
+    core.keys("d");
+    assert_eq!(core.text_of_line(core.file_of(view).unwrap(), 0), " two");
+}
+
+#[test]
+fn a_click_while_inserting_goes_on_there() {
+    let mut core = with("one\ntwo").0;
+    let view = core.active();
+    core.keys("ix");
+    core.pointer(view, Pos::new(1, 3), Press::Down(1));
+    assert_eq!((core.mode(), cursor(&core).0), (Mode::Insert, Pos::new(1, 3)));
+    core.keys("yz<C-w>");
+    assert_eq!(core.text(core.file_of(view).unwrap()), "xone\ntwo");
+    core.pointer(view, Pos::new(0, 1), Press::Down(1));
+    core.pointer(view, Pos::new(0, 3), Press::Drag);
+    assert_eq!((core.mode(), cursor(&core)), (Mode::Visual, (Pos::new(0, 3), Some(Pos::new(0, 1)))));
+}
+
+#[test]
+fn scrolling_takes_the_cursor_along() {
+    let lines: Vec<String> = (0..100).map(|n| format!("line {n}")).collect();
+    let mut core = with(&lines.join("\n")).0;
+    let view = core.active();
+    core.resize(view, 10, 20);
+    core.keys("w");
+    core.scroll(view, 3, 0);
+    assert_eq!((core.top(view), cursor(&core).0), (3, Pos::new(3, 5)));
+    core.scroll(view, 3, 0);
+    core.scroll(view, -6, 0);
+    assert_eq!((core.top(view), cursor(&core).0), (0, Pos::new(6, 5)));
+    core.scroll(view, 1000, 0);
+    assert_eq!((core.top(view), cursor(&core).0.line), (99, 99));
+    core.scroll_to(view, 50);
+    assert_eq!((core.top(view), cursor(&core).0.line), (50, 59));
+    // A split that isn't the active one.
+    core.keys("<C-w>v");
+    let other = core.active();
+    core.scroll_to(view, 0);
+    assert_eq!((core.active(), core.top(view), core.cursors(view)[0].pos), (other, 0, Pos::new(9, 5)));
+    // With a selection.
+    core.focus(view);
+    core.keys("gg0v");
+    core.scroll(view, 2, 0);
+    assert_eq!((core.mode(), cursor(&core)), (Mode::Visual, (Pos::new(2, 0), Some(Pos::new(0, 0)))));
+}
+
+#[test]
+fn lines_longer_than_the_split() {
+    let mut core = with(&format!("{}\nend", "abcdefghij".repeat(10))).0;
+    let view = core.active();
+    core.resize(view, 4, 10);
+    core.keys("$");
+    assert_eq!((core.top(view), core.skipped(view)), (0, (6, 0)));
+    core.keys("0");
+    assert_eq!(core.skipped(view), (0, 0));
+    core.keys(":set nowrap<CR>$");
+    assert_eq!(core.skipped(view), (0, 90));
+    core.scroll(view, 0, -30);
+    assert_eq!((core.skipped(view), cursor(&core).0.byte), ((0, 60), 69));
+    core.scroll(view, 0, 1000);
+    assert_eq!((core.skipped(view), cursor(&core).0.byte), ((0, 99), 99));
+    core.keys("j");
+    assert_eq!(core.skipped(view), (0, 2));
+}
+
+#[test]
+fn a_register_while_typing() {
+    let mut core = with("one two\nthree").0;
+    let file = core.file_of(core.active()).unwrap();
+    core.keys("yiwjA <C-r>0!<C-r>~?<Esc>");
+    assert_eq!(core.text(file), "one two\nthree one!?");
+    core.keys("yyggP:s/<C-r>+x/y/<Esc>:<C-r>0");
+    assert_eq!(core.line().map(|l| l.1.to_owned()), Some("three one!?".into()));
+}
+
+#[test]
+fn splits_by_mouse() {
+    let mut core = with("text").0;
+    let first = core.active();
+    core.split_view(first, Side::Right);
+    let second = core.active();
+    core.move_divider(0, Some(0.25));
+    assert_eq!(core.areas()[0].1.width, 0.25);
+    core.move_view(first, second, Place::Beside(Side::Down));
+    assert_eq!((core.active(), core.areas()[1].0, core.areas()[1].1.y), (first, first, 0.5));
+    core.move_view(first, second, Place::Swap);
+    assert_eq!(core.areas()[0].0, first);
+    core.close_view(first);
+    assert_eq!((core.active(), core.areas().len()), (second, 1));
+}
+
+#[test]
+fn options_for_all_files() {
+    let mut core = with("\tone").0;
+    let first = core.file_of(core.active()).unwrap();
+    let second = core.open("/b", "\ttwo", Some(Side::Right), None);
+    assert_eq!(core.configure("ts=4"), Ok(()));
+    assert_eq!(core.configure("number"), Ok(()));
+    assert!(core.configure("spell").is_err());
+    assert_eq!([first, second].map(|f| core.indent_of(f).tabstop), [4, 4]);
+    assert!(core.areas().iter().all(|(v, _)| core.look(*v).number));
+    // Unsaved text that comes back.
+    core.replace(second, "\tthree");
+    assert!(core.modified(second));
+    core.keys("u");
+    assert!(!core.modified(second) && core.text(second) == "\ttwo");
+}
+
+#[test]
+fn what_is_selected_on_each_line() {
+    let mut core = with("one two\nsée\n\nlast line").0;
+    let of = |core: &Core| core.selected_on(0..9).into_iter().map(|(line, r)| (line, r.start, r.end)).collect::<Vec<_>>();
+    assert_eq!(of(&core), []);
+    // (The next line is shorter, so the cursor is on its line break, as in Vim.)
+    core.keys("wvj");
+    assert_eq!(of(&core), [(0, 4, 8), (1, 0, 5)]);
+    core.keys("h");
+    assert_eq!(of(&core), [(0, 4, 8), (1, 0, 4)]);
+    core.keys("$");
+    assert_eq!(of(&core), [(0, 4, 8), (1, 0, 5)]);
+    core.keys("V");
+    assert_eq!(of(&core), [(0, 0, 8), (1, 0, 5)]);
+    assert_eq!(core.selected_on(1..9).len(), 1);
+    // A block, over a line that is too short for it.
+    core.keys("<Esc>gg0l<C-v>jjjl");
+    assert_eq!(of(&core), [(0, 1, 3), (1, 1, 4), (2, 0, 0), (3, 1, 3)]);
+    core.keys("$");
+    assert_eq!(of(&core), [(0, 1, 7), (1, 1, 4), (2, 0, 0), (3, 1, 9)]);
 }

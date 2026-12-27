@@ -158,3 +158,25 @@ fn text_fields_share_one_edge() {
         assert_eq!(field_stroke(&chrome, false, false).width, HAIRLINE);
     }
 }
+
+/// The button of a split's header: beside, below, close; at rest and under the pointer.
+#[test]
+fn split_buttons() {
+    let mut results = egui_kittest::SnapshotResults::new();
+    for (name, chrome, _) in testing::themes() {
+        let mut harness = egui_kittest::Harness::builder().with_size(Vec2::new(104.0, 72.0)).with_pixels_per_point(2.0).with_render_cursor(false).wgpu().build_ui(move |ui| {
+            let rect = ui.max_rect();
+            ui.painter().rect_filled(rect, 0.0, chrome.panel);
+            for (row, hovered) in [false, true].into_iter().enumerate() {
+                for (i, what) in [SplitButton::Right, SplitButton::Down, SplitButton::Close].into_iter().enumerate() {
+                    let c = rect.min + Vec2::new(16.0 + 28.0 * i as f32, 13.0 + 27.0 * row as f32);
+                    split_button(ui.painter(), what, c, 26.0, &chrome, chrome.panel, hovered);
+                }
+            }
+        });
+        harness.run();
+        harness.snapshot(format!("split_buttons_{name}"));
+        results.extend_harness(&mut harness);
+    }
+    results.unwrap();
+}

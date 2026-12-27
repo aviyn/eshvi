@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 grid = { workspace = true, features = ["nvim"] }
+lists.workspace = true
 anyhow.workspace = true
 log.workspace = true
 tokio.workspace = true

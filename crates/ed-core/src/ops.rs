@@ -702,6 +702,7 @@ impl Core {
             let (text, from) = (&self.file().text, s.anchor.0.min(s.cursor.0));
             self.view_mut().cursor = if s.shape == Shape::Line { text.start(text.line_of(from)) } else { from };
         }
+        let moved_to = self.view().cursor;
         self.change(id, changes);
         if let Some(line) = put_above {
             // (An edit at a line's start doesn't say that the line itself is another now.)
@@ -727,8 +728,10 @@ impl Core {
         if matches!(transaction, Transaction::Atomic | Transaction::End) {
             cursor = self.on_character(cursor);
         } else if matches!(transaction, Transaction::Begin | Transaction::BreakInsert) {
-            self.keys.insert_start = cursor;
+            // (After a key that moved the cursor, this is what was typed there first.)
+            self.keys.insert_start = if self.keys.moved_in_insert { moved_to } else { cursor };
         }
+        self.keys.moved_in_insert = transaction == Transaction::BreakInsert;
         // (Backspace can go before where the insertion started.)
         self.keys.insert_start = self.keys.insert_start.min(cursor);
         if transaction == Transaction::BreakInsert && self.keys.played == 0 {
@@ -882,10 +885,11 @@ impl Core {
 
     /// The part of each line that a block selection has.
     pub(crate) fn block(&self, selection: vimlet::Selection) -> Vec<Range<usize>> {
-        self.block_target(selection).ranges.iter().map(|r| r.as_range()).collect()
+        self.block_target(selection, None).ranges.iter().map(|r| r.as_range()).collect()
     }
 
-    fn block_target(&self, selection: vimlet::Selection) -> ResolvedRange {
+    /// `within`: only of these lines.
+    pub(crate) fn block_target(&self, selection: vimlet::Selection, within: Option<Range<usize>>) -> ResolvedRange {
         let geometry = TerminalGeometry { tabstop: self.file().indent.tab() };
         let (view, text) = (self.view(), &self.file().text);
         let resolver = MotionResolver::from_view(document(self.file(), view.cursor, view.selection, &geometry));
@@ -911,6 +915,9 @@ impl Core {
             let at = resolver.at_column(start, column);
             if at < end && resolver.column(resolver.next(at)) <= column { end } else { at }
         };
+        if let Some(within) = within {
+            lines = lines.start.max(within.start)..lines.end.min(within.end);
+        }
         let mut ranges = Vec::new();
         for line in lines {
             let (start, end) = (text.start(line), text.end(line));
@@ -937,7 +944,7 @@ impl Core {
             TargetRequest::Mark { name, linewise } => return Some(self.find_mark(name, linewise)),
             TargetRequest::Block { selection } => {
                 self.keys.block_asked = Some(selection);
-                let block = self.block_target(selection);
+                let block = self.block_target(selection, None);
                 if let (Shape::Block { width }, false) = (block.shape, self.keys.repeating) {
                     self.keys.block_size = (block.ranges.len(), width);
                 }

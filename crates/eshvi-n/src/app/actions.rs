@@ -58,7 +58,7 @@ impl VimApp {
                     // (Collapse All, and the source's buttons before it.)
                     SideView::Tree(_) => ExplorerView::header_reserved(row_h) + row_h * extra.map_or(0, |i| i.header_buttons()) as f32,
                 };
-                let (header, picked) = side_bar::header(ui, side, count, reserved, row_h, self.tab_height(), &font, &colors, self.side_views.as_slice(), self.explorer.icons());
+                let (header, picked) = side_bar::header(ui, side, Some(count), reserved, row_h, self.tab_height(), &font, &colors, self.side_views.as_slice(), self.explorer.icons());
                 match side {
                     SideView::Tree(_) => {
                         let actions = match extra {
@@ -227,7 +227,7 @@ impl VimApp {
             Action::Renamed { from, to } => self.bridge.send(UiCommand::Renamed { from, to }),
             Action::Deleted(path) => self.bridge.send(UiCommand::Deleted(path)),
             Action::CopyText(text) => ctx.copy_text(text),
-            Action::Reveal(path) => reveal_in_file_manager(&path),
+            Action::Reveal(path) => ui::platform::reveal_in_file_manager(&path),
             Action::SendToAgent(path) => {
                 self.set_focus(Focus::Editor);
                 let path = path.to_string_lossy();
@@ -504,24 +504,6 @@ impl VimApp {
             "zoom_reset" => self.set_zoom(ctx, 0.0),
             other => log::warn!("unknown gui action {other:?}"),
         }
-    }
-}
-
-/// Show a file or folder in Finder or Explorer (or open its folder
-/// elsewhere).
-pub(super) fn reveal_in_file_manager(path: &std::path::Path) {
-    let result = if cfg!(target_os = "macos") {
-        std::process::Command::new("open").arg("-R").arg(path).spawn()
-    } else if cfg!(windows) {
-        let mut select = std::ffi::OsString::from("/select,");
-        select.push(path);
-        std::process::Command::new("explorer").arg(select).spawn()
-    } else {
-        let dir = if path.is_dir() { path } else { path.parent().unwrap_or(path) };
-        std::process::Command::new("xdg-open").arg(dir).spawn()
-    };
-    if let Err(e) = result {
-        log::warn!("reveal {}: {e}", path.display());
     }
 }
 

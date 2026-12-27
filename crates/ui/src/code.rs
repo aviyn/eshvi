@@ -26,6 +26,12 @@ pub trait CodeColors: Send + Sync {
     fn spans(&self, lines: &[String], ranges: &[Range<usize>], lang: &str, fg: Color32) -> Option<Vec<Option<Vec<Span>>>>;
 }
 
+/// The file's language as its extension (which is how `CodeColors` knows it).
+pub fn language(path: &str) -> &str {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.rsplit_once('.').map_or(name, |(_, ext)| ext)
+}
+
 /// Code laid out in the editor font, colored when `colors` knows the language; `fg` is the
 /// plain text color.
 pub fn highlight(code: &str, lang: &str, colors: Option<&dyn CodeColors>, fonts: &GridFonts, fg: Color32) -> LayoutJob {

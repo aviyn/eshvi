@@ -363,6 +363,63 @@ pub fn glyph_button(p: &Painter, glyph: Glyph, c: Pos2, row_h: f32, chrome: &Chr
     rect
 }
 
+/// What a split's button does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitButton {
+    /// Another split at the right of it.
+    Right,
+    /// Another split below it.
+    Down,
+    /// The split goes away.
+    Close,
+}
+
+/// A button like `glyph_button` with a window in two parts: for `Close` with a "×" in one.
+pub fn split_button(p: &Painter, what: SplitButton, c: Pos2, row_h: f32, chrome: &Chrome, surface: Color32, hovered: bool) {
+    paint_button_fill(p, Rect::from_center_size(c, Vec2::splat(button_size(row_h))), chrome, surface, hovered, false);
+    let ppp = p.ctx().pixels_per_point();
+    let color = chrome.text(hovered);
+    // On whole pixels, all of it in bars as wide as the lines.
+    let line = (STROKE * ppp).round().max(1.0);
+    let half = |x: f32| (x / 2.0).round();
+    // (Odd or even as the lines are, for the one in the middle.)
+    let side = |x: f32| half(x * ppp - line) * 2.0 + line;
+    let (w, h) = (side(row_h * 0.56), side(row_h * 0.48));
+    let min = (c.to_vec2() * ppp - Vec2::new(w, h) / 2.0).round();
+    let bar = |x: f32, y: f32, w: f32, h: f32| {
+        p.rect_filled(Rect::from_min_size(((min + Vec2::new(x, y)) / ppp).to_pos2(), Vec2::new(w, h) / ppp), 0.0, color);
+    };
+    let frame = Rect::from_min_size((min / ppp).to_pos2(), Vec2::new(w, h) / ppp);
+    p.rect_stroke(frame, BAR_RADIUS, Stroke::new(line / ppp, color), egui::StrokeKind::Inside);
+    if what == SplitButton::Down {
+        bar(line, (h - line) / 2.0, w - 2.0 * line, line);
+        return;
+    }
+    if what == SplitButton::Right {
+        bar((w - line) / 2.0, line, line, h - 2.0 * line);
+        return;
+    }
+    // The "×" in the larger part, as large as leaves the same room around it.
+    let divider = ((w - line) * 0.3).round();
+    bar(divider, line, line, h - 2.0 * line);
+    let (from, to) = (divider + line, w - line);
+    let middle = Vec2::new((from + to) / 2.0, h / 2.0);
+    let arm = ((to - from).min(h - 2.0 * line) * 0.25).max(1.5);
+    for way in [1.0, -1.0] {
+        let end = |t: f32| ((min + middle + Vec2::new(arm * t, arm * t * way)) / ppp).to_pos2();
+        p.line_segment([end(-1.0), end(1.0)], Stroke::new(line / ppp, color));
+    }
+}
+
+/// The name of what is dragged, beside the pointer.
+pub fn paint_dragged(ctx: &egui::Context, pointer: Pos2, name: String, font: egui::FontId, fill: Color32, color: Color32) {
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("eshvi-dragged")));
+    let galley = painter.layout_no_wrap(name, font, color);
+    let r = Rect::from_min_size(pointer + Vec2::new(14.0, 6.0), galley.size() + Vec2::new(14.0, 6.0));
+    painter.rect_filled(r, RADIUS, fill);
+    painter.galley(r.min + Vec2::new(7.0, 3.0), galley, color);
+}
+
 /// Whether the pointer is over `rect`.
 pub fn hovered(p: &Painter, rect: Rect) -> bool {
     p.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|pos| rect.contains(pos))
@@ -541,6 +598,17 @@ pub fn apply_to_egui(ctx: &egui::Context, theme: &PopupTheme) {
             state.fg_stroke.color = theme.sel_fg;
         }
     });
+}
+
+/// Height of the digits' middle in a one-line galley: its baseline less
+/// half a digit (digits are about cap height, 0.7 of the font size).
+pub fn digits_middle(galley: &egui::Galley, font_size: f32) -> f32 {
+    let baseline = galley
+        .rows
+        .first()
+        .and_then(|r| r.row.glyphs.first().map(|g| r.pos.y + g.pos.y))
+        .unwrap_or(galley.size().y * 0.8);
+    baseline - 0.35 * font_size
 }
 
 #[doc(hidden)]

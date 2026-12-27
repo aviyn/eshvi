@@ -7,14 +7,26 @@ publish = false
 
 # No Neovim here, nor in what these depend on (`tests/no_neovim.rs`).
 [dependencies]
+ed-engine.workspace = true
 ed-lua.workspace = true
+ed-proto.workspace = true
 ed-syntax.workspace = true
 grid.workspace = true
+lists.workspace = true
 ui.workspace = true
 anyhow.workspace = true
+arboard.workspace = true
 env_logger.workspace = true
 eframe.workspace = true
 egui.workspace = true
+log.workspace = true
+serde.workspace = true
+toml.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+muda = "0.21"
 
 [dev-dependencies]
 egui_kittest.workspace = true

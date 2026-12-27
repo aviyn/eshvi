@@ -4,20 +4,6 @@ use super::*;
 use super::route::{route_first, route_rest, Route, RouteState};
 use crate::scrollbar::Bar;
 
-/// Rows a mouse's wheel notch scrolls ('mousescroll''s default).
-const WHEEL_NOTCH_ROWS: f32 = 3.0;
-
-/// The rows of `pending` to scroll this frame (at least one while there's a
-/// whole row, a quarter of a long way), and what's left.
-fn wheel_step(pending: f32) -> (i64, f32) {
-    let whole = pending.trunc();
-    if whole == 0.0 {
-        return (0, pending);
-    }
-    let step = (whole.abs() / 4.0).ceil().copysign(whole);
-    (step as i64, pending - step)
-}
-
 /// Whether Neovim waits for more keys: an operator for its motion, or a
 /// mapping's next key (shown in 'showcmd'; which-key's popup is up then).
 fn waits_for_keys(editor: &grid::Editor) -> bool {
@@ -657,18 +643,7 @@ impl VimApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{waits_for_keys, wheel_step};
-
-    #[test]
-    fn wheel_rows_go_a_few_at_a_time() {
-        // Less than a row waits for more.
-        assert_eq!(wheel_step(0.6), (0, 0.6));
-        // A row or a few: one a frame.
-        assert_eq!(wheel_step(3.5), (1, 2.5));
-        assert_eq!(wheel_step(-3.0), (-1, -2.0));
-        // A long way: a quarter of it.
-        assert_eq!(wheel_step(40.0), (10, 30.0));
-    }
+    use super::waits_for_keys;
 
     /// Esc over an in-place preview leaves it only when Neovim waits for
     /// nothing; else it's Neovim's (an operator, which-key's popup).

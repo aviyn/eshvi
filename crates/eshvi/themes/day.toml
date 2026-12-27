@@ -1,0 +1,47 @@
+# Day, a light theme. (night.toml says how a theme is written.)
+
+[ui]
+background = "#f6f2ee"
+foreground = "#3d2b5a"
+accent = "#2848a9"
+cursor = { fg = "#f6f2ee", bg = "#3d2b5a" }
+selection = "#d3c7bb"
+"search.match" = { bg = "#a4c1c2" }
+"search.current" = { fg = "#f6f2ee", bg = "#955f61" }
+"line_number" = "#8b7f8a"
+"line_number.current" = "#ac5402"
+popup = { fg = "#3d2b5a", bg = "#e4dcd4" }
+"popup.selection" = "#c9bcae"
+error = "#a5222f"
+warning = "#ac5402"
+info = "#2848a9"
+hint = "#396847"
+
+[syntax]
+attribute = "#ac5402"
+boolean = "#955f61"
+comment = { fg = "#837a72", italic = true }
+constant = "#955f61"
+constructor = "#ac5402"
+function = "#2848a9"
+"function.builtin" = "#a5222f"
+"function.macro" = "#a5222f"
+keyword = "#6e33ce"
+label = "#6e33ce"
+"markup.heading" = { fg = "#2848a9", bold = true }
+"markup.italic" = { fg = "#3d2b5a", italic = true }
+"markup.link" = "#287980"
+"markup.raw" = "#396847"
+"markup.strong" = { fg = "#3d2b5a", bold = true }
+module = "#287980"
+number = "#955f61"
+operator = "#643f61"
+property = "#4863b6"
+punctuation = "#643f61"
+string = "#396847"
+"string.escape" = "#955f61"
+"string.regexp" = "#955f61"
+"string.special" = "#287980"
+tag = "#2848a9"
+type = "#ac5402"
+"variable.builtin" = "#a5222f"

@@ -1,0 +1,8 @@
+[package]
+name = "lists"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]

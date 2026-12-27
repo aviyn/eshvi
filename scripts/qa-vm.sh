@@ -64,6 +64,8 @@ exec)
     tart exec -i "$vm" "$@" ;;
 stop)
     pkill -f "qa-vnc.py serve" || true
+    # (What was written just before would be lost.)
+    tart exec "$vm" sync || true
     tart stop "$vm" ;;
 *)
     sed -n '2,15p' "$0"; exit 2 ;;

@@ -1422,6 +1422,55 @@ pub fn search_marks(ctx: &egui::Context, layer: egui::LayerId, from: usize, text
 mod tests {
     use super::*;
 
+    /// The previews' scroll tells the Outline which heading is at the top.
+    #[test]
+    fn a_previews_scroll_picks_the_heading_at_its_top() {
+        use crate::tree_view::TreeView;
+        use egui_kittest::Harness;
+        use nvim_bridge::gui::{TreeNode, TreeSet};
+        let mut md = String::new();
+        let mut headings = Vec::new();
+        for i in 0..12 {
+            headings.push(TreeNode { id: format!("h{i}"), label: format!("Heading {i}"), kind: "H2".into(), line: Some(md.lines().count() + 1), ..Default::default() });
+            md.push_str(&format!("## Heading {i}\n\n"));
+            for p in 0..4 {
+                md.push_str(&format!("Paragraph {p} of section {i}, with enough words in it to take a line or two of the preview.\n\n"));
+            }
+        }
+        let mut t = TreeView::new();
+        t.set(TreeSet { view: "outline".into(), gen: 1, nodes: headings.clone(), expand: Some(0), ..Default::default() });
+        let mut previews = Previews::default();
+        previews.set_wins(vec![PreviewWin { win: 1, buf: 7, line: 1, side: false, path: "/x/n.md".into(), search: None }]);
+        previews.set_text(7, &md);
+        let fonts = crate::fonts::install(&egui::Context::default(), &crate::fonts::FontSpec::default_with_size(13.0), None, None, None, None);
+        let chrome = crate::style::Chrome::new(Color32::BLACK, Color32::WHITE, Color32::BLUE);
+        let mut icons = crate::icons::IconTextures::default();
+        let mut h = Harness::builder().with_size(Vec2::new(420.0, 300.0)).with_accessibility_check(false).build_ui_state(
+            move |ui, p: &mut Previews| {
+                p.show(ui, 1, None, &fonts, Color32::WHITE, true, &chrome, &mut icons);
+            },
+            previews,
+        );
+        h.run();
+        assert_eq!(h.state_mut().take_scrolled(), None, "following the cursor isn't the user's scroll");
+        let (_, _, content) = h.state().viewport(1).expect("drawn");
+        assert!(content > 1500);
+        let mut seen = Vec::new();
+        for top in [0, content / 3, 2 * content / 3, content] {
+            h.state_mut().scroll_to(1, top);
+            h.run_steps(8);
+            let (buf, line) = h.state_mut().take_scrolled().expect("a scroll by the user is reported");
+            assert_eq!(buf, 7);
+            seen.push(line);
+            // The tree picks the last heading at or before it, whichever it is.
+            t.select_line(line);
+            let want = headings.iter().filter(|h| h.line.unwrap() <= line).last().unwrap();
+            assert_eq!(t.selected(), Some(want.id.as_str()));
+        }
+        assert_eq!(seen[0], 1, "the top of the page");
+        assert!(seen.windows(2).all(|w| w[0] < w[1]), "further down, further on: {seen:?}");
+    }
+
     #[test]
     fn a_search_is_marked_where_the_drawn_text_has_it() {
         let ctx = egui::Context::default();

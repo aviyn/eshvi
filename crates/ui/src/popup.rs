@@ -110,6 +110,14 @@ pub fn input_field_bg(float_bg: Color32) -> Color32 {
     mix(float_bg, Color32::BLACK, 0.22)
 }
 
+/// The accent color that eshvi's theme sets. (Neovim's colorschemes have none.)
+fn accent(editor: &Editor) -> Option<Color32> {
+    editor.hl_groups.get(ACCENT).and_then(|id| editor.hl_attr(*id).foreground).map(rgb)
+}
+
+/// The name of that color among an editor's groups.
+pub const ACCENT: &str = "Eshvi.accent";
+
 impl PopupTheme {
     pub fn from_editor(editor: &Editor) -> Self {
         let d = &editor.default_colors;
@@ -135,7 +143,7 @@ impl PopupTheme {
             sel_bg: o.popup_selection.unwrap_or(sel_bg),
             sel_fg,
             border: o.popup_border.unwrap_or(mix(bg, fg, 0.15)),
-            accent: o.accent.unwrap_or(Color32::from_rgb(0x4f, 0xa6, 0xed)),
+            accent: o.accent.or_else(|| accent(editor)).unwrap_or(Color32::from_rgb(0x4f, 0xa6, 0xed)),
             corner_radius: st.corner_radius,
             shadow: st.shadow,
         }

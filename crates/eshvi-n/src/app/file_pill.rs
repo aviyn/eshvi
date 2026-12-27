@@ -159,7 +159,7 @@ impl VimApp {
         // has room for descenders: centering it puts the text low). Between
         // the capitals' middle and the lowercase's, as names are mostly lowercase.
         // (`digits_middle` is 0.35 above the baseline.)
-        let middle = super::tabs::digits_middle(&name, font.size) + (0.35 - LETTERS_MIDDLE) * font.size;
+        let middle = ui::style::digits_middle(&name, font.size) + (0.35 - LETTERS_MIDDLE) * font.size;
         let name_pos = Pos2::new(icon.max.x + style::GAP, rect.center().y - middle);
         let name_w = name.size().x;
         painter.galley(name_pos, name, name_color);

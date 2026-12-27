@@ -1,5 +1,5 @@
-//! Eshvi's Lua. For now that is `init.lua` with `treesitter.install`; keys, options, plugins
-//! and macros are to come.
+//! Eshvi's Lua. For now that is `init.lua` with `set`, `keymap` and `treesitter.install`;
+//! languages, plugins and macros are to come.
 //!
 //! Lua code gets no files, programs, network or clock. `init.lua` may name languages (and
 //! later servers), which the app then installs or starts; it can't do either itself.
@@ -20,6 +20,10 @@ const MEMORY: usize = 64 << 20;
 pub struct Init {
     /// `treesitter.install`: the languages to have colors for, in order, each once.
     pub grammars: Vec<String>,
+    /// `set.shiftwidth = 4`: an argument of `:set` each (`shiftwidth=4`), in order.
+    pub set: Vec<String>,
+    /// `keymap("n", "<Space>ff", ":PickFiles")`: modes, keys, and what they stand for.
+    pub keymaps: Vec<[String; 3]>,
 }
 
 /// Run `init.lua`. An error (its line, and what is wrong) leaves what was asked for before it;
@@ -59,6 +63,35 @@ fn evaluate(code: &[u8], time: Duration, init: &Rc<RefCell<Init>>) -> mlua::Resu
         Ok(())
     })?)?;
     globals.set("treesitter", treesitter)?;
+    let set = lua.create_table()?;
+    let look = lua.create_table()?;
+    let asked = init.clone();
+    // (The table stays empty, so this is called for every one.)
+    look.set("__newindex", lua.create_function(move |lua, (_, name, value): (Value, Value, Value)| {
+        let name = strings(&name).and_then(|mut n| n.pop()).filter(|n| n.chars().all(|c| c.is_ascii_alphabetic())).ok_or_else(|| wrong(lua, "set takes an option's name, as in set.shiftwidth = 4"))?;
+        let arg = match value {
+            Value::Boolean(true) => name,
+            Value::Boolean(false) => format!("no{name}"),
+            Value::Integer(n) => format!("{name}={n}"),
+            _ => return Err(wrong(lua, &format!("set.{name} takes a number, true or false"))),
+        };
+        asked.borrow_mut().set.push(arg);
+        Ok(())
+    })?)?;
+    look.set("__index", lua.create_function(|lua, _: (Value, Value)| Err::<(), _>(wrong(lua, "options can be set here, not read")))?)?;
+    set.set_metatable(Some(look))?;
+    globals.set("set", set)?;
+    let asked = init.clone();
+    globals.set("keymap", lua.create_function(move |lua, (modes, keys, to): (Value, Value, Value)| {
+        let one = |v: &Value| Some(v.as_string()?.to_str().ok()?.to_owned()).filter(|s| !s.is_empty());
+        // (Several modes: "nv", or { "n", "v" }.)
+        let modes = strings(&modes).map(|m| m.concat()).filter(|m| !m.is_empty() && m.chars().all(|c| "nivx".contains(c)));
+        let (Some(modes), Some(keys), Some(to)) = (modes, one(&keys), one(&to)) else {
+            return Err(wrong(lua, "keymap takes the modes (n, i, v), the keys, and what they do, as in keymap(\"n\", \"<Space>ff\", \":PickFiles\")"));
+        };
+        asked.borrow_mut().keymaps.push([modes, keys, to]);
+        Ok(())
+    })?)?;
     let end = Instant::now() + time;
     lua.set_hook(HookTriggers::new().every_nth_instruction(10_000), move |lua, _| {
         if Instant::now() < end {
@@ -126,6 +159,19 @@ mod tests {
         assert_eq!(ran("treesitter.install {}"), (vec![], None));
         // It is Lua, so a list can be made.
         assert_eq!(ran("local l = {}\nfor n in ('go css'):gmatch('%a+') do table.insert(l, n) end\ntreesitter.install(l)").0, ["go", "css"]);
+    }
+
+    #[test]
+    fn options_and_keys() {
+        let (init, error) = run(b"set.shiftwidth = 4\nset.relativenumber = true\nset.wrap = false\nkeymap('n', '<Space>ff', ':PickFiles')\nkeymap({ 'n', 'v' }, 'H', '^')", TIME);
+        assert_eq!(error, None);
+        assert_eq!(init.set, ["shiftwidth=4", "relativenumber", "nowrap"]);
+        let keymaps = [["n", "<Space>ff", ":PickFiles"], ["nv", "H", "^"]].map(|m| m.map(String::from));
+        assert_eq!(init.keymaps, keymaps);
+        for bad in ["set.wrap = 'no'", "set.wrap = nil", "set.shiftwidth = 1.5", "set['a b'] = 1", "local w = set.wrap", "keymap('z', 'a', 'b')", "keymap('n', 'a')", "keymap('n', '', 'b')", "keymap('n', 'a', function() end)"] {
+            let (init, error) = run(format!("\n{bad}").as_bytes(), TIME);
+            assert!(init == Init::default() && error.as_deref().is_some_and(|e| e.starts_with("init.lua:2: ")), "{bad}: {error:?}");
+        }
     }
 
     #[test]

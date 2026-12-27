@@ -37,6 +37,11 @@ impl Core {
     pub(crate) fn line_key(&mut self, key: Key) -> Did {
         let Some(line) = &mut self.line else { return Did::Failed };
         let sign = line.sign;
+        let key = match key {
+            // (It is one line.)
+            Key::Text(text) => Key::Text(text.trim_end_matches(['\n', '\r']).replace(['\n', '\r'], " ")),
+            key => key,
+        };
         match line.edit.handle(ops::key(key)) {
             PromptOutcome::Accepted(text) => {
                 self.line = None;

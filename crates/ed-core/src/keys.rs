@@ -12,7 +12,7 @@ use crate::file::Selected;
 use crate::marks::Place;
 use crate::ops::{self, Target};
 use crate::registers::Name;
-use crate::splits::Side;
+use ed_proto::Side;
 use crate::{objects, Ask, Core, GlobalMark, Out};
 
 /// How far a key got.
@@ -60,6 +60,8 @@ const COUNT: usize = 100_000;
 #[derive(Default)]
 pub struct Typing {
     prefix: Option<Prefix>,
+    /// `Ctrl-r` was typed in insert mode or after `:`, and the register's name is next.
+    inserting_register: bool,
     count: Option<usize>,
     /// A count typed before the register's name.
     first_count: Option<usize>,
@@ -124,6 +126,8 @@ pub struct Typing {
 
     /// Where the insertion started, which `Ctrl-w` stops at once.
     pub insert_start: usize,
+    /// A key moved the cursor in insert mode, and nothing was typed since.
+    pub moved_in_insert: bool,
     /// The cursor is after blanks that the core put there, which go if nothing follows them.
     pub indented: bool,
     /// Whether the last change was of a block that goes to every line's end, as after `$`.
@@ -145,6 +149,10 @@ pub struct Typing {
 impl Typing {
     pub fn recording(&self) -> Option<char> {
         self.recording.as_ref().map(|(name, _)| *name)
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.prefix.is_some() || self.count.is_some() || self.first_count.is_some() || self.register.is_some() || self.inserting_register
     }
 
     fn take_count(&mut self) -> Option<usize> {
@@ -234,9 +242,24 @@ impl Core {
             self.answer(&key);
             return true;
         }
+        let inserting = matches!(self.view().state.mode(), Mode::Insert | Mode::Replace);
+        let key = match key {
+            Key::Char(name) if std::mem::take(&mut self.keys.inserting_register) => match self.register(name) {
+                Some((text, _)) => Key::Text(text),
+                None => return self.finish(Did::Failed),
+            },
+            Key::Ctrl('r') if self.line.is_some() || inserting => {
+                self.keys.inserting_register = true;
+                return true;
+            }
+            key => {
+                self.keys.inserting_register = false;
+                key
+            }
+        };
         let did = if self.line.is_some() {
             self.line_key(key)
-        } else if matches!(self.view().state.mode(), Mode::Insert | Mode::Replace) {
+        } else if inserting {
             self.insert_key(key)
         } else {
             self.command_key(key)
@@ -245,7 +268,7 @@ impl Core {
     }
 
     /// Clean up after a complete command.
-    fn finish(&mut self, did: Did) -> bool {
+    pub(crate) fn finish(&mut self, did: Did) -> bool {
         if did == Did::More {
             return true;
         }
@@ -266,8 +289,17 @@ impl Core {
         did == Did::Done
     }
 
+    /// Give up a command that isn't complete.
+    pub(crate) fn end_pending(&mut self) {
+        if self.view().state.has_pending_input() {
+            self.with_vimlet(|session, state, _| session.lifecycle(state, Lifecycle::CancelPending));
+        }
+        self.clear_command();
+    }
+
     fn clear_command(&mut self) {
         let keys = &mut self.keys;
+        keys.inserting_register = false;
         (keys.prefix, keys.count, keys.first_count, keys.register) = (None, None, None, None);
         (keys.repeating, keys.operating, keys.jump) = (false, false, None);
         keys.operator = None;
@@ -714,8 +746,9 @@ impl Core {
                 return Did::when(moved);
             }
             'H' | 'J' | 'K' | 'L' => self.splits.move_to(view, side(c)),
-            'q' => {
-                if let Err(error) = self.close(view, false) {
+            'q' | 'c' => {
+                let closed = if c == 'q' { self.close(view, false) } else { self.close_split() };
+                if let Err(error) = closed {
                     self.complain(error);
                     return Did::Failed;
                 }
@@ -901,7 +934,7 @@ impl Core {
 
     /// Room for a whole line in one row.
     fn endless(&self) -> ed_proto::Room {
-        ed_proto::Room { width: f32::MAX, tab: self.file().indent.tabstop, wrap: false }
+        self.file().endless()
     }
 
     // Vimlet.

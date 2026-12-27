@@ -1,0 +1,224 @@
+//! What the GUI tells the engine (`Command`), and the engine the GUI (`Event`).
+//!
+//! The engine sends all that one command led to at once, and every event says all there is of
+//! its kind (`Frame`: every line on the screen, not only the ones that changed). So the GUI never
+//! draws half a change, and when several of a kind are waiting, only the last one matters.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use crate::{Area, Cursor, Divider, FileId, Mode, Pos, Side, ViewId};
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    /// Keys in Vim's notation, such as `<C-w>v`.
+    Keys(String),
+    /// Text from the system's clipboard or an input method.
+    Paste(String),
+    /// Something from a menu, for the active split.
+    Do(Do),
+    /// The mouse, on the text of a split.
+    Pointer { view: ViewId, pos: Pos, press: Press },
+    /// Move what a split shows by so many lines and columns.
+    Scroll { view: ViewId, lines: i32, columns: i32 },
+    /// Show this line at the top.
+    ScrollTo { view: ViewId, line: u32 },
+    /// How many rows of how many columns a split has for text.
+    ViewSize { view: ViewId, rows: u32, columns: u32 },
+    /// Open a file: in the active split, or beside the given one. A path that isn't absolute
+    /// is from the window's folder.
+    Open { path: PathBuf, at: Option<Pos>, beside: Option<(ViewId, Side)> },
+    SaveAs(PathBuf),
+    SelectTab(FileId),
+    /// Show an open file in a split, or in a new one beside it, which is active then.
+    ShowFile { file: FileId, view: ViewId, beside: Option<Side> },
+    CloseTab { file: FileId, unsaved: Unsaved },
+    FocusView(ViewId),
+    CloseView(ViewId),
+    /// Move the line between two splits.
+    ResizeSplit { divider: u32, at: f32 },
+    /// Give the splits on both sides of a line the same room, or all splits.
+    BalanceSplits(Option<u32>),
+    MoveSplit { view: ViewId, target: ViewId, to: Place },
+    /// A file or folder has another name now.
+    PathRenamed { from: PathBuf, to: PathBuf },
+    PathDeleted(PathBuf),
+    /// The answer to `RecoveryFound`.
+    Recover { file: FileId, restore: bool },
+    /// The window's folders, its own first.
+    Workspace(Vec<PathBuf>),
+    /// What `init.lua` sets: the arguments of `:set`, and keys.
+    Configure { set: Vec<String>, keymaps: Vec<Keymap> },
+    /// Look whether files were changed on disk (the window has the keyboard again).
+    CheckFiles,
+    Quit(Unsaved),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Do {
+    New,
+    Save,
+    SaveAll,
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    SelectAll,
+    /// Type what to look for.
+    Find,
+    FindNext,
+    FindPrevious,
+    NextTab,
+    PreviousTab,
+    SplitRight,
+    SplitDown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Press {
+    /// The button went down for the first, second or third time at that place: the cursor goes
+    /// there, or the word or line is selected.
+    Down(u8),
+    /// With Shift: select up to there.
+    Extend,
+    /// It moved with the button down.
+    Drag,
+}
+
+/// What happens to changes that aren't saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unsaved {
+    /// Ask first (`Event::Unsaved`).
+    Ask,
+    Save,
+    Discard,
+}
+
+/// Where a split goes, at another one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Beside(Side),
+    /// The two change places.
+    Swap,
+}
+
+/// `keymap("n", "<Space>ff", ":PickFiles")`
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Keymap {
+    /// Vim's letters: `n`, `i`, `v`.
+    pub modes: String,
+    pub keys: String,
+    /// The keys it stands for, or a `:` command.
+    pub to: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    Frame(Frame),
+    /// The open files, in the order of their tabs.
+    Tabs(Vec<Tab>),
+    /// What is typed after `:`, `/` or `?`; `None` when nothing is any more.
+    CommandLine(Option<CommandLine>),
+    /// An empty one takes the last away.
+    Message { error: bool, text: String },
+    Saved(PathBuf),
+    /// There are changes in these files that would be lost by closing `closing`, or by quitting.
+    /// The answer is that command again, with `Save` or `Discard`.
+    Unsaved { files: Vec<Tab>, closing: Option<FileId> },
+    /// This file was just opened, and there is unsaved text of it from an Eshvi that ended
+    /// without saving. `changed`: the file itself was changed after that.
+    RecoveryFound { file: FileId, name: String, time: SystemTime, changed: bool },
+    /// `:TSInstall` and its like.
+    Languages { what: Languages, names: Vec<String> },
+    /// `:PickFiles`
+    PickFiles,
+    /// The engine is through: close the window.
+    Exited,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Languages {
+    Install,
+    Update,
+    Uninstall,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tab {
+    pub file: FileId,
+    /// `None`: it has no name yet.
+    pub path: Option<PathBuf>,
+    pub modified: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommandLine {
+    pub sign: char,
+    pub text: String,
+    /// The byte in `text` that the cursor is at.
+    pub cursor: u32,
+}
+
+/// The editor as it looks now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Frame {
+    pub views: Vec<ViewFrame>,
+    pub dividers: Vec<Divider>,
+    pub active: ViewId,
+    pub mode: Mode,
+    /// One split has the whole window for now.
+    pub zoomed: bool,
+    /// The register that a macro is recorded into.
+    pub recording: Option<char>,
+}
+
+/// What a split shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewFrame {
+    pub view: ViewId,
+    pub file: FileId,
+    /// The text's version: it goes up with every change.
+    pub version: u64,
+    pub area: Area,
+    pub top_line: u32,
+    /// How many rows of the top line are above the split's first (it is longer than the split).
+    pub skipped_rows: u32,
+    /// How many columns are left of the split's first (lines that aren't wrapped).
+    pub left: u32,
+    pub line_count: u32,
+    /// How many cells a tab goes to a multiple of.
+    pub tab: u32,
+    pub wrap: bool,
+    pub number: bool,
+    pub relative_number: bool,
+    /// The main one first. (There is one, for now.)
+    pub cursors: Vec<Cursor>,
+    /// Those that are on the screen, from `top_line` on.
+    pub lines: Vec<StyledLine>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StyledLine {
+    /// From 0.
+    pub number: u32,
+    pub text: Arc<str>,
+    /// In the order they go on top of each other.
+    pub spans: Vec<Span>,
+}
+
+/// A part of a line that has a name. Which color a name has is the GUI's to say.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Span {
+    /// In bytes, `end` not included. It is one past the line's end when the line break is in
+    /// the span too.
+    pub start: u32,
+    pub end: u32,
+    pub name: Arc<str>,
+}
+
+/// The names of what isn't syntax.
+pub const SELECTION: &str = "selection";
+pub const SEARCH_MATCH: &str = "search.match";
+/// The match that the cursor would go to, or that `:s///c` asks about.
+pub const SEARCH_CURRENT: &str = "search.current";

@@ -1,0 +1,625 @@
+//! The engine's thread: one command after the other, and what is to be done when none comes.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
+
+use ed_core::{Ask, Core, Options, Out};
+use ed_proto::{keys, Command, CommandLine, Do, Event, FileId, Frame, Key, Mode, Pos, Side, Tab, Unsaved};
+
+use crate::disk::{self, Now, Stamp};
+use crate::frame;
+use crate::keymaps::Keymaps;
+use crate::recovery::{Found, Store};
+use crate::Start;
+
+/// Unsaved text is copied this long after the last change...
+const QUIET: Duration = Duration::from_secs(2);
+/// ...but while changes go on, this long after the first that isn't in a copy.
+const STEADY: Duration = Duration::from_secs(30);
+/// How often it is looked whether files were changed on disk.
+const LOOK: Duration = Duration::from_secs(2);
+/// How long keys that could become others wait for the next.
+const KEYS: Duration = Duration::from_secs(1);
+
+/// What the engine knows of an open file, beside the core.
+#[derive(Default)]
+struct OnDisk {
+    /// As it was read or written last; `None`: there is no such file.
+    stamp: Option<Stamp>,
+    /// What it was found changed to, while there are changes here too; that was said.
+    other: Option<Stamp>,
+    /// The first and the last change that isn't in a recovery copy.
+    changed: Option<(Instant, Instant)>,
+    /// What to restore or discard, once the user says.
+    found: Option<Found>,
+}
+
+struct State {
+    core: Core,
+    folders: Vec<PathBuf>,
+    keymaps: Keymaps,
+    /// When keys that wait for more are given up.
+    keys_until: Option<Instant>,
+    store: Store,
+    disk: HashMap<FileId, OnDisk>,
+    look_at: Instant,
+    events: Vec<Event>,
+    /// What the GUI has.
+    frame: Option<Frame>,
+    tabs: Vec<Tab>,
+    line: Option<CommandLine>,
+    ended: bool,
+}
+
+pub fn run(start: Start, inbox: Receiver<Command>, outbox: Sender<Vec<Event>>) {
+    let core = Core::with(Options::default(), start.clipboard, start.layout);
+    let mut state = State {
+        core,
+        folders: vec![start.folder],
+        keymaps: Keymaps::default(),
+        keys_until: None,
+        store: Store::new(start.recovery),
+        disk: HashMap::new(),
+        look_at: Instant::now() + LOOK,
+        events: Vec::new(),
+        frame: None,
+        tabs: Vec::new(),
+        line: None,
+        ended: false,
+    };
+    state.guarded(State::say_what_was_left);
+    loop {
+        state.show();
+        if !state.events.is_empty() {
+            if outbox.send(std::mem::take(&mut state.events)).is_err() {
+                break;
+            }
+            (start.wake)();
+        }
+        if state.ended {
+            return;
+        }
+        match inbox.recv_timeout(state.next().saturating_duration_since(Instant::now())) {
+            Ok(command) => {
+                state.guarded(|s| s.command(command));
+                // (Keys can come faster than frames are of use.)
+                while let Some(command) = (!state.ended).then(|| inbox.try_recv().ok()).flatten() {
+                    state.guarded(|s| s.command(command));
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        state.guarded(State::tick);
+    }
+    // The window is gone, and nobody said what to do with what isn't saved.
+    state.copy_all();
+}
+
+impl State {
+    /// An error in Eshvi itself must not take the text along.
+    fn guarded(&mut self, f: impl FnOnce(&mut State)) {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            f(self);
+            self.carry_out();
+        }));
+        if result.is_err() {
+            self.core.take();
+            self.complain("Something went wrong in Eshvi itself. Save your files and start it again.");
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.copy_all()));
+        }
+    }
+
+    /// When to do something without a command.
+    fn next(&self) -> Instant {
+        let copies = self.disk.values().filter_map(|d| d.changed).map(|(first, last)| (last + QUIET).min(first + STEADY));
+        copies.chain(self.keys_until).chain([self.look_at]).min().expect("one at least")
+    }
+
+    fn tick(&mut self) {
+        let now = Instant::now();
+        if self.keys_until.is_some_and(|t| t <= now) {
+            self.keys_until = None;
+            let keys = self.keymaps.give_up(self.core.mode());
+            keys.into_iter().for_each(|k| self.core.key(k));
+            self.carry_out();
+        }
+        let due = |d: &OnDisk| d.changed.is_some_and(|(first, last)| (last + QUIET).min(first + STEADY) <= now);
+        let files: Vec<FileId> = self.disk.iter().filter(|(_, d)| due(d)).map(|(f, _)| *f).collect();
+        files.into_iter().for_each(|f| self.copy(f));
+        if self.look_at <= now {
+            self.check_files();
+        }
+    }
+
+    // Showing.
+
+    /// Tell the GUI what is different now.
+    fn show(&mut self) {
+        let tabs = frame::tabs(&self.core);
+        if tabs != self.tabs {
+            self.tabs = tabs.clone();
+            self.events.push(Event::Tabs(tabs));
+        }
+        let line = frame::command_line(&self.core);
+        if line != self.line {
+            self.line = line.clone();
+            self.events.push(Event::CommandLine(line));
+        }
+        let frame = frame::frame(&self.core);
+        if self.frame.as_ref() != Some(&frame) {
+            self.frame = Some(frame.clone());
+            self.events.push(Event::Frame(frame));
+        }
+    }
+
+    fn message(&mut self, error: bool, text: impl Into<String>) {
+        // (Paths are easier to read from the window's folder.)
+        let text = match self.folders.first() {
+            Some(folder) if folder.parent().is_some() => text.into().replace(&format!("{}/", folder.display()), ""),
+            _ => text.into(),
+        };
+        self.events.push(Event::Message { error, text });
+    }
+
+    fn say(&mut self, text: impl Into<String>) {
+        self.message(false, text);
+    }
+
+    fn complain(&mut self, text: impl Into<String>) {
+        self.message(true, text);
+    }
+
+    // Commands.
+
+    fn command(&mut self, command: Command) {
+        // Whatever isn't a key comes after the keys that still wait.
+        if self.keymaps.is_waiting() && !matches!(command, Command::Keys(_) | Command::ViewSize { .. } | Command::CheckFiles) {
+            let keys = self.keymaps.give_up(self.core.mode());
+            keys.into_iter().for_each(|k| self.core.key(k));
+            self.carry_out();
+        }
+        match command {
+            Command::Keys(notation) => {
+                for key in keys(&notation) {
+                    self.key(key);
+                    self.carry_out();
+                }
+            }
+            Command::Paste(text) => self.core.key(Key::Text(text)),
+            Command::Do(what) => self.act(what),
+            Command::Pointer { view, pos, press } => self.core.pointer(view, pos, press),
+            Command::Scroll { view, lines, columns } => self.core.scroll(view, lines, columns),
+            Command::ScrollTo { view, line } => self.core.scroll_to(view, line as usize),
+            Command::ViewSize { view, rows, columns } => self.core.resize(view, rows, columns),
+            Command::Open { path, at, beside } => {
+                let split = beside.and_then(|(view, side)| {
+                    self.core.focus(view);
+                    // (A window with nothing in it yet needs no split.)
+                    (!self.is_blank()).then_some(side)
+                });
+                self.open(&path, split, at);
+            }
+            Command::SaveAs(path) => self.save_as(&path),
+            Command::SelectTab(file) => self.core.select(file),
+            Command::ShowFile { file, view, beside } => self.core.show_in(file, view, beside),
+            Command::CloseTab { file, unsaved } => {
+                if self.may_close(vec![file], Some(file), unsaved) {
+                    self.core.close_file(file);
+                }
+            }
+            Command::FocusView(view) => self.core.focus(view),
+            Command::CloseView(view) => self.core.close_view(view),
+            Command::ResizeSplit { divider, at } => self.core.move_divider(divider, Some(at)),
+            Command::BalanceSplits(Some(divider)) => self.core.move_divider(divider, None),
+            Command::BalanceSplits(None) => self.core.balance(),
+            Command::MoveSplit { view, target, to } => self.core.move_view(view, target, to),
+            Command::PathRenamed { from, to } => self.renamed(&from, &to),
+            Command::PathDeleted(_) | Command::CheckFiles => self.check_files(),
+            Command::Recover { file, restore } => self.recover(file, restore),
+            Command::Workspace(folders) if folders.is_empty() => {}
+            Command::Workspace(folders) => self.folders = folders,
+            Command::Configure { set, keymaps } => {
+                for arg in set {
+                    if let Err(error) = self.core.configure(&arg) {
+                        self.complain(format!("init.lua: {error}"));
+                    }
+                }
+                self.keymaps.set(keymaps);
+            }
+            Command::Quit(unsaved) => {
+                if self.may_close(self.core.files(), None, unsaved) {
+                    self.end();
+                }
+            }
+        }
+    }
+
+    fn key(&mut self, key: Key) {
+        let mode = self.core.mode();
+        let free = !self.core.is_pending();
+        let keys = self.keymaps.key(key, mode, free);
+        self.keys_until = self.keymaps.is_waiting().then(|| Instant::now() + KEYS);
+        keys.into_iter().for_each(|k| self.core.key(k));
+    }
+
+    fn act(&mut self, what: Do) {
+        let view = self.core.active();
+        let mode = self.core.mode();
+        let selecting = matches!(mode, Mode::Visual | Mode::VisualLine | Mode::VisualBlock);
+        let file = self.file();
+        match what {
+            Do::New => drop(self.core.new_file()),
+            Do::Save => self.core.save(file, None, false),
+            Do::SaveAll => {
+                let unsaved: Vec<FileId> = self.core.files().into_iter().filter(|f| self.core.modified(*f)).collect();
+                unsaved.into_iter().for_each(|f| self.core.save(f, None, false));
+            }
+            Do::Undo | Do::Redo => {
+                self.back_to_normal();
+                self.core.keys(if what == Do::Undo { "u" } else { "<C-r>" });
+            }
+            Do::Copy if selecting => self.core.keys("\"+ygv"),
+            Do::Cut if selecting => self.core.keys("\"+d"),
+            Do::Copy | Do::Cut => {}
+            Do::SelectAll => {
+                self.back_to_normal();
+                self.core.keys("ggVG");
+            }
+            Do::Find | Do::FindNext | Do::FindPrevious => {
+                self.back_to_normal();
+                self.core.keys(match what {
+                    Do::Find => "/",
+                    Do::FindNext => "n",
+                    _ => "N",
+                });
+            }
+            Do::NextTab | Do::PreviousTab => {
+                self.back_to_normal();
+                self.core.keys(if what == Do::NextTab { "gt" } else { "gT" });
+            }
+            Do::SplitRight => self.core.split_view(view, Side::Right),
+            Do::SplitDown => self.core.split_view(view, Side::Down),
+        }
+    }
+
+    /// End whatever goes on, so that the next keys are commands.
+    fn back_to_normal(&mut self) {
+        if self.core.mode() != Mode::Normal || self.core.is_pending() {
+            self.core.keys("<Esc><Esc>");
+        }
+    }
+
+    fn file(&self) -> FileId {
+        self.core.file_of(self.core.active()).expect("a split shows a file")
+    }
+
+    /// Do what the core asks for.
+    fn carry_out(&mut self) {
+        loop {
+            let asked = self.core.take();
+            if asked.is_empty() {
+                return;
+            }
+            for out in asked {
+                match out {
+                    Out::Edited { file, .. } => {
+                        let now = Instant::now();
+                        let disk = self.disk.entry(file).or_default();
+                        disk.changed = Some((disk.changed.map_or(now, |(first, _)| first), now));
+                    }
+                    Out::Message { error, text } => self.message(error, text),
+                    Out::Write { file, path, force } => {
+                        let result = self.write(file, path.as_deref(), force);
+                        self.core.written(file, result.as_deref().map_err(Clone::clone));
+                    }
+                    Out::Open { path, split, at } => self.open(Path::new(&path), split, at),
+                    Out::Read { file } => self.read_again(file),
+                    Out::Ask { what, .. } => {
+                        if !matches!(what, Ask::Complete | Ask::NextCompletion | Ask::PreviousCompletion) {
+                            self.complain("Eshvi has no language servers yet");
+                        }
+                    }
+                    Out::Languages { what, names } => self.events.push(Event::Languages { what, names }),
+                    Out::PickFiles => self.events.push(Event::PickFiles),
+                    Out::Closed { file } => {
+                        self.store.drop(file);
+                        self.disk.remove(&file);
+                    }
+                    Out::Quit => self.end(),
+                }
+            }
+        }
+    }
+
+    /// Nothing that is unsaved is wanted any more.
+    fn end(&mut self) {
+        self.core.files().into_iter().for_each(|f| self.store.drop(f));
+        self.ended = true;
+        self.events.push(Event::Exited);
+    }
+
+    /// Whether these files can be closed: nothing in them is unsaved any more, or needs to be.
+    fn may_close(&mut self, files: Vec<FileId>, closing: Option<FileId>, unsaved: Unsaved) -> bool {
+        let modified = |s: &State| -> Vec<Tab> { s.tabs_of(&files).into_iter().filter(|t| t.modified).collect() };
+        match unsaved {
+            Unsaved::Discard => true,
+            Unsaved::Save => {
+                for tab in modified(self) {
+                    self.core.save(tab.file, None, false);
+                    self.carry_out();
+                }
+                modified(self).is_empty()
+            }
+            Unsaved::Ask => {
+                let files = modified(self);
+                let none = files.is_empty();
+                if !none {
+                    self.events.push(Event::Unsaved { files, closing });
+                }
+                none
+            }
+        }
+    }
+
+    fn tabs_of(&self, files: &[FileId]) -> Vec<Tab> {
+        frame::tabs(&self.core).into_iter().filter(|t| files.contains(&t.file)).collect()
+    }
+
+    // Files.
+
+    fn folder(&self) -> &Path {
+        &self.folders[0]
+    }
+
+    fn path(&self, file: FileId) -> Option<PathBuf> {
+        self.core.path(file).map(PathBuf::from)
+    }
+
+    /// Whether the window has only the empty file that it starts with.
+    fn is_blank(&self) -> bool {
+        let files = self.core.files();
+        files.len() == 1 && self.core.path(files[0]).is_none() && !self.core.modified(files[0]) && self.core.areas().len() == 1
+    }
+
+    fn opened(&self, path: &Path) -> Option<FileId> {
+        self.core.files().into_iter().find(|f| self.path(*f).is_some_and(|p| disk::same(&p, path)))
+    }
+
+    fn open(&mut self, path: &Path, split: Option<Side>, at: Option<Pos>) {
+        let path = disk::absolute(path, self.folder());
+        let Some(name) = path.to_str() else {
+            return self.complain(format!("{} can't be opened: its name isn't text in UTF-8", path.display()));
+        };
+        if let Some(open) = self.opened(&path) {
+            let path = self.core.path(open).expect("it was found by its path").to_owned();
+            self.core.open(&path, "", split, at);
+            return;
+        }
+        let (text, stamp) = match disk::read(&path) {
+            Ok(Some((text, stamp))) => (text, Some(stamp)),
+            Ok(None) => (String::new(), None),
+            Err(why) => return self.complain(format!("{name} can't be opened: {why}")),
+        };
+        let file = self.core.open(name, &text, split, at);
+        self.disk.insert(file, OnDisk { stamp, ..OnDisk::default() });
+        self.look_for_copy(file);
+    }
+
+    /// `:e!`
+    fn read_again(&mut self, file: FileId) {
+        let Some(path) = self.path(file) else { return };
+        match disk::read(&path) {
+            Ok(Some((text, stamp))) => {
+                self.core.reload(file, &text);
+                self.is_as_on_disk(file, Some(stamp));
+            }
+            Ok(None) => self.complain(format!("{} isn't there any more", path.display())),
+            Err(why) => self.complain(format!("{} can't be read: {why}", path.display())),
+        }
+    }
+
+    fn is_as_on_disk(&mut self, file: FileId, stamp: Option<Stamp>) {
+        // (What changed the text until now doesn't need a copy.)
+        self.core.take().into_iter().filter(|o| !matches!(o, Out::Edited { file: f, .. } if *f == file)).for_each(|o| {
+            if let Out::Message { error, text } = o {
+                self.message(error, text);
+            }
+        });
+        let disk = self.disk.entry(file).or_default();
+        (disk.stamp, disk.other, disk.changed) = (stamp, None, None);
+        self.store.drop(file);
+    }
+
+    /// Write a file to its own path, or a copy of it to `to`. The path it was written to.
+    fn write(&mut self, file: FileId, to: Option<&str>, force: bool) -> Result<String, String> {
+        let own = self.path(file);
+        let path = match to {
+            Some(to) => disk::absolute(Path::new(to), self.folder()),
+            None => own.clone().ok_or("This file has no name yet (:w name)")?,
+        };
+        let name = path.to_str().ok_or_else(|| format!("{} isn't a name in UTF-8", path.display()))?.to_owned();
+        let to_own = own.as_deref().is_none_or(|own| disk::same(own, &path));
+        if !force {
+            self.may_write(file, &path, own.is_some() && to_own)?;
+        }
+        if own.is_none() && self.opened(&path).is_some() {
+            return Err(format!("{name} is open in another tab"));
+        }
+        // If writing goes wrong halfway, this is what there is.
+        if self.core.modified(file) {
+            self.copy(file);
+        }
+        let stamp = disk::write(&path, &self.core.contents(file)).map_err(|why| format!("{name} wasn't saved: {why}"))?;
+        if !to_own {
+            self.say(format!("Written to {name}"));
+            return Ok(name);
+        }
+        let disk = self.disk.entry(file).or_default();
+        (disk.stamp, disk.other, disk.changed) = (Some(stamp), None, None);
+        self.store.drop(file);
+        self.events.push(Event::Saved(path));
+        // (By the path that the core has: `:w` can name the same file in another way.)
+        Ok(own.and_then(|p| p.to_str().map(str::to_owned)).unwrap_or(name))
+    }
+
+    /// Refuse to write over what the user hasn't seen.
+    fn may_write(&self, file: FileId, path: &Path, own: bool) -> Result<(), String> {
+        let name = path.display();
+        let known = self.disk.get(&file).and_then(|d| d.stamp).filter(|_| own);
+        match known {
+            Some(stamp) => match disk::now(path, stamp) {
+                Now::Changed(..) => Err(format!("{name} was changed on disk since it was read. :w! writes over that, :e! reads it again")),
+                _ => Ok(()),
+            },
+            None if path.exists() => Err(format!("{name} exists already (:w! writes over it)")),
+            None => Ok(()),
+        }
+    }
+
+    /// From a dialog, which asked whether to write over a file.
+    fn save_as(&mut self, path: &Path) {
+        let file = self.file();
+        let path = disk::absolute(path, self.folder());
+        if self.opened(&path).is_some_and(|f| f != file) {
+            return self.complain(format!("{} is open in another tab", path.display()));
+        }
+        let Some(name) = path.to_str() else { return self.complain("The name isn't text in UTF-8") };
+        let before = self.core.path(file).map(str::to_owned);
+        self.core.rename(file, Some(name));
+        self.core.save(file, None, true);
+        self.carry_out();
+        let written = self.disk.get(&file).and_then(|d| d.stamp).is_some_and(|s| matches!(disk::now(&path, s), Now::Same));
+        if !written {
+            self.core.rename(file, before.as_deref());
+        }
+    }
+
+    fn renamed(&mut self, from: &Path, to: &Path) {
+        for file in self.core.files() {
+            let new = self.path(file).and_then(|p| p.strip_prefix(from).ok().map(|rest| if rest.as_os_str().is_empty() { to.to_owned() } else { to.join(rest) }));
+            if let Some(new) = new.as_deref().and_then(Path::to_str) {
+                self.core.rename(file, Some(new));
+            }
+        }
+    }
+
+    /// Take in what others wrote to the open files. Where there are changes here too, only say
+    /// so, once.
+    fn check_files(&mut self) {
+        self.look_at = Instant::now() + LOOK;
+        for file in self.core.files() {
+            let (Some(path), Some(disk)) = (self.path(file), self.disk.get(&file)) else { continue };
+            let (Some(stamp), other) = (disk.stamp, disk.other) else { continue };
+            // (What it was found as is what it is compared with from then on.)
+            match disk::now(&path, other.unwrap_or(stamp)) {
+                Now::Same => {}
+                Now::Touched(new) => {
+                    let disk = self.disk.get_mut(&file).expect("it was there");
+                    if other.is_some() { disk.other = Some(new) } else { disk.stamp = Some(new) }
+                }
+                Now::Changed(new, Ok(text)) if !self.core.modified(file) => {
+                    self.core.reload(file, &text);
+                    self.is_as_on_disk(file, Some(new));
+                }
+                Now::Changed(new, _) => {
+                    self.disk.get_mut(&file).expect("it was there").other = Some(new);
+                    self.complain(format!("{} was changed on disk, and here too. :e! takes what is on disk, :w! writes over it", path.display()));
+                }
+                Now::Gone => {
+                    let disk = self.disk.get_mut(&file).expect("it was there");
+                    (disk.stamp, disk.other) = (None, None);
+                    self.complain(format!("{} isn't on disk any more. :w writes it again", path.display()));
+                }
+            }
+        }
+    }
+
+    // Recovery copies.
+
+    fn copy_all(&mut self) {
+        self.core.files().into_iter().for_each(|f| self.copy(f));
+    }
+
+    /// Copy the unsaved text of `file`; with none any more, drop the copy.
+    fn copy(&mut self, file: FileId) {
+        let changed = self.disk.get_mut(&file).and_then(|d| d.changed.take());
+        if !self.core.modified(file) {
+            return self.store.drop(file);
+        }
+        if changed.is_none() && self.store.has(file) {
+            return;
+        }
+        let stamp = self.disk.get(&file).and_then(|d| d.stamp);
+        let path = self.path(file);
+        if let Err(why) = self.store.keep(file, path.as_deref(), stamp, &self.core.contents(file)) {
+            log::warn!("no recovery copy of {path:?}: {why}");
+        }
+    }
+
+    /// At the start: text that never had a name can only be offered now. The rest waits until
+    /// its file is opened.
+    fn say_what_was_left(&mut self) {
+        let mut names = Vec::new();
+        for found in self.store.found() {
+            match &found.path {
+                Some(path) => names.push(path.display().to_string()),
+                None => {
+                    let file = if self.is_blank() { self.file() } else { self.core.new_file() };
+                    self.offer(file, found, "A file without a name".into(), false);
+                }
+            }
+        }
+        names.sort();
+        names.dedup();
+        if !names.is_empty() {
+            self.say(format!("There is unsaved text from before Eshvi ended. Open the file to restore it:\n{}", names.join("\n")));
+        }
+    }
+
+    fn look_for_copy(&mut self, file: FileId) {
+        let Some(path) = self.path(file) else { return };
+        let Some(found) = self.store.found().into_iter().find(|f| f.path.as_ref().is_some_and(|p| disk::same(p, &path))) else { return };
+        // What is on disk already is nothing to ask about.
+        if found.text().is_ok_and(|text| text == self.core.contents(file)) {
+            self.store.forget(&found);
+            return self.look_for_copy(file);
+        }
+        let changed = match (found.disk, self.disk.get(&file).and_then(|d| d.stamp)) {
+            (Some(then), Some(_)) => matches!(disk::now(&path, then), Now::Changed(..)),
+            (then, now) => then.is_some() != now.is_some(),
+        };
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        self.offer(file, found, name, changed);
+    }
+
+    fn offer(&mut self, file: FileId, found: Found, name: String, changed: bool) {
+        self.events.push(Event::RecoveryFound { file, name, time: found.time, changed });
+        self.disk.entry(file).or_default().found = Some(found);
+    }
+
+    fn recover(&mut self, file: FileId, restore: bool) {
+        let Some(found) = self.disk.get_mut(&file).and_then(|d| d.found.take()) else { return };
+        if restore {
+            match found.text() {
+                Ok(text) => {
+                    self.core.replace(file, &text);
+                    self.carry_out();
+                    // (There is a copy at any time.)
+                    self.copy(file);
+                    if self.core.modified(file) && !self.store.has(file) {
+                        return;
+                    }
+                }
+                Err(why) => return self.complain(format!("The unsaved text can't be read: {why}")),
+            }
+        }
+        self.store.forget(&found);
+        // There can be an older one.
+        if !restore {
+            self.look_for_copy(file);
+        }
+    }
+}

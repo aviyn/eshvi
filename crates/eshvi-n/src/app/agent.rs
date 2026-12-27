@@ -128,19 +128,19 @@ pub(super) fn paint_strip(painter: &egui::Painter, strip: Rect, model: &Strip, c
     // share are cut with "…".
     let buttons = if model.resume { 2.0 } else { 1.0 };
     let tabs_end = chip.as_ref().map_or(maximize.min.x, |c| c.0.min.x) - 4.0 - buttons * (strip.height() + 2.0);
-    let fixed = super::tabs::tab_width(icon_w, 0.0, dot_w);
+    let fixed = ui::tab_strip::tab_width(icon_w, 0.0, dot_w);
     let share = (tabs_end - strip.min.x) / model.tabs.len().max(1) as f32;
     let title_max = (share - fixed).max(font.size * 1.5);
     let time = ctx.input(|i| i.time);
     let mut x = strip.min.x;
-    let look = super::tabs::TabLook { chrome, content_bg, focused, height: strip.height() };
+    let look = ui::tab_strip::TabLook { chrome, content_bg, focused, height: strip.height() };
     for tab in model.tabs {
         let mut color = chrome.text(tab.current && focused);
         if tab.exited {
             color = chrome.dim(color);
         }
-        let title = super::tabs::cut_title(&painter, &tab.title, font, color, title_max);
-        let rect = Rect::from_min_size(Pos2::new(x, strip.min.y), Vec2::new(super::tabs::tab_width(icon_w, title.size().x, dot_w), strip.height()));
+        let title = ui::tab_strip::cut_title(&painter, &tab.title, font, color, title_max);
+        let rect = Rect::from_min_size(Pos2::new(x, strip.min.y), Vec2::new(ui::tab_strip::tab_width(icon_w, title.size().x, dot_w), strip.height()));
         x = rect.max.x;
         // Status in the "×" slot: a pulsing dot while it works, a solid warning one while it
         // waits for the user, an accent one when it went idle unseen.
@@ -154,7 +154,7 @@ pub(super) fn paint_strip(painter: &egui::Painter, strip: Rect, model: &Strip, c
         };
         // Like the editor's file tabs: the current one in the panel's color, joined to it,
         // with an accent on top while focused (`paint_tab`).
-        let hit = super::tabs::paint_tab(&painter, &look, rect, tab.current, title, color, icon_w, hover, dot, &mut |p, icon, color| {
+        let hit = ui::tab_strip::paint_tab(&painter, &look, rect, tab.current, title, color, icon_w, hover, dot, &mut |p, icon, color| {
             // An asterisk, the agent's mark.
             let c = Pos2::new(icon.min.x + icon_w * 0.4, icon.center().y);
             let r = icon_w * 0.32;
@@ -167,7 +167,7 @@ pub(super) fn paint_strip(painter: &egui::Painter, strip: Rect, model: &Strip, c
         });
         if hit.hovered {
             out.buttons.push((hit.slot, AgentButton::CloseTab(tab.id)));
-            super::tabs::show_strip_tooltip(&ctx, rect, if tab.exited { "Exited" } else { tab.state.label() });
+            ui::tab_strip::show_strip_tooltip(&ctx, rect, if tab.exited { "Exited" } else { tab.state.label() });
         }
         out.buttons.push((rect, AgentButton::Tab(tab.id)));
     }
@@ -181,7 +181,7 @@ pub(super) fn paint_strip(painter: &egui::Painter, strip: Rect, model: &Strip, c
         icons.paint_codicon(&painter, "history", resume.center(), style::icon_size(h), chrome.text(on));
         out.buttons.push((resume, AgentButton::Resume));
         if on {
-            super::tabs::show_strip_tooltip(&ctx, resume, "Resume Conversation");
+            ui::tab_strip::show_strip_tooltip(&ctx, resume, "Resume Conversation");
         }
         x = resume.max.x;
     }
@@ -194,7 +194,7 @@ pub(super) fn paint_strip(painter: &egui::Painter, strip: Rect, model: &Strip, c
         icons.paint_codicon(&painter, if model.maximized { "screen-normal" } else { "screen-full" }, maximize.center(), style::icon_size(h), chrome.text(on));
         out.buttons.push((maximize, AgentButton::Maximize));
         if on {
-            super::tabs::show_strip_tooltip(&ctx, maximize, maximize_label(model.maximized));
+            ui::tab_strip::show_strip_tooltip(&ctx, maximize, maximize_label(model.maximized));
         }
     }
     if close.min.x > plus.max.x {

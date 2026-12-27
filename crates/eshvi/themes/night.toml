@@ -1,0 +1,52 @@
+# Night, the theme Eshvi starts with. To make one of your own, put a copy with another name in
+# ~/.config/eshvi/themes and name it in ~/.config/eshvi/config.toml: theme = "mine"
+#
+# A color is "#rrggbb". Instead of one there can be { fg = …, bg = …, bold = true,
+# italic = true, underline = true }. A name that isn't here has the style of its first part:
+# "function.method" that of "function".
+
+[ui]
+background = "#192330"
+foreground = "#cdcecf"
+accent = "#719cd6"
+cursor = { fg = "#192330", bg = "#cdcecf" }
+selection = "#2b3b51"
+"search.match" = { bg = "#3c5372" }
+"search.current" = { fg = "#192330", bg = "#dbc074" }
+"line_number" = "#71839b"
+"line_number.current" = "#dbc074"
+popup = { fg = "#cdcecf", bg = "#212e3f" }
+"popup.selection" = "#3c5372"
+error = "#c94f6d"
+warning = "#dbc074"
+info = "#719cd6"
+hint = "#81b29a"
+
+[syntax]
+attribute = "#dbc074"
+boolean = "#f4a261"
+comment = { fg = "#738091", italic = true }
+constant = "#f4a261"
+constructor = "#dbc074"
+function = "#719cd6"
+"function.builtin" = "#c94f6d"
+"function.macro" = "#c94f6d"
+keyword = "#9d79d6"
+label = "#9d79d6"
+"markup.heading" = { fg = "#719cd6", bold = true }
+"markup.italic" = { fg = "#cdcecf", italic = true }
+"markup.link" = "#63cdcf"
+"markup.raw" = "#81b29a"
+"markup.strong" = { fg = "#cdcecf", bold = true }
+module = "#63cdcf"
+number = "#f4a261"
+operator = "#aeafb0"
+property = "#8cafd2"
+punctuation = "#aeafb0"
+string = "#81b29a"
+"string.escape" = "#f4a261"
+"string.regexp" = "#f4a261"
+"string.special" = "#63cdcf"
+tag = "#719cd6"
+type = "#dbc074"
+"variable.builtin" = "#c94f6d"

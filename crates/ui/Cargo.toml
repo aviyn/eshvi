@@ -9,6 +9,7 @@ publish = false
 # (`crates/eshvi/tests/no_neovim.rs` checks what eshvi is built from).
 [dependencies]
 grid.workspace = true
+lists.workspace = true
 log.workspace = true
 egui.workspace = true
 png.workspace = true
@@ -17,8 +18,40 @@ pulldown-cmark.workspace = true
 fontique.workspace = true
 ttf-parser.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+resvg.workspace = true
+# The explorer: its files, changes to them, and the Trash.
+ignore.workspace = true
+notify.workspace = true
+trash.workspace = true
+# The picker's fuzzy ranking (`picker/rank.rs`).
+nucleo-matcher.workspace = true
+# The picker's grep (`picker/grep.rs`): ripgrep's libraries, in process.
+grep-searcher.workspace = true
+grep-regex.workspace = true
+grep-matcher.workspace = true
+arboard.workspace = true
+# Open and save dialogs.
+rfd.workspace = true
+# (eframe's and rfd's version.)
+raw-window-handle = "0.6"
+
+[target.'cfg(unix)'.dependencies]
+# A rename that fails when the target exists (`renamex_np`, `renameat2`).
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Menu shortcuts.
+muda = "0.21"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSGeometry", "NSString", "NSURL"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "NSApplication", "NSResponder", "NSView", "NSControl", "NSButton", "NSWindow", "NSPasteboard", "NSPasteboardItem"] }
 
 [dev-dependencies]
 # (The tests set colors and text up with Neovim's events.)
 grid = { workspace = true, features = ["nvim"] }
+# (Which it gets from eframe in the apps.)
+egui = { workspace = true, features = ["default_fonts"] }
 egui_kittest.workspace = true
+syntect.workspace = true
+image = { version = "0.25", default-features = false }

@@ -38,7 +38,7 @@ impl Core {
     }
 
     /// The last line that is shown whole when `top` is the first.
-    fn bottom(&self, view: &View, top: usize) -> usize {
+    pub(crate) fn bottom(&self, view: &View, top: usize) -> usize {
         let last = self.get(view.file).map_or(0, |f| f.text.last_line());
         let mut rows = self.rows_of(view, top);
         let mut line = top;
@@ -85,6 +85,50 @@ impl Core {
             top
         };
         self.views.get_mut(&id).expect("it was there").top = top;
+        self.reveal_in_line(id);
+    }
+
+    /// The same within the cursor's line: its row, if the line has more than the split, and its
+    /// column, if lines aren't wrapped.
+    fn reveal_in_line(&mut self, id: ViewId) {
+        let view = &self.views[&id];
+        let Some(file) = self.get(view.file) else { return };
+        let line = file.text.line_of(view.cursor);
+        let (mut skip, mut left) = (0, 0);
+        if !view.look.wrap {
+            let x = self.x_in_line(id);
+            left = view.left.clamp((x + 1).saturating_sub(view.columns), x);
+        } else if line == view.top {
+            let content = file.text.line(line);
+            let room = self.room(view, file);
+            let rows = self.layout.rows(&content, room);
+            if rows > view.rows {
+                let (row, _) = self.layout.x_of(&content, (view.cursor - file.text.start(line)) as u32, room);
+                skip = view.skip.min(rows - view.rows).clamp((row + 1).saturating_sub(view.rows), row);
+            }
+        }
+        let view = self.views.get_mut(&id).expect("it was there");
+        (view.skip, view.left) = (skip, left);
+    }
+
+    /// The column that the cursor of `id` is in, in a line that isn't wrapped.
+    pub(crate) fn x_in_line(&self, id: ViewId) -> u32 {
+        let view = &self.views[&id];
+        let Some(file) = self.get(view.file) else { return 0 };
+        let line = file.text.line_of(view.cursor);
+        self.layout.x_of(&file.text.line(line), (view.cursor - file.text.start(line)) as u32, file.endless()).1 as u32
+    }
+
+    /// How many columns the longest of the lines that show has.
+    pub(crate) fn widest(&self, id: ViewId) -> u32 {
+        let view = &self.views[&id];
+        let Some(file) = self.get(view.file) else { return 0 };
+        let lines = view.top..(view.top + view.rows as usize).min(file.text.lines());
+        let width = |line: usize| {
+            let line = file.text.line(line);
+            self.layout.x_of(&line, line.len() as u32, file.endless()).1 as u32
+        };
+        lines.map(width).max().unwrap_or(0)
     }
 
     fn middle(&self, view: &View, line: usize) -> usize {

@@ -1,4 +1,5 @@
 use super::*;
+pub(crate) use crate::style::testing::system_font;
 use crate::git::{graph, Branch};
 use crate::popup::PopupTheme;
 use crate::side_bar::{self, SideView};
@@ -82,18 +83,6 @@ fn view_with(repo: Option<Repo>) -> ScmView {
     view
 }
 
-/// The system UI font in front of egui's, which has no "⋯" or "⌘": the
-/// sidebar's font, as far as these pictures go.
-pub(crate) fn system_font(ctx: &egui::Context) {
-    use egui::epaint::text::FontPriority;
-    for (file, priority) in [("SFNS.ttf", FontPriority::Highest), ("Apple Symbols.ttf", FontPriority::Lowest)] {
-        let Ok(bytes) = std::fs::read(format!("/System/Library/Fonts/{file}")) else { continue };
-        let family = egui::FontFamily::Proportional;
-        let insert = egui::FontInsert::new(file, egui::FontData::from_owned(bytes), vec![egui::InsertFontFamily { family, priority }]);
-        ctx.add_font(insert);
-    }
-}
-
 struct State {
     view: ScmView,
     chrome: Chrome,
@@ -135,7 +124,7 @@ fn harness(name: &str, width: f32, height: f32, view: ScmView, side: SideView) -
                 let row_h = side_bar::row_height(s.view.font_size);
                 let count = s.view.change_count();
                 let reserved = ScmView::header_reserved(row_h);
-                let (header, _) = side_bar::header(ui, s.side, count, reserved, row_h, row_h * 1.2, &font, &colors, &[], &mut crate::icons::IconTextures::default());
+                let (header, _) = side_bar::header(ui, s.side, Some(count), reserved, row_h, row_h * 1.2, &font, &colors, &[], &mut crate::icons::IconTextures::default());
                 if s.side == SideView::Explorer {
                     return;
                 }

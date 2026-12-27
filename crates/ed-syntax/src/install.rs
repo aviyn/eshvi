@@ -75,6 +75,46 @@ impl Languages {
         });
     }
 
+    /// Install the listed version of `names`, or of every installed language, where there is
+    /// another one. It takes as long as `want`.
+    pub fn update(&self, names: &[String], report: Report) {
+        let all: Vec<String> = self.list.iter().filter(|l| self.saved.join(&l.name).is_dir()).map(|l| l.name.clone()).collect();
+        for name in if names.is_empty() { &all } else { names } {
+            let lang = name.to_ascii_lowercase();
+            let Some(listed) = self.list.iter().find(|l| l.is(&lang)) else {
+                self.want(std::slice::from_ref(name), false, report);
+                continue;
+            };
+            let folder = self.saved.join(&listed.name);
+            let version = std::fs::read_to_string(folder.join("version")).unwrap_or_default();
+            let done = if version.trim() == listed.version { self.ready(listed, true, &|s| report(name, s)) } else { self.replace(listed, &folder, &|s| report(name, s)) };
+            report(name, done.err().unwrap_or(State::Ready));
+        }
+    }
+
+    fn replace(&self, listed: &Listed, folder: &Path, report: &dyn Fn(State)) -> Result<(), State> {
+        let _making = listed.making.lock().unwrap_or_else(PoisonError::into_inner);
+        let grammar = self.install(listed, folder, report).and_then(|()| load(folder, listed)).map_err(|e| State::Failed { why: format!("{e:#}"), before: false })?;
+        let _ = std::fs::remove_file(self.saved.join(format!("{}.failed", listed.name)));
+        self.keep(&listed.name, std::sync::Arc::new(self.with_own_query(&listed.name, grammar, &|why| report(State::OwnQuery { why }))));
+        Ok(())
+    }
+
+    /// Remove an installed language. (One that `init.lua` lists is installed again at the next
+    /// start.) The error is why it can't be.
+    pub fn uninstall(&self, name: &str) -> Result<(), String> {
+        let lang = name.to_ascii_lowercase();
+        if builtin::find(&lang).is_some() {
+            return Err(format!("{name} is part of Eshvi"));
+        }
+        let folder = self.list.iter().find(|l| l.is(&lang)).map(|l| (l, self.saved.join(&l.name)));
+        let Some((listed, folder)) = folder.filter(|(_, f)| f.is_dir()) else { return Err(format!("{name} isn't installed")) };
+        let _making = listed.making.lock().unwrap_or_else(PoisonError::into_inner);
+        // (What is loaded stays so until nobody uses it.)
+        self.loaded.write().unwrap_or_else(PoisonError::into_inner).remove(&listed.name);
+        std::fs::remove_dir_all(&folder).map_err(|e| format!("{} can't be removed: {e}", folder.display()))
+    }
+
     /// Load one, installed first if need be. The error is the state to report.
     fn ready(&self, listed: &Listed, again: bool, report: &dyn Fn(State)) -> Result<(), State> {
         let name = &listed.name;

@@ -2,30 +2,24 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 // (Shared with eshvi. Here, so they are `crate::fonts` and so on in the modules below.)
-use ui::{cmdline, fonts, markdown, messages, popup, popupmenu, renderer, scrollbar, style, tty};
+use ui::{
+    bookmarks, cmdline, decorations, explorer_view, file_clipboard, file_dialog, folders, fonts, icons, input, markdown, messages, picker, popup, popupmenu,
+    renderer, scrollbar, side_bar, state_file, style, trash_can, tree_view, tty,
+};
 
 mod agent_edits;
 mod agent_status;
 mod app;
-mod bookmarks;
 mod changes;
 mod changes_popup;
 mod config;
 mod debug;
-mod decorations;
 mod diff_view;
 mod doc_access;
-mod explorer;
-mod explorer_view;
-mod file_clipboard;
-mod file_dialog;
 mod focus;
-mod folders;
 mod git;
 mod host;
 mod html;
-mod icons;
-mod input;
 mod join;
 mod last_windows;
 mod launch_args;
@@ -37,19 +31,14 @@ mod mermaid;
 mod menu;
 mod old_folders;
 mod open_windows;
-mod picker;
 mod preview;
 mod problems;
 mod quit_confirm;
 mod scm_view;
-mod side_bar;
-mod state_file;
 #[cfg(test)]
 mod style_check;
 mod syntect_colors;
 mod terminal_view;
-mod trash_can;
-mod tree_view;
 mod web_images;
 
 fn usage() -> ! {

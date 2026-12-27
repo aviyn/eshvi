@@ -426,7 +426,7 @@ pub(super) fn paint_strip(
     // and warning counts, as the status bar shows them) and the Git output.
     let h = strip.height();
     let counts_font = style::scaled(font, style::SMALL);
-    let counts_w = super::status::problem_counts_width(&painter, &counts_font, (model.badge.0 as u32, model.badge.1 as u32));
+    let counts_w = ui::status_bar::problem_counts_width(&painter, &counts_font, (model.badge.0 as u32, model.badge.1 as u32));
     let problems_w = counts_w + 2.0 * style::GAP;
     let git_w = (h * 1.1).round();
     let close = Rect::from_min_max(Pos2::new(strip.max.x - 6.0 - h, strip.min.y), Pos2::new(strip.max.x - 6.0, strip.max.y));
@@ -459,11 +459,11 @@ pub(super) fn paint_strip(
     let plus = if plus.min.x > tabs_end + 2.0 { Rect::from_min_size(Pos2::new(tabs_end + 2.0, strip.min.y), plus.size()) } else { plus };
     let tabs_room = Rect::from_x_y_ranges(strip.min.x..=tabs_end.max(strip.min.x), strip.y_range());
     let tab_painter = painter.with_clip_rect(painter.clip_rect().intersect(tabs_room));
-    let look = super::tabs::TabLook { chrome, content_bg: model.content_bg, focused, height: strip.height() };
+    let look = ui::tab_strip::TabLook { chrome, content_bg: model.content_bg, focused, height: strip.height() };
     let hover = painter.ctx().input(|i| i.pointer.hover_pos()).filter(|p| tabs_room.contains(*p));
     for ((id, current, color, galley), rect) in galleys.into_iter().zip(tabs) {
         // The shared tab (`paint_tab`) with a prompt glyph "›_" for its icon; "×" while hovered closes it.
-        let hit = super::tabs::paint_tab(&tab_painter, &look, rect, current, galley, color, glyph_w, hover, None, &mut |p, icon, color| {
+        let hit = ui::tab_strip::paint_tab(&tab_painter, &look, rect, current, galley, color, glyph_w, hover, None, &mut |p, icon, color| {
             let c = Pos2::new(icon.min.x + glyph_w * 0.3, icon.center().y);
             let s = glyph_w * 0.22;
             let glyph_color = if current { mix(mode_color("terminal"), fg, style::TINT) } else { color };
@@ -499,12 +499,12 @@ pub(super) fn paint_strip(
         let color = chrome.text(on || hovered);
         if rect == problems_button {
             let at = Pos2::new(rect.min.x + style::GAP, rect.center().y);
-            super::status::paint_problem_counts(&painter, icons, at, color, &counts_font, (model.badge.0 as u32, model.badge.1 as u32), [model.colors[0], model.colors[1]]);
+            ui::status_bar::paint_problem_counts(&painter, icons, at, color, &counts_font, (model.badge.0 as u32, model.badge.1 as u32), [model.colors[0], model.colors[1]]);
         } else {
             style::paint_icon(&painter, style::Icon::Branch, rect.center(), style::icon_size(h), color);
         }
         if hovered {
-            super::tabs::show_strip_tooltip(painter.ctx(), rect, tip);
+            ui::tab_strip::show_strip_tooltip(painter.ctx(), rect, tip);
         }
     }
     hits.problems = Some(problems_button);
@@ -531,7 +531,7 @@ pub(super) fn paint_strip(
         hits.scope = Some(toggle);
         if toggle_hovered {
             let tip = if model.file_scope { "Showing the current file's problems" } else { "Show only the current file's problems" };
-            super::tabs::show_strip_tooltip(painter.ctx(), toggle, tip);
+            ui::tab_strip::show_strip_tooltip(painter.ctx(), toggle, tip);
         }
         // Severity toggles: the severity's icon (VS Code's) and count, in its
         // color; dimmed while hidden.
