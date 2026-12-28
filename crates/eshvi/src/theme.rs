@@ -215,6 +215,11 @@ impl Theme {
         find(&self.ui, "fold").unwrap_or(Style { fg: self.ui("line_number").fg, bg: self.ui("selection").bg, ..Style::default() })
     }
 
+    /// What a language server says between the words.
+    pub fn inlay_hint(&self) -> Style {
+        find(&self.ui, "inlay_hint").unwrap_or(Style { fg: self.ui("line_number").fg, ..Style::default() })
+    }
+
     /// The line at the edge of a block.
     pub fn guide(&self) -> Style {
         Style { fg: find(&self.ui, "guide").unwrap_or_else(|| self.ui("line_number")).fg, ..Style::default() }

@@ -117,7 +117,7 @@ pub fn fit(left: &[Want], right: &[Want], width: f32) -> Vec<Placed> {
 
 /// What the bar shows.
 pub struct Bar {
-    pub mode: &'static str,
+    pub mode: std::borrow::Cow<'static, str>,
     /// The pill's color; `None`: the mode in plain text.
     pub mode_color: Option<Color32>,
     pub branch: Option<String>,
@@ -249,7 +249,7 @@ pub fn paint(p: &Painter, rect: Rect, bar: &Bar, pal: &Palette, font: &FontId, i
     let min_text = font.size * MIN_CHARS;
 
     let mode_text_color = if bar.mode_color.is_some() { Color32::WHITE } else { pal.fg };
-    let mode = text(bar.mode, mode_text_color);
+    let mode = text(&bar.mode, mode_text_color);
     // (Items that can't be cut have `min` = `width`.)
     let whole = |slot, width| Want { slot, width, min: width };
     let mut left = vec![whole(Slot::Mode, mode.size().x + 2.0 * PILL_PAD)];
@@ -482,7 +482,7 @@ mod tests {
 
     fn sample() -> Bar {
         Bar {
-            mode: "NORMAL",
+            mode: "NORMAL".into(),
             mode_color: Some(mode_color("normal")),
             branch: Some("feature/status-bar".into()),
             file: file_label("renderer.rs", true, false),

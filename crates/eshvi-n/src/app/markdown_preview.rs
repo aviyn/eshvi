@@ -50,50 +50,35 @@ impl VimApp {
         theme.fg = fg;
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).layer_id(painter.layer_id()));
         child.set_clip_rect(rect.intersect(painter.clip_rect()));
-        crate::lsp_popups::style_popup_ui(&mut child, &theme);
-        // Prose in the UI font, headings bold and up to 1.6 times its size
-        // (egui_commonmark sizes them between Body and Heading), bold text
-        // further from the background than the rest (`emphasis`).
         // `[preview] font_size` (that of the editor font by default) follows
         // zoom as the rest of the UI does.
         let zoom = self.grid_fonts.size / self.base_font.size;
         let size = self.config.preview.font_size.map_or(self.grid_fonts.size, |base| (base * zoom).clamp(6.0, 72.0));
-        let (mut body, mut heading) = (self.grid_fonts.sidebar_font_id(false), self.grid_fonts.sidebar_font_id(true));
-        (body.size, heading.size) = (size, size * 1.6);
+        let fonts = if size == self.grid_fonts.size { self.grid_fonts.clone() } else { self.grid_fonts.with_size(size) };
+        preview::style_page(&mut child, &theme, &fonts, crate::decorations::DecoColors::from_editor(&self.editor).warning);
         let style = child.style_mut();
-        style.text_styles.insert(egui::TextStyle::Body, body);
-        style.text_styles.insert(egui::TextStyle::Heading, heading);
-        // (Code nested in a list or quote is egui_commonmark's: Monospace.)
-        style.text_styles.insert(egui::TextStyle::Monospace, egui::FontId::monospace(size));
-        style.visuals.override_text_color = None;
-        // The color of a formula that isn't TeX (`math::show`).
-        style.visuals.warn_fg_color = crate::decorations::DecoColors::from_editor(&self.editor).warning;
-        style.visuals.widgets.noninteractive.fg_stroke.color = fg;
-        style.visuals.widgets.inactive.fg_stroke.color = fg;
-        style.visuals.widgets.active.fg_stroke.color = crate::popup::emphasis(fg, bg, 0.35);
         // While Neovim has the mouse (a separator dragged: its reach is a few
         // pixels into the preview, and the drag crosses it), no text is
         // selected under it.
         if self.drag.is_some() {
             style.interaction.selectable_labels = false;
         }
-        let syntax = self.lsp.syntax();
+        let syntax = self.lsp.syntax().map(|t| t as std::sync::Arc<dyn ui::code::CodeColors>);
         // (egui scrolls what is under the pointer, whatever is drawn over it.)
         let covered = ui.ctx().input(|i| i.pointer.latest_pos()).is_some_and(|p| rect.contains(p) && self.top_window_at(p).is_some_and(|top| top != w.win));
         let scrolls = !covered;
-        let fonts = if size == self.grid_fonts.size { self.grid_fonts.clone() } else { self.grid_fonts.with_size(size) };
         let chrome = crate::style::Chrome::from_editor(&self.editor);
         let first_shape = ui.ctx().graphics(|g| g.get(painter.layer_id()).map_or(0, |l| l.all_entries().len()));
         self.preview.show(&mut child, w.win, syntax.as_ref(), &fonts, fg, scrolls, &chrome, &mut self.icons);
         // The search, marked where its matches are in the page.
         if let Some(search) = self.preview.win(w.win).and_then(|p| p.search.clone()) {
-            use crate::preview::{CurrentMark, MarkColors};
+            use preview::{CurrentMark, MarkColors};
             let colors = MarkColors { bg: search.bg.map_or(crate::popup::mix(bg, egui::Color32::YELLOW, 0.5), rgb), fg: search.fg.map(rgb) };
             // The one under the cursor: CurSearch's colors (`n` goes to it).
             let cur = MarkColors { bg: search.cur_bg.map_or(crate::popup::mix(bg, egui::Color32::from_rgb(0xff, 0x8c, 0x00), 0.8), rgb), fg: search.cur_fg.map(rgb) };
             let current = self.preview.current_match(w.win);
             let current = current.as_ref().map(|(shapes, nth, text)| CurrentMark { shapes: shapes.clone(), nth: *nth, text, colors: cur });
-            let marks = crate::preview::search_marks(ui.ctx(), painter.layer_id(), first_shape, &search.texts, colors, current);
+            let marks = preview::search_marks(ui.ctx(), painter.layer_id(), first_shape, &search.texts, colors, current);
             painter.with_clip_rect(rect.intersect(painter.clip_rect())).extend(marks);
         }
         self.follow_preview_scroll(ui.ctx());
@@ -118,26 +103,10 @@ impl VimApp {
         self.open_doc_links(ctx, std::path::Path::new("/"), true);
     }
 
-    /// Takes the clicked links `doc_access::link` says the editor handles (files, anchors,
-    /// missing files) out of egui's output, relative to `dir`, and with `refuse` the
-    /// refused ones too; web and mail links stay for the OS.
+    /// Open the clicked links to files, relative to `dir`, and say what isn't opened (`take_links`).
     fn open_doc_links(&mut self, ctx: &egui::Context, dir: &std::path::Path, refuse: bool) {
-        use crate::doc_access::{link, LinkTarget};
-        let mut taken = Vec::new();
-        ctx.output_mut(|o| {
-            o.commands.retain(|c| match c {
-                egui::OutputCommand::OpenUrl(open) => match link(&open.url, dir) {
-                    LinkTarget::Web(_) | LinkTarget::Mail(_) => true,
-                    LinkTarget::Refused(_) if !refuse => true,
-                    target => {
-                        taken.push((open.url.clone(), target));
-                        false
-                    }
-                },
-                _ => true,
-            })
-        });
-        for (url, target) in taken {
+        use preview::doc_access::LinkTarget;
+        for (url, target) in preview::take_links(ctx, dir, refuse) {
             match target {
                 LinkTarget::File(path, _) => self.bridge.send(UiCommand::OpenFile { path, split: false }),
                 LinkTarget::Missing(name) => self.editor.push_message("emsg", &format!("File not found: {name}")),

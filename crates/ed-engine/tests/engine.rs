@@ -280,6 +280,82 @@ fn a_frame_has_what_is_on_the_screen() {
 }
 
 #[test]
+fn what_is_selected_is_said_to_who_wants_to_know() {
+    let folder = Folder::new();
+    let path = folder.file("a.txt", "one\na\u{e9}\u{1f600}bc\nthree\n");
+    let mut app = App::new(&folder);
+    app.open(&path);
+    let said = |a: &App| a.news.iter().rev().find_map(|e| if let Event::Selected(s) = e { Some((s.start, s.end, s.text.clone())) } else { None });
+    app.keys("j");
+    assert_eq!(said(&app), None);
+    app.send(Command::FollowSelection(true));
+    app.until("it is said", |a| said(a) == Some(((1, 0), (1, 0), None)));
+    // (Counted in UTF-16.)
+    app.keys("fbvl");
+    app.until("it is selected", |a| said(a) == Some(((1, 4), (1, 6), Some("bc".into()))));
+    app.keys("<Esc>0<C-v>jl");
+    app.until("a block is", |a| said(a) == Some(((1, 0), (2, 2), Some("a\u{e9}\nth".into()))));
+    app.send(Command::FollowSelection(false));
+    app.news.clear();
+    app.keys("<Esc>gg");
+    assert_eq!(said(&app), None);
+}
+
+#[test]
+fn what_was_open_opens_again_as_it_was() {
+    let folder = Folder::new();
+    let a = folder.file("a.rs", &format!("fn a() {{\n    1\n}}\n{}", "// more\n".repeat(200)));
+    let (b, c) = (folder.file("b.txt", "one\ntwo\nthree\n"), folder.file("c.txt", "c\n"));
+    let said = |a: &App| a.news.iter().rev().find_map(|e| if let Event::Arranged(now) = e { Some(now.clone()) } else { None });
+    let mut app = App::new(&folder);
+    app.send(Command::FollowArrangement);
+    app.open(&b);
+    app.keys("jl");
+    app.open(&c);
+    app.open(&a);
+    app.until("it can be folded", |a| a.view().lines.iter().any(|l| l.fold.is_some()));
+    app.keys("zc:vs<CR>");
+    app.open(&b);
+    app.keys("<C-w>s");
+    app.send(Command::Do(Do::New));
+    app.keys("<C-w>l100G");
+    app.until("it is said", |a| said(a).is_some_and(|now| now.files.len() == 3 && now.files[0].cursor == Pos::new(1, 1)));
+    let kept = said(&app).unwrap();
+    let paths: Vec<_> = kept.files.iter().map(|f| f.path.clone()).collect();
+    assert_eq!(paths, [b.clone(), c.clone(), a.clone()]);
+
+    let mut again = App::new(&folder);
+    again.send(Command::FollowArrangement);
+    again.send(Command::Arrange(kept.clone()));
+    let now = said(&again).unwrap();
+    // (The file without a name isn't there.)
+    let views = |splits: &Option<Split>| {
+        let mut views = Vec::new();
+        let mut left = vec![splits.clone().unwrap()];
+        while let Some(split) = left.pop() {
+            match split {
+                Split::View(view) => views.push((view.file, view.cursor, view.closed.len(), view.active)),
+                Split::Group { parts, .. } => left.extend(parts.into_iter().rev().map(|(_, part)| part)),
+            }
+        }
+        views
+    };
+    assert_eq!(views(&now.splits).len(), 2);
+    assert_eq!(views(&now.splits), views(&kept.splits).into_iter().filter(|v| v.0.is_some()).collect::<Vec<_>>());
+    assert_eq!((now.files, again.tabs.len()), (kept.files.clone(), 3));
+    // Not over what is open, and without what is gone.
+    again.send(Command::Arrange(Arrangement { files: vec![OpenFile { path: folder.file("d", "d"), cursor: Pos::default() }], splits: None }));
+    assert_eq!(again.tabs.len(), 3);
+    std::fs::remove_file(&a).unwrap();
+    std::fs::write(&b, "o").unwrap();
+    let mut third = App::new(&folder);
+    third.send(Command::Arrange(kept));
+    let frame = third.frame.as_ref().unwrap();
+    assert_eq!((third.tabs.len(), frame.views.len(), third.text()), (2, 1, "o".into()));
+    assert!(third.tabs[0].path == Some(b) && third.tabs[1].path == Some(c));
+}
+
+#[test]
 fn text_is_colored_as_it_is_typed() {
     let folder = Folder::new();
     folder.file("a.rs", &format!("fn main() {{}}\n{}", "// more\n".repeat(200)));
@@ -453,4 +529,29 @@ fn changes_are_staged_and_undone_one_by_one() {
     app.keys("]c");
     app.settle();
     assert_eq!(line(&app), 0);
+}
+
+#[test]
+fn the_headings_of_markdown_and_its_text() {
+    let folder = Folder::new();
+    let path = folder.file("a.md", "# One\ntext\n## Two\n");
+    let mut app = App::new(&folder);
+    app.open(&path);
+    let names = |a: &App| a.names.iter().filter_map(|n| n.list.as_ref().ok()).flat_map(|l| l.iter().map(|s| (s.name.clone(), s.kind, s.start.line))).collect::<Vec<_>>();
+    app.until("the headings", |a| names(a) == [("One".into(), "H1", 0), ("Two".into(), "H2", 2)]);
+    let file = app.view().file;
+    let texts = |a: &App| a.news.iter().filter_map(|e| if let Event::Text { file: f, text } = e { Some((*f, text.clone())) } else { None }).collect::<Vec<_>>();
+    app.keys("x");
+    assert_eq!(texts(&app), []);
+    app.send(Command::FollowTexts(vec![file]));
+    assert_eq!(texts(&app), [(file, " One\ntext\n## Two".into())]);
+    app.keys("ggdd");
+    app.until("the new text", |a| texts(a).last().is_some_and(|(_, t)| t == "text\n## Two"));
+    app.until("and names", |a| names(a) == [("Two".into(), "H2", 1)]);
+    app.send(Command::FollowTexts(Vec::new()));
+    let count = texts(&app).len();
+    app.keys("dd");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    app.keys("j");
+    assert_eq!(texts(&app).len(), count);
 }

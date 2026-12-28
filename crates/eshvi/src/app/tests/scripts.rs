@@ -97,8 +97,11 @@ fn a_plugin_that_is_written_here_works_at_once() {
     // Left out in init.lua, by another program; so it is only read when that is asked for.
     home.write(".config/eshvi/init.lua", "treesitter.auto_install = false\nplugin.disable('mine')\nplugin.disable('sort')");
     home.write(".config/eshvi/config.toml", "theme = \"day\"");
+    assert_eq!(w.h.ctx.theme(), egui::Theme::Dark);
     w.command("ConfigReload");
-    w.until("the theme is another", |w| w.config.theme == "day");
+    w.until("the theme is another, for egui too", |w| w.config.theme == "day" && w.egui_theme.is_some());
+    w.h.run();
+    assert_eq!(w.h.ctx.theme(), egui::Theme::Light);
     for name in ["Mine", "SortLines"] {
         w.command(name);
         assert_eq!(w.message(), format!("There is no command :{name}"));

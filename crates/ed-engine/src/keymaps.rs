@@ -3,13 +3,14 @@
 use ed_proto::{keys, Key, Keymap, Mode};
 
 /// Those that are there unless `init.lua` has others for the same keys.
-const OWN: [(&str, &str, &str); 12] = [
+const OWN: [(&str, &str, &str); 13] = [
     ("n", "<Space>ss", ":PickSymbols"),
     ("n", "<Space>sS", ":PickProjectSymbols"),
     ("n", "<Space>sd", ":PickProblems"),
     ("n", "<Space>sg", ":PickGrep"),
     ("nv", "<Space>sw", ":PickGrepWord"),
     ("n", "<Space>sB", ":PickGrepOpen"),
+    ("nv", "<Space>ca", ":CodeActions"),
     ("n", "<Space>hs", ":StageChange"),
     ("n", "<Space>hr", ":UndoChange"),
     // (As between the panels.)

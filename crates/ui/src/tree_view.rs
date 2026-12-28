@@ -568,7 +568,6 @@ impl TreeView {
     }
 
     /// Ids of the rows shown, top to bottom.
-    #[cfg(test)]
     pub fn visible_ids(&self) -> Vec<String> {
         self.rows().iter().filter_map(|r| r.node.map(|n| n.id.clone())).collect()
     }
@@ -827,9 +826,11 @@ impl TreeView {
         }
         self.fit_selection();
         if let (Some(message), true) = (&self.message, self.roots.is_empty()) {
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), look.row_h), Sense::hover());
-            let at = Pos2::new(rect.min.x + MARGIN, rect.center().y);
-            ui.painter().text(at, Align2::LEFT_CENTER, message, small.clone(), colors.dim);
+            let width = ui.available_width();
+            let text = ui.painter().layout(message.clone(), small.clone(), colors.dim, (width - 2.0 * MARGIN).max(1.0));
+            let height = (text.size().y + look.row_h - small.size * 1.2).max(look.row_h);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+            ui.painter().galley(Pos2::new(rect.min.x + MARGIN, rect.center().y - text.size().y / 2.0), text, colors.dim);
         } else {
             let rows = self.rows();
             if rows.is_empty() && self.query().is_some() {
@@ -877,7 +878,12 @@ impl TreeView {
                         let color = node.fg.map_or(colors.fg, |c| Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8));
                         let color = crate::popup::with_contrast(color, surface, colors.fg, crate::popup::MIN_CONTRAST);
                         let at = Pos2::new(left + badge_w / 2.0, cy);
-                        ui.painter().text(at, Align2::CENTER_CENTER, &node.icon, look.font.clone(), color);
+                        if node.icon.len() > 1 && node.icon.is_ascii() {
+                            let badge = Rect::from_center_size(at, Vec2::new(badge_w, badge_h));
+                            crate::popupmenu::paint_badge_on(ui.painter(), surface, badge, &node.icon, color, &small);
+                        } else {
+                            ui.painter().text(at, Align2::CENTER_CENTER, &node.icon, look.font.clone(), color);
+                        }
                         left += badge_w + style::GAP;
                     } else if let Some((label, color)) = (!node.kind.is_empty()).then(|| crate::picker::symbol_badge(&node.kind)) {
                         let badge = Rect::from_center_size(Pos2::new(left + badge_w / 2.0, cy), Vec2::new(badge_w, badge_h));

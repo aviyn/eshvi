@@ -2,7 +2,7 @@
 
 use crate::Edit;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Fold {
     /// The line that stays, and the last one that is hidden under it.
     pub first: u32,

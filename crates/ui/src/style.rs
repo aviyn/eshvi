@@ -247,6 +247,17 @@ pub fn paint_halves(p: &Painter, c: Pos2, s: f32, color: Color32) {
     p.vline(b.center().x, b.y_range(), stroke);
 }
 
+/// An eye, about `s` points tall, centered at `c`: how a file looks (a preview).
+pub fn paint_eye(p: &Painter, c: Pos2, s: f32, color: Color32) {
+    let stroke = Stroke::new(STROKE, color);
+    let (w, h) = (s * 0.62, s * 0.42);
+    for lid in [-1.0, 1.0] {
+        let points = [c + Vec2::new(-w, 0.0), c + Vec2::new(0.0, lid * h * 1.6), c + Vec2::new(w, 0.0)];
+        p.add(egui::epaint::QuadraticBezierShape::from_points_stroke(points, false, Color32::TRANSPARENT, stroke));
+    }
+    p.circle_stroke(c, s * 0.18, stroke);
+}
+
 /// A page with its corner folded, `s` points tall, centered at `c`: the
 /// current file (the Problems toggle, "open file").
 pub fn paint_page(p: &Painter, c: Pos2, s: f32, color: Color32) {
@@ -576,6 +587,17 @@ pub fn dialog_button(ui: &mut egui::Ui, theme: &PopupTheme, text: &str, primary:
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp
+}
+
+/// Which of egui's two sets of colors goes with a background: what the theme doesn't set (check
+/// boxes, Markdown's code) is taken from there.
+pub fn egui_theme(bg: u32) -> egui::Theme {
+    let luma = 0.299 * ((bg >> 16) & 0xff) as f32 + 0.587 * ((bg >> 8) & 0xff) as f32 + 0.114 * (bg & 0xff) as f32;
+    if luma < 128.0 {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    }
 }
 
 /// egui's own widgets (the right-click and explorer menus, the menu bar's

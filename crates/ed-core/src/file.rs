@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use ed_proto::{Edit, FileId, Fold, Pos, Room};
+use ed_proto::{Edit, FileId, Fold, Hint, Line, Pos, Room};
 
 use crate::folds::{self, Closed};
 use crate::marks::moved;
@@ -49,6 +49,8 @@ pub struct File {
     pub closed: Closed,
     /// What can be folded, as its grammar has it.
     pub folds: Option<Vec<Fold>>,
+    /// What is shown between its characters, in the order of the text.
+    pub hints: Vec<Hint>,
     pub indent: Indent,
     /// The state being written, until the engine says how that went.
     pub writing: Option<u64>,
@@ -72,6 +74,7 @@ impl File {
             cursor: Pos::default(),
             closed: Closed::default(),
             folds: None,
+            hints: Vec::new(),
             indent,
             writing: None,
         }
@@ -80,6 +83,17 @@ impl File {
     /// Room for a whole line in one row.
     pub fn endless(&self) -> Room {
         Room { width: f32::MAX, tab: self.indent.tabstop, wrap: false }
+    }
+
+    /// The hints in a line.
+    pub fn hints_on(&self, line: usize) -> &[Hint] {
+        let until = |line: usize| self.hints.partition_point(|h| (h.at.line as usize) < line);
+        &self.hints[until(line)..until(line + 1)]
+    }
+
+    /// The line `number`, whose text is `text`, as it is shown.
+    pub fn line<'a>(&'a self, text: &'a str, number: usize) -> Line<'a> {
+        Line { text, hints: self.hints_on(number) }
     }
 
     /// What goes to disk.
@@ -163,7 +177,29 @@ impl File {
         if let Some(known) = &mut self.folds {
             *known = folds::moved(known, edit);
         }
+        if !self.hints.is_empty() {
+            self.keep_hints(edit);
+        }
         lost
+    }
+
+    /// Move the hints along with `edit`. Those of what it deleted are gone.
+    fn keep_hints(&mut self, edit: &Edit) {
+        let (start, old, new) = (edit.start, edit.old_end, edit.new_end);
+        self.hints.retain_mut(|h| {
+            // (What is typed at its place goes on the other side of what it is about.)
+            let stays = h.at < start || (h.at == start && (h.of_next || old > start));
+            if stays {
+                return true;
+            }
+            if h.at < old {
+                return false;
+            }
+            let byte = if h.at.line == old.line { h.at.byte - old.byte + new.byte } else { h.at.byte };
+            h.at = Pos::new(h.at.line - old.line + new.line, byte);
+            true
+        });
+        self.hints.sort_by_key(|h| h.at);
     }
 
     /// Undo or redo one step: what changed, and where the cursor goes. `None` when there is
@@ -222,6 +258,25 @@ mod tests {
 
     fn file(contents: &str) -> File {
         File::new(FileId(1), None, contents, Indent::default())
+    }
+
+    #[test]
+    fn hints_stay_with_what_they_are_about() {
+        let mut f = file("let x = f(1);\n");
+        let hint = |byte, text: &str, of_next| Hint { at: Pos::new(0, byte), text: text.into(), of_next };
+        f.hints = vec![hint(5, ": i32", false), hint(10, "a: ", true)];
+        let is = |f: &File| f.hints.iter().map(|h| (h.at.line, h.at.byte)).collect::<Vec<_>>();
+        f.change(5..5, "y", Pos::default());
+        assert_eq!(is(&f), [(0, 6), (0, 11)]);
+        f.change(11..11, "2", Pos::default());
+        assert_eq!(is(&f), [(0, 6), (0, 11)]);
+        f.change(0..0, "\n  ", Pos::default());
+        assert_eq!((is(&f), f.hints_on(0).len(), f.hints_on(1).len()), (vec![(1, 8), (1, 13)], 0, 2));
+        // What it was about is gone.
+        f.change(7..10, "", Pos::default());
+        assert_eq!(is(&f), [(1, 10)]);
+        f.undo(false).unwrap();
+        assert_eq!(is(&f), [(0, 10)]);
     }
 
     #[test]

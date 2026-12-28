@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::{Pos, ViewId};
+use crate::{FileId, Pos, ViewId};
 
 /// `lsp.server("rust_analyzer", { cmd = { "rust-analyzer" }, filetypes = { "rust" }, … })`
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -15,10 +15,24 @@ pub struct Server {
     pub filetypes: Vec<String>,
     /// Files or folders that are in a project's folder, the one to look for first first.
     pub root_markers: Vec<String>,
+    /// It isn't started for a file whose folders have none of those.
+    pub needs_root: bool,
     /// In JSON; empty: none.
     pub settings: String,
     pub init_options: String,
     pub env: Vec<(String, String)>,
+}
+
+/// One that runs, for a project.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Running {
+    /// What it calls itself, or else its name in the settings.
+    pub name: String,
+    pub root: PathBuf,
+    /// What it can be asked with `workspace/executeCommand`.
+    pub commands: Vec<String>,
+    /// It counts places in a line in bytes, not in UTF-16.
+    pub utf8: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -157,4 +171,46 @@ pub struct Progress {
     pub server: String,
     pub task: String,
     pub percent: Option<u32>,
+}
+
+/// Something that a server can do about the cursor's place, or about what is selected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Offer {
+    pub title: String,
+    /// "Quick Fix", "Extract"… Empty if it isn't known.
+    pub kind: &'static str,
+}
+
+/// Something that a server says between the words of a text, such as a type that isn't written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hint {
+    pub at: Pos,
+    /// With the spaces around it.
+    pub text: Arc<str>,
+    /// It is about what is after it, such as an argument's name, not about what is before it.
+    pub of_next: bool,
+}
+
+/// A name that a file defines.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Symbol {
+    pub name: String,
+    pub detail: String,
+    /// As servers call it (`Function`); that of a heading in Markdown is `H1` to `H6`.
+    pub kind: &'static str,
+    /// All of it, with its body.
+    pub start: Pos,
+    pub end: Pos,
+    /// Its name.
+    pub at: Pos,
+    /// How many others it is in.
+    pub depth: usize,
+}
+
+/// What the active file defines.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Names {
+    pub file: FileId,
+    /// In the order of the text, each before those that are in it, or why nobody knows them.
+    pub list: Result<Arc<[Symbol]>, String>,
 }

@@ -53,6 +53,7 @@ pub struct Server {
     pub cmd: Vec<String>,
     pub filetypes: Vec<String>,
     pub root_markers: Vec<String>,
+    pub needs_root: bool,
     pub settings: Option<Json>,
     pub init_options: Option<Json>,
     pub env: Vec<(String, String)>,
@@ -254,13 +255,14 @@ fn server(name: &Value, says: &Value) -> Result<Server, String> {
             "cmd" => new.cmd = strings(&value).ok_or("cmd is a list of the program and its arguments, such as { \"clangd\", \"--log=error\" }")?,
             "filetypes" => new.filetypes = strings(&value).ok_or("filetypes is a list of languages, such as { \"c\", \"cpp\" }")?,
             "root_markers" => new.root_markers = strings(&value).ok_or("root_markers is a list of files that a project's folder has, such as { \"Cargo.toml\", \".git\" }")?,
+            "needs_root" => new.needs_root = value.as_boolean().ok_or("needs_root is true or false")?,
             "settings" => new.settings = Some(json(&value, 0).map_err(|e| format!("settings {e}"))?),
             "init_options" => new.init_options = Some(json(&value, 0).map_err(|e| format!("init_options {e}"))?),
             "env" => {
                 let wrong = "env is a table of names and texts, such as { RUST_LOG = \"error\" }";
                 new.env = fields(&value).ok_or(wrong)?.into_iter().map(|(k, v)| Some((k, v.as_string()?.to_str().ok()?.to_owned()))).collect::<Option<_>>().ok_or(wrong)?;
             }
-            _ => return Err(format!("there is no {key} (but cmd, filetypes, root_markers, settings, init_options and env)")),
+            _ => return Err(format!("there is no {key} (but cmd, filetypes, root_markers, needs_root, settings, init_options and env)")),
         }
     }
     if new.cmd.first().is_none_or(|c| c.is_empty()) {
@@ -417,7 +419,7 @@ mod tests {
     fn servers_are_added() {
         let (init, error) = run(
             br##"if executable("there") then
-                    lsp.server("rust_analyzer", { cmd = { "ra", "-v" }, filetypes = { "rust" }, root_markers = { "Cargo.toml", ".git" },
+                    lsp.server("rust_analyzer", { cmd = { "ra", "-v" }, filetypes = { "rust" }, root_markers = { "Cargo.toml", ".git" }, needs_root = true,
                         settings = { ["rust-analyzer"] = { check = { command = "clippy" }, n = { 1, 2.5, true }, none = {} } },
                         init_options = {}, env = { B = "2", A = "" } })
                 end
@@ -433,6 +435,7 @@ mod tests {
             cmd: list(&["ra", "-v"]),
             filetypes: list(&["rust"]),
             root_markers: list(&["Cargo.toml", ".git"]),
+            needs_root: true,
             settings: Some(serde_json::json!({ "rust-analyzer": { "check": { "command": "clippy" }, "n": [1, 2.5, true], "none": [] } })),
             init_options: Some(serde_json::json!([])),
             env: vec![("A".into(), "".into()), ("B".into(), "2".into())],

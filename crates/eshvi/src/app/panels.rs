@@ -74,21 +74,35 @@ impl Window {
         if !visible || side != SideView::Git {
             self.scm.view.close_dialogs();
         }
-        let shown = egui::Panel::left("eshvi-explorer")
+        let mut panel = egui::Panel::left("eshvi-explorer")
             .resizable(true)
             .default_size(self.config.explorer.width)
             .size_range(140.0..=800.0)
             .drag_to_open(false)
-            .frame(egui::Frame::new().fill(colors.bg))
+            .frame(egui::Frame::new().fill(colors.bg));
+        // (The width that it had the last time, when it shows first.)
+        if self.force_side_width {
+            panel = panel.exact_size(self.side_width);
+        }
+        let shown = panel
             .show_collapsible(ui, &mut visible, |ui| {
                 let font = self.panel_font(false);
                 let deco = DecoColors::from_editor(&self.editor);
                 let (row, height) = (side_bar::row_height(self.explorer.font_size), self.strip_height());
-                let reserved = if side == SideView::Git { ScmView::header_reserved(row) } else { ExplorerView::header_reserved(row) };
-                let (header, picked) = side_bar::header(ui, side, Some(count), reserved, row, height, &font, &colors, &[], self.explorer.icons());
+                let tree = match side {
+                    SideView::Tree(id) => self.side_views.by_id(id),
+                    _ => None,
+                };
+                let reserved = match side {
+                    SideView::Git => ScmView::header_reserved(row),
+                    _ => ExplorerView::header_reserved(row) + row * tree.map_or(0, |t| t.header_buttons()) as f32,
+                };
+                let (header, picked) = side_bar::header(ui, side, Some(count), reserved, row, height, &font, &colors, self.side_views.as_slice(), self.explorer.icons());
                 let (mut files, mut git) = (Vec::new(), Vec::new());
                 if side == SideView::Git {
                     git = self.scm.view.show(ui, header, &colors, &theme, &self.fonts, &deco, self.focus == Focus::Side);
+                } else if let Some(tree) = tree {
+                    files = self.explorer.show_tree_side(ui, header, tree, &colors, &self.fonts);
                 } else {
                     files = self.explorer.show(ui, header, &colors, &theme, &self.fonts, &self.decos, &deco);
                 }
@@ -99,7 +113,9 @@ impl Window {
         if self.explorer.focused && self.focus != Focus::Side {
             self.set_focus(Focus::Side);
         }
-        let Some((files, git, picked)) = shown.map(|s| s.inner) else { return };
+        let Some(shown) = shown else { return };
+        (self.side_width, self.force_side_width) = (shown.response.rect.width(), false);
+        let (files, git, picked) = shown.inner;
         self.side = picked.unwrap_or(self.side);
         for action in files {
             self.explorer_action(&ctx, action);
@@ -142,8 +158,11 @@ impl Window {
             Action::Note(message) => self.editor.push_message("wmsg", &message),
             Action::SendToAgent(path) => self.send_to_agent(&[path], None),
             Action::Terminal(dir) => self.terminal_in(ctx, dir, false),
+            Action::OutlineFollow(_) => self.follow_outline(),
+            Action::Tree { view, action } if view == super::outline::VIEW => self.outline_action(action),
+            Action::Tree { view, action } => self.tree_action(ctx, &view, action),
             // (What the explorer doesn't offer here.)
-            Action::OpenInNewTab(_) | Action::PickTabRoot | Action::Tree { .. } | Action::OutlineFollow(_) => {}
+            Action::OpenInNewTab(_) | Action::PickTabRoot => {}
         }
     }
 
@@ -251,8 +270,9 @@ impl Window {
             let column = text.get(..at.byte as usize).map_or(0, |t| t.chars().count());
             (i64::from(at.line) + 1, column + 1, i64::from(v.line_count))
         });
+        let cursors = self.active().map_or(1, |v| v.cursors.len());
         let bar = status_bar::Bar {
-            mode,
+            mode: if cursors > 1 { format!("{mode} ×{cursors}").into() } else { mode.into() },
             mode_color: Some(status_bar::mode_color(kind)),
             branch: self.scm.branch(tab.as_ref().and_then(|t| t.path.as_deref())),
             file: status_bar::file_label(name.as_deref().unwrap_or(NO_NAME), tab.is_some_and(|t| t.modified), false),
@@ -406,6 +426,19 @@ impl Window {
                 }
             }
             Action::Cancel(_) => self.picker.close(),
+            Action::Accept { id, chosen, .. } if self.picker.id() == Some(id) && self.design_picker == Some(id) => {
+                self.picker.close();
+                self.design_picker = None;
+                self.design.chosen(chosen.first().and_then(|c| c.idx?.checked_sub(1)));
+            }
+            Action::Accept { id, chosen, .. } if self.picker.id() == Some(id) && self.action_picker.is_some_and(|(p, _)| p == id) => {
+                self.picker.close();
+                self.go_to_text();
+                let chosen = chosen.first().and_then(|c| c.idx?.checked_sub(1));
+                if let (Some((_, id)), Some(index)) = (self.action_picker.take(), chosen) {
+                    self.send(Command::RunAction { id, index });
+                }
+            }
             Action::Accept { id, chosen, how } if self.picker.id() == Some(id) => {
                 self.picker.close();
                 self.go_to_text();
@@ -423,6 +456,7 @@ impl Window {
                     self.send(Command::Open { path, at, beside });
                 }
             }
+            Action::Query { id, gen, text } if self.design_picker == Some(id) => self.design.query(gen, &text),
             Action::Query { id, gen, text } => self.send(Command::PickerQuery { id: query_id(id, gen), text }),
             Action::Accept { .. } | Action::Selected { .. } => {}
         }

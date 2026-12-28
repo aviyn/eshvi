@@ -10,10 +10,15 @@ use super::*;
 use crate::splits::Placed;
 
 mod agent;
+mod claude;
+mod design;
 mod git;
+mod markdown;
+mod outline;
 mod panel;
 mod scripts;
 mod servers;
+mod session;
 
 /// A home folder of its own, with a folder to work in.
 struct Home(PathBuf);
@@ -43,7 +48,11 @@ impl Home {
     }
 
     fn open(&self, files: &[&str]) -> Win {
-        let opening = Opening { folder: Some(self.0.join("work")), files: files.iter().map(|f| self.0.join("work").join(f)).collect() };
+        self.start(Opening { folder: Some(self.0.join("work")), files: files.iter().map(|f| self.0.join("work").join(f)).collect() })
+    }
+
+    fn start(&self, opening: Opening) -> Win {
+        let n = opening.files.len();
         let folders = self.0.clone();
         let h = Harness::builder().with_size(Vec2::new(900.0, 500.0)).build_ui_state(
             move |ui, window: &mut Option<Window>| {
@@ -54,8 +63,7 @@ impl Home {
         );
         let mut win = Win { h };
         win.until("the fonts and the text are there", |w| w.pending_fonts.is_none() && !w.shown.is_empty() && !w.tabs.is_empty());
-        if !files.is_empty() {
-            let n = files.len();
+        if n > 0 {
             win.until("the files are open", |w| w.tabs.len() == n && w.tabs.iter().all(|t| t.path.is_some()));
         }
         win.settle();
@@ -479,6 +487,47 @@ fn folding_with_the_mouse() {
     w.key(Key::OpenBracket, Modifiers { alt: true, mac_cmd: true, command: true, ..Modifiers::NONE });
     w.settle();
     assert_eq!(w.text(0).lines().nth(2), Some("fn main() {  ⋯  }"));
+}
+
+#[test]
+fn several_cursors() {
+    let home = Home::new(&[("work/a.rs", "let old = 1;\nlet b = old + old;\nprintln!(\"{old}\");\n\nfn older() {}\n")]);
+    let mut w = home.open(&["a.rs"]);
+    let option = Modifiers { alt: true, mac_cmd: true, command: true, ..Modifiers::NONE };
+    let count = |w: &Win| w.w().active().unwrap().cursors.len();
+    w.typed("w");
+    w.cmd(Key::D, Modifiers::NONE);
+    w.cmd(Key::D, Modifiers::NONE);
+    w.key(Key::N, Modifiers::CTRL);
+    w.until("two more are added", |w| w.active().unwrap().cursors.len() == 3);
+    w.cmd(Key::D, Modifiers::NONE);
+    w.until("all are", |w| w.active().unwrap().cursors.len() == 4);
+    w.settle();
+    let selected = |w: &Win| w.w().active().unwrap().lines.iter().flat_map(|l| &l.spans).filter(|s| &*s.name == ed_proto::SELECTION).count();
+    assert_eq!(selected(&w), 4);
+    w.typed("cnew");
+    w.settle();
+    assert_eq!(w.text(0), "let new = 1;\nlet b = new + new;\nprintln!(\"{new}\");\n\nfn older() {}");
+    w.w().shown.values().for_each(|s| assert_eq!(s.shown.others.len(), 3));
+    servers::quiet(&mut w);
+    w.h.snapshot("several_cursors");
+    w.key(Key::Escape, Modifiers::NONE);
+    w.key(Key::Escape, Modifiers::NONE);
+    w.settle();
+    assert_eq!(count(&w), 1);
+    // In the next lines, and where it is clicked with ⌥.
+    w.typed("gg0");
+    w.key(Key::ArrowDown, option);
+    w.settle();
+    assert_eq!(count(&w), 2);
+    let place = w.cell(0, 4, 3);
+    w.to(place);
+    w.event(Ev::ModifiersChanged(Modifiers::ALT));
+    w.click(place);
+    w.event(Ev::ModifiersChanged(Modifiers::NONE));
+    w.typed("x");
+    w.settle();
+    assert_eq!((count(&w), w.text(0)), (3, "et new = 1;\net b = new + new;\nprintln!(\"{new}\");\n\nfn lder() {}".to_owned()));
 }
 
 #[test]

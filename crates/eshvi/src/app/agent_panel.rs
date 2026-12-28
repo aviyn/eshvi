@@ -144,20 +144,26 @@ impl Window {
 
     /// Start an agent in the explorer's folder, with the keyboard; why not, if it doesn't start.
     fn start_agent(&mut self, ctx: &egui::Context, tool: &Tool, extra: &[String]) {
+        if let Some((id, tab)) = self.launch_agent(ctx, tool, extra, self.terminal_folder()) {
+            self.agents.panel.add(id, tab);
+            self.select_agent(id);
+        }
+    }
+
+    pub(super) fn launch_agent(&mut self, ctx: &egui::Context, tool: &Tool, extra: &[String], cwd: PathBuf) -> Option<(u64, AgentTab)> {
         let shell = term::shell_argv(self.config.terminal.shell.as_deref(), &self.config.terminal.shell_args);
         let others: Vec<PathBuf> = self.explorer.folders().into_iter().map(|(_, dir)| dir).collect();
-        let (cwd, status) = (self.terminal_folder(), self.folders.agents());
+        let status = self.folders.agents();
+        // (So that it doesn't offer windows that are gone.)
+        ide::remove_stale_locks(&self.folders.claude_ide());
         let panel = &mut self.agents.panel;
         let start = panel.prepare(ctx, &status, tool, extra, cwd, &others, shell, self.config.agent.width);
-        match super::bottom_panel::spawn(&self.config.terminal, ctx, start.argv.clone(), start.cwd.clone(), start.env.clone(), start.size) {
-            Ok(terminal) => {
-                let (id, tab) = panel.started(terminal, tool, start, None);
-                panel.add(id, tab);
-                self.select_agent(id);
-            }
+        match super::bottom_panel::spawn(&self.config.terminal, ctx, start.argv.clone(), start.cwd.clone(), start.env.clone(), start.size, None) {
+            Ok(terminal) => Some(panel.started(terminal, tool, start, None)),
             Err(e) => {
                 let why = start.why_not(&e);
                 self.complain(&format!("The agent can't be started: {why}. [terminal] shell in config.toml can have its full path"));
+                None
             }
         }
     }
@@ -211,8 +217,10 @@ impl Window {
         let Some((id, tab)) = panel.tabs.current.and_then(|id| Some((id, panel.data.get(&id).filter(runs)?))) else {
             return self.editor.push_message("wmsg", "No agent runs: :Agent starts one");
         };
+        // (Claude Code that is connected is told so, and shows it its own way.)
+        let connected = panel.shown_process().is_some_and(|(pid, _)| self.claude.mention(pid, paths, lines));
         let text: String = paths.iter().map(|p| mention(p, &tab.cwd, lines)).collect();
-        if let Some(view) = panel.views.get_mut(&id) {
+        if let Some(view) = panel.views.get_mut(&id).filter(|_| !connected) {
             view.paste(&text);
         }
         self.select_agent(id);

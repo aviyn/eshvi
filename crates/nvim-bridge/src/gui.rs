@@ -371,43 +371,6 @@ pub struct SyntaxStyle {
     pub bold: bool,
 }
 
-/// A window showing a Markdown preview.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PreviewWin {
-    pub win: i64,
-    /// The Markdown buffer shown.
-    pub buf: i64,
-    /// The source line to show (1-based): the cursor's.
-    pub line: usize,
-    /// A window of its own beside the file (else the file's, in place).
-    pub side: bool,
-    /// The file (for its links to files beside it).
-    pub path: String,
-    /// The search highlighted in the buffer ('hlsearch'), if any.
-    pub search: Option<PreviewSearch>,
-}
-
-/// A search to mark in a preview: the different texts it matches in the
-/// buffer, and the Search group's colors (0xRRGGBB); the match under the
-/// cursor, and CurSearch's colors.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PreviewSearch {
-    pub texts: Vec<String>,
-    pub bg: Option<u32>,
-    pub fg: Option<u32>,
-    pub current: Option<SearchMatch>,
-    pub cur_bg: Option<u32>,
-    pub cur_fg: Option<u32>,
-}
-
-/// One match of a search: its line (1-based), its byte column (0-based) and text.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SearchMatch {
-    pub line: usize,
-    pub col: usize,
-    pub text: String,
-}
-
 /// One diagnostic of the native Problems list. Lines and columns count from 1.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Problem {

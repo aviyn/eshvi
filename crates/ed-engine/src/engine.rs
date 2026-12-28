@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ed_core::{Ask, Core, Indent, Macro, OnChange, Options, Out};
-use ed_proto::{keys, Command, CommandLine, Do, Event, FileId, Frame, Grep, Key, Listed, Mode, PickerItem, Pos, Side, Tab, Unsaved};
+use ed_proto::{keys, Arrangement, Command, CommandLine, Cursor, Do, Event, FileId, Frame, Grep, Key, Listed, Mode, OpenFile, PickerItem, Pos, Selected, Side, Tab, Unsaved};
 
 use ed_syntax::Languages;
 
@@ -35,6 +35,8 @@ const QUIET: Duration = Duration::from_secs(2);
 const STEADY: Duration = Duration::from_secs(30);
 /// How often it is looked whether files were changed on disk.
 const LOOK: Duration = Duration::from_secs(2);
+/// The text of a file is said this often at most.
+const TEXTS: Duration = Duration::from_millis(120);
 /// How long keys that could become others wait for the next.
 const KEYS: Duration = Duration::from_secs(1);
 
@@ -81,6 +83,13 @@ struct State {
     frame: Option<Frame>,
     tabs: Vec<Tab>,
     line: Option<CommandLine>,
+    /// The selection that the GUI was told of, if it wants to know: the file and its version, and
+    /// the cursor.
+    selected: Option<Option<(FileId, u64, Cursor)>>,
+    /// The same of what is open and how the window is divided.
+    arranged: Option<Arrangement>,
+    /// The files whose texts it wants, with the version that it was told, and when.
+    texts: HashMap<FileId, Option<(u64, Instant)>>,
     ended: bool,
 }
 
@@ -108,6 +117,9 @@ pub fn run(start: Start, itself: Sender<In>, inbox: Receiver<In>, outbox: Sender
         frame: None,
         tabs: Vec::new(),
         line: None,
+        selected: None,
+        arranged: None,
+        texts: HashMap::new(),
         ended: false,
     };
     state.guarded(State::say_what_was_left);
@@ -170,7 +182,8 @@ impl State {
     /// When to do something without a command.
     fn next(&self) -> Instant {
         let copies = self.disk.values().filter_map(|d| d.changed).map(|(first, last)| (last + QUIET).min(first + STEADY));
-        copies.chain(self.keys_until).chain(self.next_help()).chain([self.look_at]).min().expect("one at least")
+        let texts = self.texts.iter().filter_map(|(file, told)| told.filter(|(version, _)| *version != self.core.version(*file)).map(|(_, at)| at + TEXTS));
+        copies.chain(texts).chain(self.keys_until).chain(self.next_help()).chain([self.look_at]).min().expect("one at least")
     }
 
     fn tick(&mut self) {
@@ -219,6 +232,60 @@ impl State {
             self.frame = Some(frame.clone());
             self.events.push(Event::Frame(frame));
         }
+        self.say_selected();
+        self.say_texts();
+        if self.arranged.is_some() {
+            let now = self.core.arrangement();
+            if self.arranged.as_ref() != Some(&now) {
+                self.arranged = Some(now.clone());
+                self.events.push(Event::Arranged(now));
+            }
+        }
+    }
+
+    fn say_texts(&mut self) {
+        for (file, told) in &mut self.texts {
+            let version = self.core.version(*file);
+            if told.is_none_or(|(old, at)| old != version && at.elapsed() >= TEXTS) {
+                *told = Some((version, Instant::now()));
+                self.events.push(Event::Text { file: *file, text: self.core.rope(*file).to_string() });
+            }
+        }
+    }
+
+    /// What is selected, if the GUI wants to know and it is another thing.
+    fn say_selected(&mut self) {
+        let Some(said) = &self.selected else { return };
+        let file = self.file();
+        let Some(cursor) = self.core.cursors(self.core.active()).first().copied() else { return };
+        let now = Some((file, self.core.version(file), cursor));
+        if *said == now {
+            return;
+        }
+        self.selected = Some(now);
+        let Some(path) = self.path(file) else { return };
+        let text = self.core.rope(file);
+        let utf16 = |pos: Pos| {
+            let start = text.line_to_byte(pos.line as usize);
+            let units = |byte| text.char_to_utf16_cu(text.byte_to_char(byte));
+            (pos.line, (units(start + pos.byte as usize) - units(start)) as u32)
+        };
+        let (mut start, mut end) = (cursor.pos, cursor.pos);
+        let selected = cursor.selection.map(|_| {
+            let mut lines = Vec::new();
+            for (line, bytes) in self.core.selected_on(0..text.len_lines()) {
+                // (Without its line break.)
+                let of = self.core.text_of_line(file, line);
+                let (from, to) = (bytes.start.min(of.len()), bytes.end.min(of.len()));
+                if lines.is_empty() {
+                    start = Pos::new(line as u32, from as u32);
+                }
+                end = Pos::new(line as u32, to as u32);
+                lines.push(of[from..to].to_owned());
+            }
+            lines.join("\n")
+        });
+        self.events.push(Event::Selected(Selected { path, start: utf16(start), end: utf16(end), text: selected }));
     }
 
     /// The language of each file, and what that says of it, where it can be another one now.
@@ -232,6 +299,7 @@ impl State {
             }
             let path = path.map(str::to_owned);
             let text = self.core.rope(file);
+            let text_len = text.len_bytes();
             let first_line: String = text.line(0).chars().take(200).collect();
             let language = path.as_deref().and_then(|p| self.languages.of_file(p, &first_line));
             let indent = language.as_deref().and_then(|l| self.languages.indent(l));
@@ -254,6 +322,7 @@ impl State {
                 }
                 _ => self.help.servers.close(file),
             }
+            self.help.set_language(file, language.as_deref().filter(|_| text_len <= LARGEST));
             self.kinds.insert(file, Kind { path, generation, language: language.as_deref().map(Arc::from), indent });
             let comment = language.as_deref().and_then(|l| self.languages.comment(l));
             self.lua.set_language(file, language.as_deref().map(|l| (l.to_owned(), comment)));
@@ -313,6 +382,8 @@ impl State {
                 self.open(&path, split, at);
             }
             Command::SaveAs(path) => self.save_as(&path),
+            Command::Save(file) if self.core.files().contains(&file) => self.core.save(file, None, false),
+            Command::Save(_) => {}
             Command::SelectTab(file) => self.core.select(file),
             Command::ShowFile { file, view, beside } => self.core.show_in(file, view, beside),
             Command::CloseTab { file, unsaved } => {
@@ -329,6 +400,16 @@ impl State {
             Command::PathRenamed { from, to } => self.renamed(&from, &to),
             Command::PathDeleted(_) | Command::CheckFiles => self.check_files(),
             Command::ListProblems(wanted) => self.want_problems(wanted),
+            // (The empty one is what nothing was said of yet.)
+            Command::FollowArrangement => self.arranged = Some(Arrangement::default()),
+            Command::Arrange(kept) => self.arrange(&kept),
+            Command::FollowSelection(wanted) => self.selected = wanted.then_some(None),
+            Command::FollowTexts(files) => {
+                self.texts.retain(|file, _| files.contains(file));
+                for file in files {
+                    self.texts.entry(file).or_default();
+                }
+            }
             Command::Recover { file, restore } => self.recover(file, restore),
             Command::Workspace(folders) if folders.is_empty() => {}
             Command::Workspace(folders) => self.folders = folders,
@@ -343,7 +424,9 @@ impl State {
             }
             Command::SaveMacro { from, to } => self.save_macro(from, &to),
             Command::Complete(item) => self.complete(item),
+            Command::AskServer { id, server, method, params, cursor } => self.ask_server(id, &server, &method, params, cursor),
             Command::PickerQuery { id, text } => self.look_for_symbols(id, text),
+            Command::RunAction { id, index } => self.run_action(id, index),
             Command::Configure { set, keymaps } => {
                 let indent = self.core.options().indent;
                 for arg in set {
@@ -425,6 +508,8 @@ impl State {
                 self.back_to_normal();
                 self.core.keys(if what == Do::Undo { "u" } else { "<C-r>" });
             }
+            // (`gv` is for one selection.)
+            Do::Copy if selecting && self.core.cursors(view).len() > 1 => self.core.keys("\"+y"),
             Do::Copy if selecting => self.core.keys("\"+ygv"),
             Do::Cut if selecting => self.core.keys("\"+d"),
             Do::Copy | Do::Cut => {}
@@ -440,6 +525,14 @@ impl State {
                     _ => "N",
                 });
             }
+            Do::AddMatch => {
+                if !selecting {
+                    self.back_to_command();
+                }
+                self.core.keys("<C-n>");
+            }
+            Do::CursorAbove => self.core.keys("<C-Up>"),
+            Do::CursorBelow => self.core.keys("<C-Down>"),
             Do::NextTab | Do::PreviousTab => {
                 self.back_to_normal();
                 self.core.keys(if what == Do::NextTab { "gt" } else { "gT" });
@@ -457,6 +550,16 @@ impl State {
             }
             Do::Definition => self.asked(Ask::Definition, view, file, self.cursor()),
             Do::References => self.asked(Ask::References, view, file, self.cursor()),
+            Do::Actions => {
+                if !selecting {
+                    self.back_to_normal();
+                }
+                self.core.keys("g.");
+            }
+            Do::Hints => {
+                self.back_to_command();
+                self.core.keys(":set inlayhints!<CR>");
+            }
             Do::NextProblem => self.asked(Ask::NextDiagnostic, view, file, self.cursor()),
             Do::PreviousProblem => self.asked(Ask::PreviousDiagnostic, view, file, self.cursor()),
             Do::NextChange | Do::PreviousChange | Do::StageChange | Do::UndoChange => {
@@ -480,6 +583,13 @@ impl State {
     fn back_to_normal(&mut self) {
         if self.core.mode() != Mode::Normal || self.core.is_pending() {
             self.core.keys("<Esc><Esc>");
+        }
+    }
+
+    /// The same with several cursors, which stay.
+    fn back_to_command(&mut self) {
+        if self.core.mode() != Mode::Normal || self.core.is_pending() {
+            self.core.keys("<Esc>");
         }
     }
 
@@ -544,6 +654,7 @@ impl State {
                     Out::PickFiles => self.events.push(Event::PickFiles),
                     Out::Grep(what) => self.events.push(Event::Grep(what)),
                     Out::Panel(panel) => self.events.push(Event::Panel(panel)),
+                    Out::Design(what) => self.events.push(Event::Design(what)),
                     Out::Leave(side) => self.events.push(Event::Leave(side)),
                     Out::Macro(what) => self.macros(what),
                     Out::ConfigReload => self.events.push(Event::ConfigReload),
@@ -551,6 +662,7 @@ impl State {
                         self.store.borrow_mut().drop(file);
                         self.disk.remove(&file);
                         self.kinds.remove(&file);
+                        self.texts.remove(&file);
                         self.lua.set_language(file, None);
                         self.colors.closed(file);
                         self.changes.closed(file);
@@ -619,6 +731,25 @@ impl State {
     fn open(&mut self, path: &Path, split: Option<Side>, at: Option<Pos>) {
         let did = files::open(&mut self.core, &self.folders[0], path, split, at);
         self.note(did);
+    }
+
+    /// Open what was open once, if nothing is. What is gone is left out.
+    fn arrange(&mut self, kept: &Arrangement) {
+        if !self.is_blank() {
+            return;
+        }
+        let mut files = Vec::new();
+        for OpenFile { path, .. } in &kept.files {
+            files.push(match disk::read(path) {
+                Ok(Some((text, stamp))) => self.add(path, &text, stamp),
+                Ok(None) => None,
+                Err(why) => {
+                    self.complain(format!("{} can't be opened: {why}", path.display()));
+                    None
+                }
+            });
+        }
+        self.core.arrange(kept, &files);
     }
 
     fn note(&mut self, did: Result<Option<Did>, String>) {

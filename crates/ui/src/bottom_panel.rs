@@ -191,6 +191,9 @@ impl TabSet {
     }
 }
 
+/// What stands between a restored terminal's old lines and its new shell's.
+pub const RESTORED: &str = "\x1b[0;2m── restored from the last session ──\x1b[0m\r\n";
+
 /// Everything the bottom panel holds.
 pub struct BottomPanel {
     pub shown: bool,

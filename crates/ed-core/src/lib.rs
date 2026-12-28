@@ -10,6 +10,7 @@
 
 mod cells;
 mod commands;
+mod cursors;
 mod ex;
 mod file;
 mod folds;
@@ -36,9 +37,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::rc::Rc;
 
-use ed_proto::{Area, Cursor, Edit, FileId, Layout, Mode, Pos, Selection, Shape, ViewId};
+use ed_proto::{Area, Arrangement, Cursor, Design, Edit, FileId, Fold, Hint, Layout, Mode, OneView, OpenFile, Pos, Selection, Shape, ViewId};
 
-pub use cells::{places, Cells};
+pub use cells::{places, Cells, Place, Shows};
 pub use commands::new_name;
 pub use options::{Indent, Look, Options};
 pub use registers::{Clipboard, Private};
@@ -47,6 +48,7 @@ pub use search::Style;
 pub use ed_proto::{Covered, Grep, Languages, Lines, Panel, Side, Step, Stopped};
 
 use file::File;
+use folds::Closed;
 use registers::{Name, Registers};
 use splits::Splits;
 use view::View;
@@ -79,6 +81,8 @@ pub enum Out {
     Grep(Grep),
     /// `:Explorer` and its like
     Panel(Panel),
+    /// `:Hierarchy` and its like
+    Design(Design),
     /// There is no split that way.
     Leave(Side),
     /// `:macro`, for what isn't only playing one.
@@ -132,6 +136,8 @@ pub enum Ask {
     /// `:Rename name`
     Rename(String),
     Format,
+    /// `g.` and `:CodeActions`: what can be done about the cursor's place, or what is selected.
+    Actions(Range<Pos>),
     /// `:LspInfo`, `:LspRestart` and `:LspLog`
     Info,
     Restart,
@@ -159,6 +165,8 @@ pub struct Core {
 
     session: vimlet::Session,
     keys: keys::Typing,
+    /// There are several cursors in the active split.
+    cursors: Option<cursors::Cursors>,
     registers: Registers,
     options: Options,
     style: Style,
@@ -209,6 +217,7 @@ impl Core {
             global_marks: BTreeMap::new(),
             session: vimlet::Session::new(),
             keys: keys::Typing::default(),
+            cursors: None,
             registers: Registers::new(clipboard),
             options,
             style: Style::default(),
@@ -389,6 +398,30 @@ impl Core {
         v.runs(top, v.closed.after(bottom, last).unwrap_or(bottom))
     }
 
+    /// Whether hints are to be shown (`:set inlayhints`).
+    pub fn wants_hints(&self) -> bool {
+        self.options.inlayhints
+    }
+
+    pub fn hints_on(&self, file: FileId, line: usize) -> &[Hint] {
+        self.get(file).map_or(&[], |f| f.hints_on(line))
+    }
+
+    /// These are the hints in `file` now, in the order of the text.
+    pub fn set_hints(&mut self, file: FileId, hints: Vec<Hint>) {
+        if self.get(file).is_none_or(|f| f.hints == hints) {
+            return;
+        }
+        let there = |core: &Core, view: ViewId, v: &View| {
+            let line = core.get(file).map_or(0, |f| f.text.line_of(v.cursor));
+            core.shown(view).iter().any(|lines| lines.contains(&line))
+        };
+        let views: Vec<ViewId> = self.views.iter().filter(|(_, v)| v.file == file).filter(|(id, v)| there(self, **id, v)).map(|(id, _)| *id).collect();
+        self.files.iter_mut().filter(|f| f.id == file).for_each(|f| f.hints = hints.clone());
+        // (Lines can have more rows than before.)
+        views.into_iter().for_each(|v| self.reveal(v));
+    }
+
     pub fn indent_of(&self, file: FileId) -> Indent {
         self.get(file).map_or(self.options.indent, |f| f.indent)
     }
@@ -397,11 +430,11 @@ impl Core {
         self.views.get(&view).map_or(self.options.look, |v| v.look)
     }
 
-    /// The cursors in `view`, the main one first. (There is one.)
-    pub fn cursors(&self, view: ViewId) -> Vec<Cursor> {
-        let Some(view) = self.views.get(&view) else { return Vec::new() };
+    /// The cursors in `view`, the main one first.
+    pub fn cursors(&self, id: ViewId) -> Vec<Cursor> {
+        let Some(view) = self.views.get(&id) else { return Vec::new() };
         let Some(file) = self.get(view.file) else { return Vec::new() };
-        let selection = view.selection.map(|s| Selection {
+        let selection = |s: vimlet::Selection| Selection {
             anchor: file.text.pos(s.anchor.0),
             shape: match s.shape {
                 vimlet::Shape::Character => Shape::Chars,
@@ -409,15 +442,21 @@ impl Core {
                 vimlet::Shape::Block { .. } => Shape::Block,
             },
             to_ends: matches!(s.shape, vimlet::Shape::Block { .. }) && view.want.is_some_and(|(x, at)| x == f32::MAX && at == view.cursor),
-        });
-        vec![Cursor { pos: file.text.pos(view.cursor), selection }]
+        };
+        let one = |at: usize, selected: Option<vimlet::Selection>| Cursor { pos: file.text.pos(at), selection: selected.map(selection) };
+        let others = self.cursors.iter().filter(|c| c.view == id).flat_map(|c| &c.others).map(|o| one(o.cursor, o.selection));
+        std::iter::once(one(view.cursor, view.selection)).chain(others).collect()
     }
 
     /// What is selected, in `lines` of the active split: a line and its bytes, which end one
     /// past the line's end where its line break is selected too.
     pub fn selected_on(&self, lines: Range<usize>) -> Vec<(usize, Range<usize>)> {
-        let (view, text) = (self.view(), &self.file().text);
-        let Some(selection) = view.selection else { return Vec::new() };
+        let others = self.cursors.iter().flat_map(|c| &c.others).filter_map(|o| o.selection);
+        self.view().selection.into_iter().chain(others).flat_map(|s| self.selection_on(s, lines.clone())).collect()
+    }
+
+    fn selection_on(&self, selection: vimlet::Selection, lines: Range<usize>) -> Vec<(usize, Range<usize>)> {
+        let text = &self.file().text;
         let lines = lines.start..lines.end.min(text.lines());
         if matches!(selection.shape, vimlet::Shape::Block { .. }) {
             let ranges = self.block_target(selection, Some(lines)).ranges;
@@ -426,7 +465,7 @@ impl Core {
                 (line, r.start - text.start(line)..r.end - text.start(line))
             }).collect();
         }
-        let (a, b) = (selection.anchor.0.min(view.cursor), selection.anchor.0.max(view.cursor));
+        let (a, b) = (selection.anchor.0.min(selection.cursor.0), selection.anchor.0.max(selection.cursor.0));
         let (first, last) = (text.line_of(a), text.line_of(b));
         let whole = selection.shape == vimlet::Shape::Line;
         let of = |line: usize| {
@@ -523,6 +562,82 @@ impl Core {
         }
         self.sync();
         id
+    }
+
+    /// Which files are open and how the window is divided.
+    pub fn arrangement(&self) -> Arrangement {
+        let named: Vec<&File> = self.files.iter().filter(|f| f.path.is_some()).collect();
+        let cursor = |f: &File| {
+            let shown = std::iter::once(self.active).chain(self.splits.views()).map(|v| &self.views[&v]).find(|v| v.file == f.id);
+            shown.map_or(f.cursor, |v| f.text.pos(v.cursor))
+        };
+        let view = |id: ViewId| {
+            let view = &self.views[&id];
+            let file = self.get(view.file).expect("a split's file is open");
+            OneView {
+                file: named.iter().position(|f| f.id == view.file),
+                cursor: file.text.pos(view.cursor),
+                top: view.top as u32,
+                closed: view.closed.folds().to_vec(),
+                lines: file.text.lines() as u32,
+                active: id == self.active,
+            }
+        };
+        Arrangement {
+            files: named.iter().map(|f| OpenFile { path: f.path.as_deref().unwrap_or_default().into(), cursor: cursor(f) }).collect(),
+            splits: Some(self.splits.to_keep(&view)),
+        }
+    }
+
+    /// Divide the window as it was. `files` are those of `kept`, which are open again, but for
+    /// those that couldn't be.
+    pub fn arrange(&mut self, kept: &Arrangement, files: &[Option<FileId>]) {
+        for (was, id) in kept.files.iter().zip(files) {
+            if let Some(file) = self.files.iter_mut().find(|f| Some(f.id) == *id) {
+                file.cursor = file.text.pos(file.text.at(was.cursor));
+            }
+        }
+        self.one_cursor();
+        let (mut views, mut active) = (BTreeMap::new(), None);
+        let splits = kept.splits.as_ref().and_then(|splits| {
+            Splits::from_kept(splits, &mut |one| {
+                let file = one.file.and_then(|i| *files.get(i)?)?;
+                let text = &self.get(file)?.text;
+                let mut view = View::new(file, self.options.look);
+                view.cursor = text.at(one.cursor);
+                view.top = (one.top as usize).min(text.last_line());
+                // (Of a text that is another one now they would hide something else.)
+                let fit = |f: &Fold| f.first < f.last && (f.last as usize) < text.lines();
+                if text.lines() == one.lines as usize && one.closed.iter().all(fit) {
+                    view.closed = Closed::new(one.closed.clone());
+                }
+                let id = ViewId(self.id());
+                views.insert(id, view);
+                if one.active {
+                    active = Some(id);
+                }
+                Some(id)
+            })
+        });
+        let before = self.view().file;
+        match splits {
+            Some(splits) => {
+                self.active = active.unwrap_or_else(|| splits.views()[0]);
+                (self.splits, self.views) = (splits, views);
+                for view in self.splits.views() {
+                    let was = std::mem::replace(&mut self.active, view);
+                    self.uncover();
+                    self.active = was;
+                }
+            }
+            None => {
+                let Some(first) = files.iter().flatten().next() else { return };
+                self.show(*first);
+            }
+        }
+        if self.get(before).is_some_and(File::untouched) && self.views.values().all(|v| v.file != before) {
+            self.forget(before);
+        }
     }
 
     /// A file that was read gets a tab, and nothing else changes. Its path isn't open yet.
@@ -690,6 +805,7 @@ impl Core {
 
     /// End what goes on in the active split, and note where its cursor is.
     fn leave_file(&mut self) {
+        self.one_cursor();
         let pos = self.pos();
         let closed = self.view().closed.clone();
         let file = self.file_mut();

@@ -101,7 +101,7 @@ pub fn run(first: Request, door: Door, last: Option<LastWindows>, again: bool) -
         }));
     }
     #[cfg(target_os = "macos")]
-    delegate::extend(&shared, &door);
+    listen(&shared, &door);
     let plain = Request { pos: None, size: crate::open_windows::SIZE, fullscreen: false, ..first.clone() };
     let mut host = Host { spares, live: Vec::new(), shared, repaints, first: Some(first), plain, door, last, again };
     event_loop.run_app(&mut host)?;
@@ -544,90 +544,22 @@ mod panics {
     }
 }
 
-/// What macOS asks the app's delegate. That is winit's, which has no answer to these, so methods
-/// are added to its class: Dock › Quit and logging out would end the app at once, whatever runs
-/// in it; folders and files opened with Eshvi-n would be refused; and the Dock's menu.
+/// What macOS asks of the app is for the windows.
 #[cfg(target_os = "macos")]
-mod delegate {
-    use std::cell::RefCell;
-    use std::ffi::CStr;
-    use std::path::PathBuf;
-
-    use objc2::ffi::class_addMethod;
-    use objc2::runtime::{AnyObject, Imp, Sel};
-    use objc2::{msg_send, sel, MainThreadMarker};
-    use objc2_app_kit::NSApplication;
-    use objc2_foundation::{NSArray, NSURL};
-
-    use crate::join::{Asked, Door};
-    use crate::open_windows::Shared;
-
-    thread_local!(static WINDOWS: RefCell<Option<(Shared, Door)>> = const { RefCell::new(None) });
-
-    const CANCEL: usize = 0;
-    const NOW: usize = 1;
-
-    /// Ask as ⌘Q does when something would be lost. (Then the quit is cancelled, and goes on once
-    /// the windows have closed.)
-    unsafe extern "C-unwind" fn should_terminate(_this: *mut AnyObject, _cmd: Sel, _app: *mut AnyObject) -> usize {
-        WINDOWS.with(|w| match &*w.borrow() {
-            Some((windows, _)) if windows.would_lose() => {
+fn listen(shared: &Shared, door: &Door) {
+    let (windows, opens, menu) = (shared.clone(), door.clone(), door.clone());
+    ui::app_delegate::extend(ui::app_delegate::Answers {
+        // (With something to lose the quit is cancelled, and goes on once the windows have closed.)
+        may_end: Box::new(move || {
+            let loses = windows.would_lose();
+            if loses {
                 windows.want_quit();
-                if let Some(mtm) = MainThreadMarker::new() {
-                    NSApplication::sharedApplication(mtm).activate();
-                }
-                CANCEL
             }
-            _ => NOW,
-        })
-    }
-
-    unsafe extern "C-unwind" fn open_urls(_this: *mut AnyObject, _cmd: Sel, _app: *mut AnyObject, urls: *mut NSArray<NSURL>) {
-        // SAFETY: AppKit passes an array of URLs, alive for the call.
-        let Some(urls) = (unsafe { urls.as_ref() }) else { return };
-        let paths: Vec<PathBuf> = urls.iter().filter(|u| u.isFileURL()).filter_map(|u| u.path()).map(|p| PathBuf::from(p.to_string())).collect();
-        WINDOWS.with(|w| {
-            if let (Some((_, door)), false) = (&*w.borrow(), paths.is_empty()) {
-                door.ask(Asked::Paths(paths));
-            }
-        });
-    }
-
-    unsafe extern "C-unwind" fn dock_menu(_this: *mut AnyObject, _cmd: Sel, _app: *mut AnyObject) -> *mut AnyObject {
-        WINDOWS.with(|w| w.borrow().as_ref().map_or(std::ptr::null_mut(), |(_, door)| crate::menu::dock_menu(door).cast()))
-    }
-
-    /// Before the event loop runs: what Eshvi-n was started with is opened as it starts.
-    pub fn extend(shared: &Shared, door: &Door) {
-        WINDOWS.with(|w| *w.borrow_mut() = Some((shared.clone(), door.clone())));
-        let Some(mtm) = MainThreadMarker::new() else { return };
-        let app = NSApplication::sharedApplication(mtm);
-        // SAFETY: `delegate` takes nothing and returns an object or nil.
-        let delegate: Option<objc2::rc::Retained<AnyObject>> = unsafe { msg_send![&app, delegate] };
-        let Some(delegate) = delegate else {
-            log::warn!("no app delegate: opening from the Finder and the Dock's Quit aren't handled");
-            return;
-        };
-        let class: *const objc2::runtime::AnyClass = delegate.class();
-        type One<R> = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> R;
-        type Two = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, *mut NSArray<NSURL>);
-        // SAFETY: the functions have the signatures that their type strings say
-        // (`NSApplicationTerminateReply` is an NSUInteger); they are added, never replaced. The
-        // delegate is set again (it is the same one) for AppKit to see what it answers now.
-        unsafe {
-            let methods: [(Sel, Imp, &CStr); 3] = [
-                (sel!(applicationShouldTerminate:), std::mem::transmute::<One<usize>, Imp>(should_terminate), c"Q@:@"),
-                (sel!(application:openURLs:), std::mem::transmute::<Two, Imp>(open_urls), c"v@:@@"),
-                (sel!(applicationDockMenu:), std::mem::transmute::<One<*mut AnyObject>, Imp>(dock_menu), c"@@:@"),
-            ];
-            for (name, imp, types) in methods {
-                if !class_addMethod(class.cast_mut(), name, imp, types.as_ptr()).as_bool() {
-                    log::warn!("winit's delegate answers {name:?} itself");
-                }
-            }
-            let _: () = msg_send![&app, setDelegate: &*delegate];
-        }
-    }
+            !loses
+        }),
+        open: Box::new(move |paths| opens.ask(Asked::Paths(paths))),
+        dock_menu: Some(Box::new(move || crate::menu::dock_menu(&menu))),
+    });
 }
 
 #[cfg(test)]

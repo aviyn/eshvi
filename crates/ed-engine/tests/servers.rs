@@ -423,3 +423,131 @@ fn a_crash_doesnt_keep_anybody_from_typing() {
     app.keys(":LspLog<CR>");
     assert!(app.text().contains("[eshvi] ended: exit status: 3"), "{}", app.text());
 }
+
+#[test]
+fn the_gui_asks_a_server_itself() {
+    let folder = Folder::new();
+    let mut app = with(&folder, "one two\nthree\n", vec![server("a", &[])]);
+    app.keys("w");
+    let ask = |app: &mut App, id, server: &str, command: &str, cursor| {
+        let params = serde_json::json!({ "command": command, "arguments": [{}] });
+        app.send(Command::AskServer { id, server: server.into(), method: "workspace/executeCommand".into(), params, cursor });
+        let of = |app: &App| last(app, |e| if let Event::ServerAnswer { id: i, answer } = e { (*i == id).then(|| answer.clone()) } else { None });
+        app.until("an answer", |a| of(a).is_some());
+        of(app).unwrap()
+    };
+    assert_eq!(ask(&mut app, 1, "fake one", "echo", true).unwrap()[0]["position"], serde_json::json!({ "line": 0, "character": 4 }));
+    assert_eq!(ask(&mut app, 2, "fake one", "what", false), Err("no command what".into()));
+    assert_eq!(ask(&mut app, 3, "another", "echo", false), Err("another isn't running".into()));
+    // Those that run are said when they are others.
+    app.send(Command::Servers(Vec::new()));
+    app.until("none runs", |a| a.news.contains(&Event::Servers(Vec::new())));
+}
+
+fn offers(app: &App) -> Option<(u64, Vec<Offer>)> {
+    last(app, |e| if let Event::Actions { id, all } = e { Some((*id, all.clone())) } else { None })
+}
+
+fn titles(app: &App) -> Vec<String> {
+    offers(app).unwrap().1.into_iter().map(|o| format!("{}: {}", o.kind, o.title)).collect()
+}
+
+#[test]
+fn actions_to_choose_from() {
+    let folder = Folder::new();
+    folder.file("b.fake", "b\n");
+    let mut app = with(&folder, "one wrong two\nmore\n", vec![server("a", &[])]);
+    app.until("it is wrong", |a| a.view().lines[0].problem.is_some());
+    // Of the line that the cursor is in, the fixes first.
+    app.keys("g.");
+    app.until("there is a choice", |a| offers(a).is_some());
+    assert_eq!(titles(&app), ["Quick Fix: Put it right", ": Stamp all files", "Source: Fail"]);
+    let id = offers(&app).unwrap().0;
+    app.send(Command::RunAction { id, index: 0 });
+    app.until("it is right", |a| a.text() == "one right two\nmore");
+    // One is done once.
+    app.keys("u");
+    app.send(Command::RunAction { id, index: 0 });
+    app.settle();
+    assert_eq!(app.text(), "one wrong two\nmore");
+    // Of what is selected. Of this one the server says only then what it is.
+    for keys in ["0veeg.", "0vee:CodeActions<CR>", "0vee<Space>ca"] {
+        app.news.clear();
+        app.keys(keys);
+        app.until("there is a choice", |a| offers(a).is_some());
+        assert_eq!((titles(&app)[1].as_str(), app.frame.as_ref().unwrap().mode), ("Rewrite: Swap", Mode::Normal));
+        app.send(Command::RunAction { id: offers(&app).unwrap().0, index: 1 });
+        app.until("they are swapped", |a| a.text() == "wrong one two\nmore");
+        app.keys("u");
+    }
+    // A command, whose changes the server asks for. They are in other files too.
+    app.news.clear();
+    app.keys("jg.");
+    app.until("there is a choice", |a| offers(a).is_some());
+    assert_eq!(titles(&app), [": Stamp all files", "Source: Fail"]);
+    app.send(Command::RunAction { id: offers(&app).unwrap().0, index: 0 });
+    app.until("they are there", |a| a.text() == "stamp\none wrong two\nmore");
+    assert!(message(&app, "One other file was changed, which isn't saved yet (:wa saves it)"));
+    assert_eq!((app.tabs.len(), folder.read("b.fake").as_str()), (2, "b\n"));
+    app.keys("uoheard<Esc>K");
+    app.until("the server knows", |a| hover(a).is_some_and(|h| h.contains(r#"{"applied":true}"#)));
+    // One that fails says so, and one for a text that isn't there any more does nothing.
+    app.news.clear();
+    app.keys("ug.");
+    app.until("there is a choice", |a| offers(a).is_some());
+    let (id, all) = offers(&app).unwrap();
+    app.send(Command::RunAction { id, index: all.len() - 1 });
+    app.until("it says why", |a| message(a, "no command fail"));
+    app.news.clear();
+    app.keys("g.");
+    app.until("there is a choice", |a| offers(a).is_some());
+    app.keys("x");
+    app.send(Command::RunAction { id: offers(&app).unwrap().0, index: 0 });
+    app.settle();
+    assert!(message(&app, "The text was changed meanwhile, so nothing was done"));
+}
+
+#[test]
+fn without_actions_that_is_said() {
+    let folder = Folder::new();
+    let mut app = with(&folder, "still\n", vec![server("a", &[])]);
+    app.keys("g.");
+    app.until("it says so", |a| message(a, "There is nothing to do here"));
+    app.send(Command::Servers(vec![server("b", &[("FAKE_CANNOT", "codeActionProvider")])]));
+    app.until("it can't", |a| last(a, |e| if let Event::Servers(s) = e { Some(s.len()) } else { None }) == Some(1));
+    app.keys("g.");
+    app.until("it says so", |a| message(a, "b can't do that"));
+}
+
+/// The first line with its hints in brackets.
+fn hinted(app: &App) -> String {
+    let line = &app.view().lines[0];
+    let mut text = line.text.to_string();
+    line.hints.iter().rev().for_each(|h| text.insert_str(h.at.byte as usize, &format!("[{}]", h.text)));
+    text
+}
+
+#[test]
+fn hints_between_the_words() {
+    let folder = Folder::new();
+    let more = "x\n".repeat(500);
+    let mut app = with(&folder, &format!("let a = f(1)\n{more}let z\n"), vec![server("a", &[])]);
+    app.until("they are there", |a| hinted(a) == "let a[: fake] = f([it: ]1)");
+    // They stay with their text, and come for what is new.
+    app.keys("wab<Esc>");
+    assert_eq!(hinted(&app), "let ab[: fake] = f([it: ]1)");
+    app.keys("Olet c<Esc>");
+    app.until("the new one is there", |a| hinted(a) == "let c[: fake]");
+    // Far away they are asked for once that shows.
+    app.keys("G");
+    app.until("it is there", |a| a.view().lines.last().is_some_and(|l| l.hints.len() == 1));
+    app.keys(":set noinlayhints<CR>");
+    app.until("they are gone", |a| a.view().lines.iter().all(|l| l.hints.is_empty()));
+    app.keys("gg");
+    app.settle();
+    assert_eq!(hinted(&app), "let c");
+    app.send(Command::Do(Do::Hints));
+    app.until("they are back", |a| hinted(a) == "let c[: fake]");
+    app.send(Command::Servers(vec![]));
+    app.until("nobody says them", |a| hinted(a) == "let c");
+}

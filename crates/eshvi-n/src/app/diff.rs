@@ -133,6 +133,8 @@ impl VimApp {
                 self.bridge.send(UiCommand::Lua { code: "return Eshvi.open_at(...)".into(), args });
                 self.set_focus(Focus::Editor);
             }
+            // (Neovim's window doesn't let the view be typed in.)
+            Action::Typing { .. } => {}
             Action::Command => {
                 // Neovim's command line: the keyboard is Neovim's for it (not
                 // `set_focus`, which would give it back to the view).

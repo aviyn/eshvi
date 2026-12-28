@@ -135,6 +135,7 @@ impl Window {
             }
             match event {
                 Event::Key { key: Key::Escape, pressed: true, .. } if self.drag.is_some() || self.scrollbars.dragging() => self.end_drag(),
+                Event::Key { key: Key::Escape, pressed: true, modifiers, .. } if modifiers.is_none() && keys.is_empty() && self.leaves_page() => {}
                 Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
                     if key == Key::Escape {
                         self.messages.dismiss_all(&mut self.editor);
@@ -191,6 +192,8 @@ impl Window {
                     if let Some(action) = self.scm.view.key(*key, *modifiers) {
                         self.scm_action(ctx, action);
                     }
+                } else if let SideView::Tree(id) = self.side {
+                    self.tree_key(ctx, id, *key, *modifiers);
                 } else if let Some(action) = self.explorer.key(*key, *modifiers) {
                     self.explorer_action(ctx, action);
                 }

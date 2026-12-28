@@ -23,10 +23,7 @@ use crate::problems::{self, Severity};
 use crate::terminal_view::{Look, TerminalView};
 use crate::tree_view;
 pub(super) use ui::bottom_panel::{BottomPanel, View};
-use ui::bottom_panel::{clamp_height, Hit, PanelLook, TabState};
-
-/// What stands between a restored terminal's old lines and its new shell's.
-const RESTORED: &str = "\x1b[0;2m── restored from the last session ──\x1b[0m\r\n";
+use ui::bottom_panel::{clamp_height, Hit, PanelLook, TabState, RESTORED};
 
 impl VimApp {
     /// The panel is on screen.

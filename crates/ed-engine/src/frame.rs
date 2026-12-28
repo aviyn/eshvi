@@ -17,6 +17,7 @@ pub fn frame(core: &Core, colors: &Colors, changes: &Changes, help: &Help) -> Fr
         mode: core.mode(),
         zoomed: core.zoomed(),
         recording: core.recording(),
+        inlay_hints: core.wants_hints(),
     }
 }
 
@@ -27,6 +28,7 @@ fn view_frame(core: &Core, colors: &Colors, changes: &Changes, help: &Help, view
     let line = |n| StyledLine {
         number: n as u32,
         text: core.text_of_line(file, n).into(),
+        hints: core.hints_on(file, n).to_vec(),
         spans: colors.on(file, n).to_vec(),
         problem: None,
         change: changes.on(file, n),

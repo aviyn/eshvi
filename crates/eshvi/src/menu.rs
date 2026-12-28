@@ -23,9 +23,15 @@ pub enum Act {
     FindNext,
     FindPrevious,
     FindInFiles,
+    AddMatch,
+    CursorAbove,
+    CursorBelow,
     SideBar,
     Explorer,
     SourceControl,
+    Preview,
+    PreviewBeside,
+    Outline,
     Panel,
     Problems,
     GitOutput,
@@ -48,6 +54,8 @@ pub enum Act {
     GoToProblem,
     NextProblem,
     PreviousProblem,
+    CodeActions,
+    InlayHints,
     NextChange,
     PreviousChange,
     StageChange,
@@ -122,6 +130,12 @@ pub const MENUS: [(&str, &[Item]); 6] = [
             Of("Find Previous", "⇧⌘G", Act::FindPrevious),
             Of("Find in Files…", "⇧⌘F", Act::FindInFiles),
             Line,
+            Of("Add Cursor at Next Match", "⌘D", Act::AddMatch),
+            Of("Add Cursor Above", "⌥⌘↑", Act::CursorAbove),
+            Of("Add Cursor Below", "⌥⌘↓", Act::CursorBelow),
+            Line,
+            Of("Code Actions…", "⌘.", Act::CodeActions),
+            Line,
             Of("Stage Change", "", Act::StageChange),
             Of("Undo Change", "", Act::UndoChange),
         ],
@@ -132,6 +146,10 @@ pub const MENUS: [(&str, &[Item]); 6] = [
             Of("Side Bar", "⌘B", Act::SideBar),
             Of("Explorer", "⇧⌘E", Act::Explorer),
             Of("Source Control", "⌃⇧G", Act::SourceControl),
+            Of("Outline", "", Act::Outline),
+            Line,
+            Of("Markdown Preview", "⇧⌘V", Act::Preview),
+            Of("Markdown Preview Beside", "⌥⇧⌘V", Act::PreviewBeside),
             Line,
             Of("Panel", "⌘J", Act::Panel),
             Of("Problems", "⇧⌘M", Act::Problems),
@@ -141,6 +159,8 @@ pub const MENUS: [(&str, &[Item]); 6] = [
             Of("Agent", "⌥⌘B", Act::Agent),
             Of("Maximize Agent Panel", "⇧⌥⌘B", Act::MaximizeAgent),
             Of("Send to Agent", "⌥⌘K", Act::SendToAgent),
+            Line,
+            Of("Inlay Hints", "", Act::InlayHints),
             Line,
             Of("Fold", "⌥⌘[", Act::Fold),
             Of("Unfold", "⌥⌘]", Act::Unfold),
@@ -206,6 +226,8 @@ pub fn of_key(key: egui::Key, m: egui::Modifiers) -> Option<Act> {
     let name = match function {
         Some(name) => name.to_owned(),
         // (⌃ and a letter are Vim's own, but not with ⇧.)
+        None if key == egui::Key::ArrowUp => "↑".into(),
+        None if key == egui::Key::ArrowDown => "↓".into(),
         None if m.mac_cmd || (m.ctrl && (m.shift || key == egui::Key::Backtick)) => ui::input::key_char(key, false)?.to_ascii_uppercase().to_string(),
         None => return None,
     };
@@ -225,7 +247,7 @@ pub struct ItemState {
 
 /// The panels' items, which have a mark while it is shown.
 pub fn is_toggle(act: Act) -> bool {
-    matches!(act, Act::SideBar | Act::Explorer | Act::SourceControl | Act::Panel | Act::Problems | Act::GitOutput | Act::Terminal | Act::Agent | Act::MaximizeAgent)
+    matches!(act, Act::SideBar | Act::Explorer | Act::SourceControl | Act::Outline | Act::Preview | Act::InlayHints | Act::Panel | Act::Problems | Act::GitOutput | Act::Terminal | Act::Agent | Act::MaximizeAgent)
 }
 
 #[cfg(target_os = "macos")]

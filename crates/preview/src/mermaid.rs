@@ -2,7 +2,7 @@
 //! (merman lays them out like Mermaid does). A diagram takes a while to lay out, so it is
 //! rendered on a thread of its own, one at a time, and kept by what it was drawn with.
 
-use crate::popup::mix;
+use ui::popup::mix;
 use egui::{Color32, Context, Vec2};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};

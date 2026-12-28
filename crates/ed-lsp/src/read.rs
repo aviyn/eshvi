@@ -3,11 +3,11 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use ed_proto::{Diagnostic, Parameter, Pos, Severity, Signature, Signatures};
+use ed_proto::{Diagnostic, Hint, Parameter, Pos, Severity, Signature, Signatures, Symbol};
 use ropey::Rope;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::position::{self, Encoding};
 use crate::uri;
@@ -23,21 +23,6 @@ pub struct Location {
     pub end: Pos,
     /// The line it starts in.
     pub line: String,
-}
-
-/// A name that a file defines.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Symbol {
-    pub name: String,
-    pub detail: String,
-    pub kind: &'static str,
-    /// All of it, with its body.
-    pub start: Pos,
-    pub end: Pos,
-    /// Its name.
-    pub at: Pos,
-    /// How many others it is in.
-    pub depth: usize,
 }
 
 /// What a word can be completed to.
@@ -63,6 +48,21 @@ pub struct Item {
     /// Changes elsewhere that go with it, such as an import.
     pub more: Vec<Change>,
     /// As the server said it.
+    pub(crate) raw: Value,
+}
+
+/// Something that a server can do for a part of a file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Action {
+    pub title: String,
+    /// `quickfix`, `refactor.extract`, …; empty if it isn't said.
+    pub kind: String,
+    /// The most likely one to want.
+    pub preferred: bool,
+    /// Whose it is, and which run of that.
+    pub(crate) server: u64,
+    pub(crate) run: u64,
+    /// As the server said it: an action, or only a command.
     pub(crate) raw: Value,
 }
 
@@ -255,8 +255,42 @@ pub fn changes(value: &Value, text: &Rope, encoding: Encoding) -> Vec<Change> {
     list(value).filter_map(|e| position::change(text, &e["range"], e["newText"].as_str()?, encoding)).collect()
 }
 
+/// The actions of `server`. Those that can't be done now are left out.
+pub fn actions(value: &Value, server: u64, run: u64) -> Vec<Action> {
+    let one = |a: &Value| {
+        let title = a["title"].as_str()?.split('\n').next()?.trim().to_owned();
+        let can = !title.is_empty() && a["disabled"].is_null();
+        can.then(|| Action { title, kind: text(&a["kind"]), preferred: a["isPreferred"] == true, server, run, raw: a.clone() })
+    };
+    list(value).filter_map(one).collect()
+}
+
+/// The command of an action, or the one that is all of it.
+pub fn command(action: &Value) -> Option<&Value> {
+    [action, &action["command"]].into_iter().find(|c| c["command"].is_string())
+}
+
+pub fn hints(value: &Value, text: &Rope, encoding: Encoding) -> Vec<Hint> {
+    let one = |h: &Value| {
+        let at = position::range(text, &json!({ "start": h["position"], "end": h["position"] }), encoding)?.start;
+        let label = match &h["label"] {
+            Value::String(s) => s.clone(),
+            parts => list(parts).filter_map(|p| p["value"].as_str()).collect(),
+        };
+        // (It is drawn in a line.)
+        let label: String = label.trim().chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+        let space = |name: &str| if h[name] == true { " " } else { "" };
+        // (2: the name of a parameter.)
+        (!label.is_empty()).then(|| Hint { at, text: format!("{}{label}{}", space("paddingLeft"), space("paddingRight")).into(), of_next: h["kind"] == 2 })
+    };
+    let mut all: Vec<Hint> = list(value).filter_map(one).collect();
+    all.sort_by_key(|h| h.at);
+    all
+}
+
 /// A `WorkspaceEdit`: the changes to each file. An error is what it needs that can't be done.
-pub fn workspace_edit(value: &Value, encoding: Encoding, texts: &mut Texts) -> Result<Vec<(PathBuf, Vec<Change>)>, String> {
+/// `old`: whether there is a newer text of a file than the one with that number.
+pub fn workspace_edit(value: &Value, encoding: Encoding, texts: &mut Texts, old: &dyn Fn(&Path, u64) -> bool) -> Result<Vec<(PathBuf, Vec<Change>)>, String> {
     let mut out: Vec<(PathBuf, Vec<Change>)> = Vec::new();
     let mut add = |uri: &str, edits: &Value| {
         let path = uri::path(uri).ok_or_else(|| format!("{uri} would change, which isn't a file"))?;
@@ -273,7 +307,15 @@ pub fn workspace_edit(value: &Value, encoding: Encoding, texts: &mut Texts) -> R
             if change["kind"].is_string() {
                 return Err("it would create, rename or delete files too, which Eshvi can't do for a server".into());
             }
-            add(change["textDocument"]["uri"].as_str().unwrap_or_default(), &change["edits"])?;
+            let of = &change["textDocument"];
+            let uri = of["uri"].as_str().unwrap_or_default();
+            // (Some always say 0.)
+            if let (Some(path), Some(version @ 1..)) = (uri::path(uri), of["version"].as_u64()) {
+                if old(&path, version) {
+                    return Err("The text was changed meanwhile, so nothing was done".into());
+                }
+            }
+            add(uri, &change["edits"])?;
         }
     } else {
         for (uri, edits) in value["changes"].as_object().into_iter().flatten() {
@@ -473,15 +515,43 @@ mod tests {
     #[test]
     fn changes_to_several_files() {
         let open = |path: &std::path::Path| (path == std::path::Path::new("/a")).then(|| Rope::from_str("one two"));
+        let old = |_: &Path, version| version < 3;
         let mut texts = Texts { open: &open, read: HashMap::new() };
         let edits = json!([{ "range": range((0, 4), (0, 7)), "newText": "2" }]);
         let is = Ok(vec![(PathBuf::from("/a"), vec![(Pos::new(0, 4)..Pos::new(0, 7), "2".to_owned())])]);
-        assert_eq!(workspace_edit(&json!({ "changes": { "file:///a": edits } }), Encoding::Utf8, &mut texts), is);
-        let document = json!({ "textDocument": { "uri": "file:///a", "version": 1 }, "edits": edits });
-        assert_eq!(workspace_edit(&json!({ "documentChanges": [document] }), Encoding::Utf8, &mut texts), is);
+        assert_eq!(workspace_edit(&json!({ "changes": { "file:///a": edits } }), Encoding::Utf8, &mut texts, &old), is);
+        let document = json!({ "textDocument": { "uri": "file:///a", "version": 3 }, "edits": edits });
+        assert_eq!(workspace_edit(&json!({ "documentChanges": [document] }), Encoding::Utf8, &mut texts, &old), is);
+        let late = json!({ "textDocument": { "uri": "file:///a", "version": 2 }, "edits": edits });
+        assert!(workspace_edit(&json!({ "documentChanges": [late] }), Encoding::Utf8, &mut texts, &old).unwrap_err().contains("meanwhile"));
         let moving = json!({ "documentChanges": [document, { "kind": "rename", "oldUri": "file:///a", "newUri": "file:///b" }] });
-        assert!(workspace_edit(&moving, Encoding::Utf8, &mut texts).unwrap_err().contains("rename"));
-        assert!(workspace_edit(&json!({ "changes": { "file:///no/such/file": edits } }), Encoding::Utf8, &mut texts).unwrap_err().contains("can't be read"));
-        assert_eq!(workspace_edit(&Value::Null, Encoding::Utf8, &mut texts), Ok(vec![]));
+        assert!(workspace_edit(&moving, Encoding::Utf8, &mut texts, &old).unwrap_err().contains("rename"));
+        assert!(workspace_edit(&json!({ "changes": { "file:///no/such/file": edits } }), Encoding::Utf8, &mut texts, &old).unwrap_err().contains("can't be read"));
+        assert_eq!(workspace_edit(&Value::Null, Encoding::Utf8, &mut texts, &old), Ok(vec![]));
+    }
+    #[test]
+    fn actions_and_commands() {
+        let all = json!([
+            { "title": "Import x", "kind": "quickfix", "isPreferred": true, "edit": {} },
+            { "title": "Run\nit", "command": "run", "arguments": [1] },
+            { "title": "Inline", "disabled": { "reason": "it is used twice" } },
+            { "title": "Both", "kind": "refactor", "edit": {}, "command": { "title": "", "command": "after" } },
+            {},
+        ]);
+        let all = actions(&all, 1, 2);
+        let said: Vec<_> = all.iter().map(|a| (&*a.title, &*a.kind, a.preferred, command(&a.raw).map(|c| c["command"].as_str().unwrap()))).collect();
+        assert_eq!(said, [("Import x", "quickfix", true, None), ("Run", "", false, Some("run")), ("Both", "refactor", false, Some("after"))]);
+    }
+
+    #[test]
+    fn hints_in_the_order_of_the_text() {
+        let text = Rope::from_str("let 😀 = f(1);");
+        let all = json!([
+            { "position": { "line": 0, "character": 11 }, "label": [{ "value": "of" }, { "value": ":" }], "paddingRight": true, "kind": 2 },
+            { "position": { "line": 0, "character": 6 }, "label": ": i32\n", "paddingLeft": true },
+            { "position": { "line": 0, "character": 6 }, "label": "" },
+        ]);
+        let hint = |byte, text: &str, of_next| Hint { at: Pos::new(0, byte), text: text.into(), of_next };
+        assert_eq!(hints(&all, &text, Encoding::Utf16), [hint(8, " : i32", false), hint(13, "of: ", true)]);
     }
 }

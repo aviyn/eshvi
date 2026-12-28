@@ -79,6 +79,27 @@ impl Window {
         }
     }
 
+    /// Files and folders opened from the Finder, and the Dock's Quit.
+    pub(super) fn follow_outside(&mut self, ctx: &egui::Context) {
+        let would_lose = !self.leaving && (self.tabs.iter().any(|t| t.modified) || self.typing_in_diff() || self.what_ends().is_some());
+        // (A question that is there already is answered first.)
+        if self.outside.take_quit(would_lose) && self.questions.is_empty() && self.dialog.is_none() {
+            self.quit();
+        }
+        let paths = self.outside.take_paths();
+        if paths.is_empty() {
+            return;
+        }
+        let (folders, files): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| p.is_dir());
+        if let Some(folder) = folders.into_iter().next() {
+            self.show_folder(ctx, folder);
+        }
+        if !files.is_empty() {
+            self.go_to_text();
+        }
+        files.into_iter().for_each(|path| self.send(Command::Open { path, at: None, beside: None }));
+    }
+
     pub(super) fn show_question(&mut self, ctx: &egui::Context) {
         let Some(question) = self.questions.front() else { return };
         let theme = PopupTheme::from_editor(&self.editor);

@@ -8,7 +8,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use crate::{Area, Completion, Cursor, Diagnostic, Divider, FileId, Mode, Picker, PickerItem, Popup, Pos, Problems, Progress, Scope, Server, Severity, Side, Signatures, ViewId};
+use serde_json::Value;
+
+use crate::{Area, Arrangement, Completion, Cursor, Diagnostic, Divider, FileId, Hint, Mode, Names, Offer, Picker, PickerItem, Popup, Pos, Problems, Progress, Running, Scope, Server, Severity, Side, Signatures, ViewId};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -32,6 +34,8 @@ pub enum Command {
     /// is from the window's folder.
     Open { path: PathBuf, at: Option<Pos>, beside: Option<(ViewId, Side)> },
     SaveAs(PathBuf),
+    /// Write an open file (`Event::Saved`, or a message that says why not).
+    Save(FileId),
     SelectTab(FileId),
     /// Show an open file in a split, or in a new one beside it, which is active then.
     ShowFile { file: FileId, view: ViewId, beside: Option<Side> },
@@ -65,8 +69,22 @@ pub enum Command {
     Complete(usize),
     /// Something else is typed in a picker that is `live`. The answer has the same number.
     PickerQuery { id: u64, text: String },
+    /// Do this one of what `Event::Actions` offered.
+    RunAction { id: u64, index: usize },
+    /// Ask a language server something that Eshvi knows nothing about (`ServerAnswer` has the same
+    /// number). `server` is what it calls itself. `cursor`: also say what file and place the
+    /// cursor is at, in the first of `arguments` if there are any.
+    AskServer { id: u64, server: String, method: String, params: Value, cursor: bool },
     /// From now on say what all problems are (`ProblemList`), or don't any more.
     ListProblems(bool),
+    /// From now on say which files are open and how the window is divided (`Arranged`).
+    FollowArrangement,
+    /// Open these files in these splits, in a window that has nothing in it yet.
+    Arrange(Arrangement),
+    /// From now on say what the cursor of the active split is on (`Selected`), or don't any more.
+    FollowSelection(bool),
+    /// From now on say what the whole text of these files is (`Text`), and of no others.
+    FollowTexts(Vec<FileId>),
     /// Look whether files were changed on disk (the window has the keyboard again).
     CheckFiles,
     Quit(Unsaved),
@@ -86,6 +104,10 @@ pub enum Do {
     Find,
     FindNext,
     FindPrevious,
+    /// Another cursor: at the next place with the word or the selection, or in the next line.
+    AddMatch,
+    CursorAbove,
+    CursorBelow,
     NextTab,
     PreviousTab,
     SplitRight,
@@ -99,6 +121,10 @@ pub enum Do {
     References,
     NextProblem,
     PreviousProblem,
+    /// Choose something that a language server can do here.
+    Actions,
+    /// Show hints, or don't.
+    Hints,
     /// Go to what is different from what git has, and stage or undo that.
     NextChange,
     PreviousChange,
@@ -121,6 +147,8 @@ pub enum Press {
     Extend,
     /// It moved with the button down.
     Drag,
+    /// With Option: another cursor there, or without the one that is.
+    Add,
 }
 
 /// What happens to changes that aren't saved.
@@ -176,6 +204,8 @@ pub enum Event {
     Grep(Grep),
     /// `:Explorer` and its like: show it, with the keyboard, or hide it if it has that.
     Panel(Panel),
+    /// `:Hierarchy` and its like.
+    Design(Design),
     /// `Ctrl-w` with `h`, `j`, `k` or `l` where there is no split that way: to what is there.
     Leave(Side),
     /// `:ConfigReload`: run `init.lua` again, and read `config.toml`.
@@ -186,15 +216,32 @@ pub enum Event {
     Pick(Picker),
     /// What there is for the `PickerQuery` with this number.
     PickerItems { id: u64, items: Vec<PickerItem> },
+    /// Choose one of these to be done (`RunAction`).
+    Actions { id: u64, all: Vec<Offer> },
     /// About what the cursor is on, or nothing any more.
     Popup(Option<Popup>),
     /// The call that is being typed, for the cursor of the active split.
     Signatures(Option<Signatures>),
     Completion(Option<Completion>),
+    /// What the active file defines, when that is another thing.
+    Names(Names),
     /// The files that have problems, open or not.
     Problems(Vec<Problems>),
     /// All of them, by file, while `ListProblems` has it so.
     ProblemList(Vec<(PathBuf, Vec<Diagnostic>)>),
+    /// After `FollowArrangement`, when it is another one.
+    Arranged(Arrangement),
+    /// What is selected, when that is another thing, while `FollowSelection` has it so. Nothing
+    /// is said of a file without a name.
+    Selected(Selected),
+    /// The whole text of a file of `FollowTexts`, now or after it was changed.
+    Text { file: FileId, text: String },
+    /// What a server said to `AskServer`, or why there is no answer.
+    ServerAnswer { id: u64, answer: Result<Value, String> },
+    /// A server said something that Eshvi knows nothing about.
+    ServerSaid { server: String, method: String, params: Value },
+    /// The language servers that run, when they are others.
+    Servers(Vec<Running>),
     /// What the language servers work on.
     Progress(Vec<Progress>),
     /// The engine is through: close the window.
@@ -205,6 +252,8 @@ pub enum Event {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Panel {
     Explorer,
+    /// The names of the active file, below the explorer.
+    Outline(Pane),
     SourceControl,
     /// The one at the bottom, with the terminals.
     Bottom,
@@ -222,6 +271,60 @@ pub enum Panel {
     /// The active file for the agent to look at, or these lines of it (from 0, the last one with
     /// them).
     SendToAgent(Option<(u32, u32)>),
+    /// The edit that an agent waits for an answer about.
+    ProposedEdit,
+    /// The active file's Markdown as a page, in its place or beside it, or no longer.
+    Preview { beside: bool },
+}
+
+/// What to do with a part of the side bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pane {
+    Toggle,
+    Show,
+    Hide,
+    /// Show it, with the keyboard, or give that back to the text.
+    Focus,
+}
+
+/// What to do with a chip's design (`:Hierarchy`, `:TraceDrivers` and so on).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Design {
+    Hierarchy,
+    /// Look for a part of the hierarchy.
+    Search,
+    /// What drives the signal at the cursor, or reads it.
+    Trace(Signal),
+    /// The same past all wires and ports, where it is made or used.
+    Endpoints(Signal),
+    /// To where this module's instance is.
+    Up,
+    /// The instance that the module at the cursor is looked at as.
+    Select,
+    /// The file of the design's top, or this one.
+    Top(Option<String>),
+    /// The list of the design's files.
+    Build(String),
+    /// Show what is at the cursor in the waveforms, with all that is in it or not.
+    AddToWaves { all: bool },
+    OpenWaveform(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Signal {
+    Drivers,
+    Loads,
+}
+
+/// What is selected in the active split, or where its cursor is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Selected {
+    pub path: PathBuf,
+    /// Lines and what is before the place in them, from 0 and in UTF-16, as others count it.
+    pub start: (u32, u32),
+    pub end: (u32, u32),
+    /// `None`: nothing is selected.
+    pub text: Option<String>,
 }
 
 /// What a search in files starts with.
@@ -271,6 +374,8 @@ pub struct Frame {
     pub zoomed: bool,
     /// The register that a macro is recorded into.
     pub recording: Option<char>,
+    /// Hints are to be shown, where there are any.
+    pub inlay_hints: bool,
 }
 
 /// What a split shows.
@@ -307,6 +412,8 @@ pub struct StyledLine {
     /// From 0.
     pub number: u32,
     pub text: Arc<str>,
+    /// What is shown between its characters.
+    pub hints: Vec<Hint>,
     /// In the order they go on top of each other.
     pub spans: Vec<Span>,
     /// The worst that is wrong in it.

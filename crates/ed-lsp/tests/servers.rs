@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ed_lsp::{fake, Answer, Config, News, Question, Servers};
-use ed_proto::{Edit, FileId, Pos};
+use ed_proto::{Edit, FileId, Hint, Pos, Running};
 use ropey::Rope;
 use serde_json::json;
 
@@ -343,4 +343,87 @@ fn no_process_is_left() {
         assert!(Instant::now() < end, "{before} and still {}", children());
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn a_server_is_asked_for_what_is_not_known_here() {
+    let mut e = Editor::one(&[("FAKE_UTF16", "1")], "one\n😀two");
+    let commands = ["echo", "show", "fail", "stamp"].map(String::from).to_vec();
+    assert_eq!(e.servers.running(), [Running { name: "fake one".into(), root: e.folder.0.join("work"), commands, utf8: false }]);
+    let uri = ed_lsp::uri::of(&e.path(0));
+    let ask = |e: &mut Editor, command: &str, arguments, at| {
+        let ask = e.servers.ask_server("fake one", "workspace/executeCommand", json!({ "command": command, "arguments": arguments }), FileId(0), at).unwrap();
+        e.answers(ask).0.pop().unwrap()
+    };
+    // With the place as the server counts.
+    let answer = ask(&mut e, "echo", json!([{ "more": 1 }]), Some(Pos::new(1, 4)));
+    assert_eq!(answer, Answer::Other(Ok(json!([{ "more": 1, "textDocument": { "uri": uri }, "position": { "line": 1, "character": 2 } }]))));
+    assert_eq!(ask(&mut e, "nothing", json!([]), None), Answer::Other(Err("no command nothing".into())));
+    assert_eq!(e.servers.ask_server("fake", "x", json!({}), FileId(0), None), Err("fake isn't running".into()));
+    // What it says and wants by itself.
+    ask(&mut e, "show", json!([uri]), None);
+    let shown = |n: &News| matches!(n, News::Show(at) if at.start == Pos::new(1, 4) && at.line == "😀two");
+    let said = News::Said { server: "fake one".into(), method: "fake/shown".into(), params: json!({ "what": uri }) };
+    e.until("it says so", |e| e.news.iter().any(shown) && e.news.contains(&said));
+}
+
+#[test]
+fn actions_edits_and_commands() {
+    let mut e = Editor::one(&[("FAKE_UTF16", "1")], "one\n😀 wrong two");
+    e.until("it is wrong", |e| !e.wrong(0).is_empty());
+    // (What is wrong is where it is by now.)
+    e.change(0, "one", "one more");
+    e.change(0, "😀", "😀😀");
+    let part = e.at("wrong")..e.at("two");
+    let Answer::Actions(all) = e.ask(Question::Actions(part.start..Pos::new(1, 17))) else { panic!() };
+    assert_eq!(all.iter().map(|a| (&*a.title, &*a.kind, a.preferred)).collect::<Vec<_>>(), [
+        ("Swap", "refactor.rewrite", false),
+        ("Put it right", "quickfix", true),
+        ("Stamp all files", "", false),
+        ("Fail", "source", false),
+    ]);
+    let path = e.path(0);
+    let choose = |e: &mut Editor, n: usize| {
+        let ask = e.servers.choose(FileId(0), &all[n]).unwrap();
+        e.answers(ask).0.pop().unwrap()
+    };
+    let change = |to: Pos, new: &str| vec![(path.clone(), vec![(part.start..to, new.to_owned())])];
+    assert_eq!(choose(&mut e, 0), Answer::Action { changes: change(Pos::new(1, 17), "tw wrong"), command: None });
+    assert_eq!(choose(&mut e, 1), Answer::Action { changes: change(Pos::new(1, 14), "right"), command: None });
+    let Answer::Action { changes, command: Some(fail) } = choose(&mut e, 3) else { panic!() };
+    assert!(changes.is_empty());
+    let ask = e.servers.run_command(&all[3], &fail).unwrap();
+    assert_eq!(e.answers(ask).0, [Answer::Other(Err("no command fail".into()))]);
+    // One that wants the changes itself, and hears of it.
+    let Answer::Action { command: Some(stamp), .. } = choose(&mut e, 2) else { panic!() };
+    e.servers.run_command(&all[2], &stamp).unwrap();
+    e.until("it wants them", |e| e.news.iter().any(|n| matches!(n, News::Change { .. })));
+    let (by, changes) = e.news.iter().find_map(|n| if let News::Change { by, changes } = n { Some((by.clone(), changes.clone())) } else { None }).unwrap();
+    assert_eq!(changes, [(path.clone(), vec![(Pos::default()..Pos::default(), "stamp\n".to_owned())])]);
+    e.servers.changed(&by, Err("no".into()));
+    e.change(0, "one more", "heard");
+    assert!(e.hover("heard").contains(r#"{"applied":false,"failureReason":"no"}"#));
+    // Those of a server that was started again are of no use.
+    e.servers.restart(None);
+    assert_eq!(e.servers.choose(FileId(0), &all[0]), Err("The language server was started again meanwhile".into()));
+}
+
+#[test]
+fn hints_are_moved_along() {
+    let mut e = Editor::one(&[("FAKE_UTF16", "1")], "😀 let a = f(1)\nlet b = 2");
+    let ask = e.servers.ask(FileId(0), &Question::Hints(Pos::default()..Pos::new(0, 3))).unwrap();
+    e.change(0, "😀", "😀😀");
+    let (answers, stale) = e.answers(ask);
+    let hint = |byte, text: &str, of_next| Hint { at: Pos::new(0, byte), text: text.into(), of_next };
+    assert_eq!((answers, stale), (vec![Answer::Hints(vec![hint(14, ": fake", false), hint(19, "it: ", true)])], true));
+}
+
+#[test]
+fn a_server_that_needs_a_project_starts_only_in_one() {
+    let config = || Config { needs_root: true, ..server("fake", &[]) };
+    let mut e = Editor::new(vec![config()], &["one"]);
+    assert!(e.servers.info(FileId(0)).contains("not needed yet"), "{}", e.servers.info(FileId(0)));
+    std::fs::write(e.folder.0.join("work/.root"), "").unwrap();
+    e.open("two");
+    e.until("it runs", |e| e.servers.can(FileId(1), "hoverProvider"));
 }

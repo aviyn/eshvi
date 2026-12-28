@@ -9,7 +9,7 @@ use super::*;
 const AGENT: &str = "#!/bin/sh\nprintf '\\033[2J\\033[H'\necho \"here: $(basename \"$PWD\")\"\nwhile IFS= read -r line; do\n  case \"$line\" in @*) echo \"told: $line\";; *) eval \"$line\";; esac\ndone\n";
 
 /// A folder with that agent.
-fn home(files: &[(&str, &str)]) -> Home {
+pub(super) fn home(files: &[(&str, &str)]) -> Home {
     use std::os::unix::fs::PermissionsExt;
     let home = Home::new(files);
     home.write("bin/claude", AGENT);
@@ -20,7 +20,7 @@ fn home(files: &[(&str, &str)]) -> Home {
     home
 }
 
-const FILES: &[(&str, &str)] = &[("work/a.txt", "one\ntwo\nthree\n"), ("work/b c.txt", "b\n")];
+pub(super) const FILES: &[(&str, &str)] = &[("work/a.txt", "one\ntwo\nthree\n"), ("work/b c.txt", "b\n")];
 
 #[derive(Debug)]
 struct Dropped(PathBuf);
@@ -36,7 +36,7 @@ impl egui::DroppedFile for Dropped {
 }
 
 /// What the agent that shows says.
-fn says(w: &Window) -> String {
+pub(super) fn says(w: &Window) -> String {
     let panel = &w.agents.panel;
     let Some(view) = panel.tabs.current.and_then(|id| panel.views.get(&id)) else { return String::new() };
     let size = view.terminal().size();
@@ -53,12 +53,12 @@ fn fills(w: &Window) -> bool {
 }
 
 impl Win {
-    fn agent(&mut self) {
+    pub(super) fn agent(&mut self) {
         self.act(Act::Agent);
         self.until("the agent is there", |w| w.focus.in_agent() && says(w).contains("here: work"));
     }
 
-    fn tell(&mut self, text: &str) {
+    pub(super) fn tell(&mut self, text: &str) {
         self.typed(text);
         self.key(Key::Enter, Modifiers::NONE);
     }

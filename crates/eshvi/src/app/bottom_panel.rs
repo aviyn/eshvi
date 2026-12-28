@@ -83,11 +83,12 @@ fn entered(placed: &[Placed], active: Option<ViewId>, dir: Dir) -> Option<ViewId
     active.filter(|a| there.contains(a)).or(there.first().copied())
 }
 
-/// Start a program in a terminal.
-pub(super) fn spawn(config: &config::Terminal, ctx: &egui::Context, argv: Vec<String>, cwd: PathBuf, env: Vec<(String, String)>, size: term::Size) -> std::io::Result<term::Terminal> {
+/// Start a program in a terminal, under the text `before`.
+pub(super) fn spawn(config: &config::Terminal, ctx: &egui::Context, argv: Vec<String>, cwd: PathBuf, env: Vec<(String, String)>, size: term::Size, before: Option<String>) -> std::io::Result<term::Terminal> {
     let mut options = term::SpawnOptions::new(argv, size);
     options.cwd = Some(cwd);
     options.env = env;
+    options.before = before;
     options.scrollback = config.scrollback;
     options.keys = term::keys::KeyOptions { option_as_meta: config.option_as_meta };
     options.wake = Some(Arc::new(super::repaint(ctx)));
@@ -133,12 +134,15 @@ impl Window {
     pub(super) fn toggle_panel(&mut self, ctx: &egui::Context, what: Panel) {
         let view = match what {
             Panel::Explorer => return self.toggle_side(side_bar::SideView::Explorer),
+            Panel::Preview { beside } => return self.toggle_page(beside),
+            Panel::Outline(what) => return self.outline_command(what),
             Panel::SourceControl => return self.toggle_side(side_bar::SideView::Git),
             Panel::NewTerminal => return self.new_terminal(ctx, false),
             Panel::Agent => return self.toggle_agents(ctx),
             Panel::NewAgent => return self.new_agent(ctx, None),
             Panel::MaximizeAgent => return self.maximize_agents(ctx),
             Panel::SendToAgent(lines) => return self.send_active(lines),
+            Panel::ProposedEdit => return self.show_proposals(ctx),
             // (Behind the agent it isn't seen: it is wanted, not hidden.)
             _ if self.agent_maximized() => {
                 self.reveal_text();
@@ -331,16 +335,24 @@ impl Window {
     }
 
     pub(super) fn terminal_in(&mut self, ctx: &egui::Context, dir: PathBuf, beside: bool) {
+        if let Some(id) = self.add_terminal(ctx, dir, beside, "".into()) {
+            self.bottom.panel.shown = true;
+            self.bottom.panel.view = View::Terminals;
+            self.set_focus(Focus::Terminal(id));
+        }
+    }
+
+    /// Start a terminal under the `text` that was in one. Why not, if it doesn't start.
+    pub(super) fn add_terminal(&mut self, ctx: &egui::Context, dir: PathBuf, beside: bool, text: Arc<str>) -> Option<u64> {
         let config = &self.config.terminal;
         let size = term::Size { cols: 80, rows: 24, cell_w: 8, cell_h: 16 };
-        match spawn(config, ctx, term::shell_argv(config.shell.as_deref(), &config.shell_args), dir, Vec::new(), size) {
-            Ok(started) => {
-                let id = self.bottom.panel.add_terminal(started, beside, "".into());
-                self.bottom.panel.shown = true;
-                self.bottom.panel.view = View::Terminals;
-                self.set_focus(Focus::Terminal(id));
+        let before = (!text.is_empty()).then(|| format!("{text}{}", bottom_panel::RESTORED));
+        match spawn(config, ctx, term::shell_argv(config.shell.as_deref(), &config.shell_args), dir, Vec::new(), size, before) {
+            Ok(started) => Some(self.bottom.panel.add_terminal(started, beside, text)),
+            Err(e) => {
+                self.complain(&format!("A terminal can't be started: {e}"));
+                None
             }
-            Err(e) => self.complain(&format!("A terminal can't be started: {e}")),
         }
     }
 
@@ -397,30 +409,41 @@ impl Window {
 
     /// Close everything, unless there is something to be asked first.
     pub(super) fn quit(&mut self) {
-        let busy = |view: &&TerminalView| view.terminal().is_running() && !view.terminal().at_shell_prompt();
-        let views = self.bottom.panel.tabs.tabs.iter().filter_map(|t| self.bottom.panel.views.get(&t.id));
-        let terminals = views.filter(busy).map(|v| Program { name: v.foreground_process().unwrap_or_default(), folder: None }).collect();
-        let busy = Busy { agents: self.agents.panel.busy(), terminals };
-        match quit_confirm::what_ends(&busy, self.config.agent.confirm_quit, self.config.terminal.confirm_quit) {
+        if !self.typing_done() {
+            return;
+        }
+        match self.what_ends() {
             Some(what) => self.ask(Question::Quit(format!("{what}."))),
             None => self.send(Command::Quit(ed_proto::Unsaved::Ask)),
         }
     }
 
+    /// What runs and would end with the window, if that is to be asked about.
+    pub(super) fn what_ends(&self) -> Option<String> {
+        let busy = |view: &&TerminalView| view.terminal().is_running() && !view.terminal().at_shell_prompt();
+        let views = self.bottom.panel.tabs.tabs.iter().filter_map(|t| self.bottom.panel.views.get(&t.id));
+        let terminals = views.filter(busy).map(|v| Program { name: v.foreground_process().unwrap_or_default(), folder: None }).collect();
+        let busy = Busy { agents: self.agents.panel.busy(), terminals };
+        quit_confirm::what_ends(&busy, self.config.agent.confirm_quit, self.config.terminal.confirm_quit)
+    }
+
     // Problems.
 
     pub(super) fn set_problems(&mut self, files: &[(PathBuf, Vec<Diagnostic>)]) {
+        self.claude.problems = files.to_vec();
         let items = files.iter().flat_map(|(file, of)| of.iter().map(|d| item(file, d)));
         self.bottom.panel.problems.set(items.collect());
         self.bottom.panel.mark_dirty();
     }
 
-    /// The list is only made while it shows. It knows the file and the folders.
+    /// The list is only made while it is of use. It knows the file and the folders.
     fn follow_problems(&mut self) {
         let shows = self.bottom.panel.shown && self.bottom.panel.view == View::Problems;
-        if shows != self.bottom.listing {
-            self.bottom.listing = shows;
-            self.send(Command::ListProblems(shows));
+        // (An agent can ask for them at any time.)
+        let listing = shows || self.claude.connected();
+        if listing != self.bottom.listing {
+            self.bottom.listing = listing;
+            self.send(Command::ListProblems(listing));
         }
         if !shows {
             return;

@@ -58,6 +58,7 @@ pub struct App {
     pub frame: Option<Frame>,
     pub tabs: Vec<Tab>,
     pub line: Option<CommandLine>,
+    pub names: Option<Names>,
     /// Everything else, in order.
     pub news: Vec<Event>,
 }
@@ -77,7 +78,7 @@ impl App {
             languages: languages.clone(),
             wake: Box::new(|| {}),
         });
-        App { engine, languages, frame: None, tabs: Vec::new(), line: None, news: Vec::new() }
+        App { engine, languages, frame: None, tabs: Vec::new(), line: None, names: None, news: Vec::new() }
     }
 
     pub fn hear(&mut self, events: Vec<Event>) {
@@ -86,6 +87,7 @@ impl App {
                 Event::Frame(frame) => self.frame = Some(frame),
                 Event::Tabs(tabs) => self.tabs = tabs,
                 Event::CommandLine(line) => self.line = line,
+                Event::Names(names) => self.names = Some(names),
                 event => self.news.push(event),
             }
         }

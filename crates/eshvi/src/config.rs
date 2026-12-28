@@ -9,6 +9,7 @@ use ui::diff_view::Layout;
 use ui::fonts::FontSpec;
 use ui::picker::PreviewPlacement;
 use ui::scrollbar;
+use ui::tree_view::Sort;
 
 use crate::theme;
 
@@ -25,7 +26,10 @@ pub struct Config {
     pub cursor_blink: bool,
     pub smooth_scroll: bool,
     pub scrollbar: scrollbar::Mode,
+    pub session: Session,
     pub explorer: Explorer,
+    pub outline: Outline,
+    pub preview: Preview,
     pub picker: Picker,
     pub diff: Diff,
     pub terminal: Terminal,
@@ -42,12 +46,28 @@ impl Default for Config {
             cursor_blink: true,
             smooth_scroll: true,
             scrollbar: scrollbar::Mode::Auto,
+            session: Session::default(),
             explorer: Explorer::default(),
+            outline: Outline::default(),
+            preview: Preview::default(),
             picker: Picker::default(),
             diff: Diff::default(),
             terminal: Terminal::default(),
             agent: Agent::default(),
         }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Session {
+    /// A folder opens as it was left, with its files, splits and panels.
+    pub auto: bool,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self { auto: true }
     }
 }
 
@@ -65,6 +85,38 @@ pub struct Explorer {
 impl Default for Explorer {
     fn default() -> Self {
         Self { visible: true, width: 240.0, font_size: None, show_ignored: false, nesting: true }
+    }
+}
+
+/// The names of the active file, below the explorer.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Outline {
+    pub enabled: bool,
+    /// The one that the cursor is in is selected.
+    pub follow_cursor: bool,
+    pub sort: Sort,
+}
+
+impl Default for Outline {
+    fn default() -> Self {
+        Self { enabled: true, follow_cursor: true, sort: Sort::Position }
+    }
+}
+
+/// The preview of Markdown.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Preview {
+    /// The text's if there is none.
+    pub font_size: Option<f32>,
+    /// Fetch `https://` images.
+    pub web_images: bool,
+}
+
+impl Default for Preview {
+    fn default() -> Self {
+        Self { font_size: None, web_images: true }
     }
 }
 
@@ -102,6 +154,8 @@ pub struct Terminal {
     pub shell_args: Vec<String>,
     /// How many lines are kept above the screen.
     pub scrollback: usize,
+    /// How many of them are kept on disk for when the window opens again. 0: none.
+    pub restore_scrollback: usize,
     /// ⌥ with a key is for the program (`Esc` before it), not a character of the keyboard's.
     pub option_as_meta: bool,
     pub copy_on_select: bool,
@@ -120,6 +174,7 @@ impl Default for Terminal {
             shell: None,
             shell_args: vec!["-l".into()],
             scrollback: 10_000,
+            restore_scrollback: 200,
             option_as_meta: true,
             copy_on_select: true,
             middle_click_paste: true,
@@ -168,12 +223,24 @@ pub const NEW: &str = r##"# Eshvi's looks. What is commented out is what there i
 # smooth_scroll = true
 # scrollbar = "auto"            # or "always", "never"
 
+[session]
+# auto = true                   # a folder opens as you left it: files, splits, panels
+
 [explorer]
 # visible = true
 # width = 240
 # font_size = 13
 # show_ignored = false
 # nesting = true
+
+[outline]                       # the names in the file you are in, below the explorer
+# enabled = true
+# follow_cursor = true          # select the one that the cursor is in
+# sort = "position"             # or "name", "kind"
+
+[preview]                       # of Markdown
+# font_size = 15                # without it, the text's
+# web_images = true             # fetch images from https:// addresses
 
 [picker]
 # preview = "auto"              # or "beside", "under"
@@ -188,6 +255,7 @@ pub const NEW: &str = r##"# Eshvi's looks. What is commented out is what there i
 # shell = "/bin/zsh"            # without it, your login shell
 # shell_args = ["-l"]
 # scrollback = 10000
+# restore_scrollback = 200      # lines kept on disk for the next time; 0: none
 # option_as_meta = true
 # copy_on_select = true
 # middle_click_paste = true
@@ -218,6 +286,7 @@ pub const NEW_INIT: &str = r##"-- How Eshvi edits. (Its looks are in config.toml
 -- set.shiftwidth = 4
 -- set.number = false
 -- set.relativenumber = true
+-- set.inlayhints = false       -- what language servers say between the words
 
 -- keymap("n", "<Space>ff", ":PickFiles")
 
@@ -243,7 +312,7 @@ pub const NEW_INIT: &str = r##"-- How Eshvi edits. (Its looks are in config.toml
 -- Language servers. One starts with the first file that it is for, in the nearest folder
 -- above that has the first of its root_markers, or the second if none has that, and so on.
 -- These are used as soon as you have their programs. A server can have settings,
--- init_options and env too.
+-- init_options and env too, and needs_root, to start only where there is such a folder.
 
 if executable("rust-analyzer") then
   lsp.server("rust_analyzer", {
@@ -286,6 +355,14 @@ if executable("slang-server") then
     root_markers = { ".slang", ".git" },
   })
 end
+
+-- A design in SystemVerilog needs none of that: it is read if the project has a folder .slang,
+-- whose server.json names the list of its files as "build". :Hierarchy shows it, and
+-- :TraceDrivers and :TraceLoads follow the signal at the cursor.
+-- keymap("n", "<Space>vh", ":Hierarchy")
+-- keymap("n", "<Space>vd", ":TraceDrivers")
+-- keymap("n", "<Space>vl", ":TraceLoads")
+-- keymap("n", "<Space>vu", ":DesignUp")
 "##;
 
 impl Config {
@@ -346,7 +423,7 @@ mod tests {
         // Also with the lines in use.
         let used: Vec<&str> = NEW_INIT.lines().map(|l| l.strip_prefix("-- ").filter(|l| l.contains(['(', '{', '=']) || l.starts_with([' ', '}'])).unwrap_or(l)).filter(|l| !l.starts_with(|c: char| c.is_uppercase())).collect();
         let (init, error) = ed_lua::init(nowhere, &used.join("\n"), |_| false);
-        assert_eq!((error, init.set.len(), init.keymaps.len(), init.languages.len()), (None, 3, 1, 2));
+        assert_eq!((error, init.set.len(), init.keymaps.len(), init.languages.len()), (None, 4, 5, 2));
         assert_eq!(init.disabled, ["align"]);
     }
 

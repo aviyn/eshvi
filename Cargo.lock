@@ -1331,6 +1331,7 @@ dependencies = [
  "ed-proto",
  "ed-syntax",
  "log",
+ "pulldown-cmark",
  "serde",
  "serde_json",
  "similar",
@@ -1360,6 +1361,10 @@ dependencies = [
 [[package]]
 name = "ed-proto"
 version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "ed-syntax"
@@ -1756,17 +1761,26 @@ dependencies = [
  "egui",
  "egui_kittest",
  "env_logger",
+ "futures 0.3.34",
  "grid",
+ "ide",
  "lists",
  "log",
+ "lsp-server",
  "muda",
+ "preview",
  "serde",
  "serde_json",
+ "sha2",
+ "svtrace",
  "term",
+ "tokio",
+ "tokio-tungstenite",
  "toml 1.1.8+spec-1.1.0",
  "ui",
  "unicode-segmentation",
  "unicode-width",
+ "winit",
 ]
 
 [[package]]
@@ -1779,15 +1793,11 @@ dependencies = [
  "eframe",
  "egui",
  "egui_commonmark",
- "egui_extras",
  "egui_kittest",
  "env_logger",
  "grid",
- "image",
- "latex-rust",
  "libc",
  "log",
- "merman",
  "muda",
  "notify",
  "nvim-bridge",
@@ -1795,7 +1805,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "png 0.18.1",
- "pulldown-cmark",
+ "preview",
  "raw-window-handle",
  "serde",
  "serde_json",
@@ -1804,7 +1814,6 @@ dependencies = [
  "term",
  "toml 1.1.8+spec-1.1.0",
  "ui",
- "ureq",
  "winit",
 ]
 
@@ -2863,6 +2872,20 @@ dependencies = [
  "zerofrom",
  "zerotrie",
  "zerovec",
+]
+
+[[package]]
+name = "ide"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "futures 0.3.34",
+ "getrandom 0.3.4",
+ "libc",
+ "log",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]
@@ -4105,8 +4128,8 @@ dependencies = [
  "arboard",
  "async-trait",
  "futures 0.3.34",
- "getrandom 0.3.4",
  "grid",
+ "ide",
  "libc",
  "lists",
  "log",
@@ -4971,6 +4994,25 @@ name = "presser"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
+
+[[package]]
+name = "preview"
+version = "0.2.0"
+dependencies = [
+ "egui",
+ "egui_commonmark",
+ "egui_extras",
+ "egui_kittest",
+ "image",
+ "latex-rust",
+ "lists",
+ "merman",
+ "png 0.18.1",
+ "pulldown-cmark",
+ "serde_json",
+ "ui",
+ "ureq",
+]
 
 [[package]]
 name = "proc-macro-crate"

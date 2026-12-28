@@ -44,7 +44,7 @@ pub fn neovim_spec(top: &Path, f: &FileSpec) -> DiffSpec {
         _ => String::new(),
     };
     let right = match &f.right {
-        Side::Disk | Side::Missing => None,
+        Side::Disk | Side::Missing | Side::Text(_) => None,
         Side::Index => Some(String::new()),
         Side::Ref(r) => Some(r.clone()),
     };

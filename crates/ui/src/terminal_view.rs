@@ -353,7 +353,7 @@ pub struct TerminalView {
     /// What the cached rows were laid out with (fonts, scale, colors): another
     /// one drops them.
     cache_key: Option<u64>,
-    atlas_fill: f32,
+    atlas: crate::fonts::Atlas,
     rows: Vec<Option<RowLayout>>,
     find: Option<Find>,
     clicks: Clicks,
@@ -389,7 +389,7 @@ impl TerminalView {
             id: next_id(),
             metrics: CellMetrics { width: 8.0, height: 16.0 },
             cache_key: None,
-            atlas_fill: 0.0,
+            atlas: Default::default(),
             rows: Vec::new(),
             find: None,
             clicks: Clicks { at: Instant::now(), cell: (usize::MAX, 0), count: 0 },
@@ -564,15 +564,11 @@ impl TerminalView {
         look.linespace.to_bits().hash(&mut h);
         ctx.pixels_per_point().to_bits().hash(&mut h);
         (look.fg, look.bg, look.ansi).hash(&mut h);
-        let fill = ctx.fonts(|f| f.font_atlas_fill_ratio());
-        // (egui empties its glyph atlas when it fills; cached galleys would
-        // point at stale texture coordinates.)
-        if self.cache_key != Some(h.finish()) || fill < self.atlas_fill {
+        if self.atlas.changed(ctx) || self.cache_key != Some(h.finish()) {
             self.cache_key = Some(h.finish());
             self.metrics = EguiGridRenderer::measure(ctx, look.fonts, look.linespace);
             self.rows.clear();
         }
-        self.atlas_fill = fill;
     }
 
     fn paint(&mut self, ctx: &Context, painter: &egui::Painter, snap: &Snapshot, look: &Look, palette: &Palette, focused: bool) {

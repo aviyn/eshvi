@@ -11,7 +11,7 @@ use grid::Editor;
 
 use super::model::{self, Kind, Row, SplitRow};
 use super::source::{Span, Status};
-use super::{Action, Cursor, DiffView, Do, Geometry, Layout, Rows, SPLIT_MIN};
+use super::{Action, Cursor, DiffView, Do, Geometry, Layout, Mode, Rows, SPLIT_MIN};
 use crate::decorations::DecoColors;
 use crate::popup::mix;
 use crate::renderer::rgb;
@@ -19,6 +19,9 @@ use crate::style::{self, Chrome, Glyph, Icon};
 
 /// Tab stops of the code shown.
 const TAB: usize = 4;
+
+/// How wide the cursor is where one types.
+const CARET: f32 = 2.0;
 
 /// The colors of the lines, from the colorscheme.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -144,6 +147,16 @@ fn wheel_delta(ui: &egui::Ui, row_h: f32, page: f32) -> Vec2 {
     })
 }
 
+/// The column that byte `at` of `text` shows in (tabs are as wide as they are drawn).
+pub(super) fn column_of(text: &str, at: usize) -> usize {
+    model::expand_tabs(&text[..at.min(text.len())], 0, TAB).chars().count()
+}
+
+/// The byte of `text` that shows in `column`, or its end.
+pub(super) fn byte_at(text: &str, column: usize) -> usize {
+    text.char_indices().map(|(at, _)| at).find(|&at| column_of(text, at) >= column).unwrap_or(text.len())
+}
+
 /// How near the divider between the sides the pointer grabs it, in points.
 const DIVIDER_GRAB: f32 = 4.0;
 
@@ -163,6 +176,13 @@ impl DiffView {
         let body = Rect::from_min_max(find_bar.left_bottom(), rect.max);
         self.viewport_h = body.height();
         self.body = body;
+        if let Some((i, _)) = self.typing.as_ref().map(|t| (t.section, t.line)) {
+            let (number, sign) = self.gutter(i);
+            self.code_w = match self.layout {
+                Layout::Unified => body.width() - number * 2.0 - sign,
+                Layout::Split => body.width() - self.split_left(body.width()) - number - sign,
+            };
+        }
         self.resized(body.height());
         self.focused = focused;
         self.ptr = ui.input(|i| i.pointer.hover_pos());
@@ -385,6 +405,7 @@ impl DiffView {
         if self.divider(ui, resp, body, hits) {
             return;
         }
+        let double = ui.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
         let (pressed, down, pos, shift, origin) =
             ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.interact_pos(), i.modifiers.shift, i.pointer.press_origin()));
         let Some(pos) = pos else { return };
@@ -393,6 +414,21 @@ impl DiffView {
         if pressed && resp.hovered() && !self.bar_drag && super::takes_press(origin, body, &self.covered, self.busy) {
             let pos = origin;
             self.anchor = self.anchor.filter(|_| shift);
+            if self.is_typing() {
+                // In what is typed in it moves the cursor there; elsewhere it is done.
+                let at = self.locate(pos.y - body.min.y + self.scroll).zip(self.code_column(pos, body)).filter(|_| hits.at(pos).is_none());
+                let fold = matches!(hits.at(pos), Some(Hit::Fold(i, _)) if self.caret(i).is_some());
+                if fold || at.is_some_and(|(c, column)| self.point_typing(c, column)) {
+                    if let Some(Hit::Fold(i, row)) = hits.at(pos).filter(|_| fold) {
+                        self.activate(Cursor { section: i, row: Some(row) });
+                    }
+                    return;
+                }
+                actions.extend(self.finish_typing());
+                if self.is_typing() {
+                    return;
+                }
+            }
             match hits.at(pos) {
                 Some(Hit::Header(i)) => {
                     self.cursor = Cursor { section: i, row: None };
@@ -436,12 +472,31 @@ impl DiffView {
                 self.cursor = c;
             }
         }
+        if double && resp.hovered() && !self.is_typing() && hits.at(pos).is_none() && super::takes_press(pos, body, &self.covered, self.busy) {
+            let at = self.locate(pos.y - body.min.y + self.scroll).filter(|c| c.row.is_some());
+            if let Some((c, column)) = at.zip(self.code_column(pos, body)) {
+                actions.extend(self.begin_typing(c, Some(column)));
+            }
+        }
         if !down {
             self.dragging = false;
             if self.anchor == Some(self.cursor) {
                 self.anchor = None;
             }
         }
+    }
+
+    /// The column of the code at `pos`, before or after the character there: of the side that can
+    /// be typed in.
+    fn code_column(&self, pos: Pos2, body: Rect) -> Option<usize> {
+        let c = self.locate(pos.y - body.min.y + self.scroll)?;
+        let (number, sign) = self.gutter(c.section);
+        let left = match self.layout {
+            Layout::Unified => number * 2.0,
+            Layout::Split => self.split_left(body.width()) + style::HAIRLINE + number,
+        };
+        let x = pos.x - body.min.x - left;
+        (x >= 0.0).then(|| ((x - sign + self.scroll_x) / self.geom.char_w).round().max(0.0) as usize)
     }
 
     /// How far right of the view's left edge the line numbers reach.
@@ -632,6 +687,16 @@ impl DiffView {
             return 0.0;
         }
         let small = style::scaled(&look.ui, style::SMALL);
+        // (Not while one types: what they would do is not what shows.)
+        if self.is_typing() {
+            if row.is_some() || self.caret(i).is_none() {
+                return 0.0;
+            }
+            let say = if self.mode == Mode::Proposal { "Esc when done" } else { "Esc saves the file" };
+            let g = p.layout_no_wrap(say.to_owned(), small, c.text(false));
+            p.galley(Pos2::new(r.max.x - style::TAB_PAD - g.size().x, r.center().y - g.size().y / 2.0), g.clone(), c.fg);
+            return g.size().x + style::TAB_PAD;
+        }
         let mut right = r.max.x - style::TAB_PAD;
         let mut used = 0.0;
         // Drawn from the right end, so the first listed is the leftmost.
@@ -753,6 +818,7 @@ impl DiffView {
                             let code = Rect::from_min_max(Pos2::new(sign_x + sign_w, y), Pos2::new(row_rect.max.x, y + row_h));
                             *longest = (*longest).max(text.chars().count());
                             self.paint_code(p, look, code, text, spans, words, word_bg, self.marks(i, r, 0, text));
+                            self.paint_caret(p, look, code, text, i, l.new);
                         }
                     }
                 }
@@ -783,6 +849,7 @@ impl DiffView {
                             let code = Rect::from_min_max(Pos2::new(sign_x + sign_w, y), rect.max);
                             *longest = (*longest).max(text.chars().count());
                             self.paint_code(p, look, code, text, spans, words, word_bg, self.marks(i, r, u8::from(is_new), text));
+                            self.paint_caret(p, look, code, text, i, is_new.then_some(line));
                         }
                         p.vline(x0 + half + style::HAIRLINE / 2.0, row_rect.y_range(), Stroke::new(style::HAIRLINE, c.line()));
                     }
@@ -792,6 +859,16 @@ impl DiffView {
                 self.paint_buttons(p, look, i, Some(r), row_rect, look.chrome.panel, hits);
             }
         }
+    }
+
+    /// The cursor of who types, if it is in line `line` of the new side.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_caret(&self, p: &Painter, look: &Look, code: Rect, text: &str, i: usize, line: Option<usize>) {
+        let Some((_, col)) = self.caret(i).filter(|(at, _)| Some(*at) == line) else { return };
+        let x = code.min.x - self.scroll_x + column_of(text, col) as f32 * look.char_w;
+        let caret = Rect::from_min_size(Pos2::new(x - CARET / 2.0, code.min.y), Vec2::new(CARET, code.height()));
+        let color = if self.focused { look.chrome.accent } else { look.chrome.text(false) };
+        p.with_clip_rect(code.expand2(Vec2::new(CARET, 0.0)).intersect(p.clip_rect())).rect_filled(caret, 0.0, color);
     }
 
     /// A row is in the selection the mouse or the keys made.

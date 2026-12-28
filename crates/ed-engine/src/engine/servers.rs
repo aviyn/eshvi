@@ -1,21 +1,26 @@
 //! What the language servers are asked by a key or command, and what is done with the answers.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use ed_core::Ask;
-use ed_lsp::{Answer, Change, Config, Location, News, Question, Servers, Symbol};
-use ed_proto::{About, Command, Completion, Diagnostic, Edit, Event, FileId, Listed, Picker, PickerItem, Popup, Pos, Problems, Progress, Server, Severity, Signatures, ViewId};
+use ed_lsp::{Action, Answer, Asker, Change, Config, Location, News, Question, Servers};
+use ed_proto::{About, Command, Completion, Diagnostic, Edit, Event, FileId, Hint, Listed, Names, Offer, Picker, PickerItem, Popup, Pos, Problems, Progress, Running, Server, Severity, Signatures, Symbol, ViewId};
 
 use super::State;
 use crate::completion::Menu;
 use crate::disk;
+use crate::headings::headings;
 
 /// The names in a file are asked for this long after its last change.
 const QUIET: Duration = Duration::from_millis(400);
 /// What a server must have to be asked for them.
 const NAMES: &str = "documentSymbolProvider";
+/// And for hints. Those are asked for so many lines above and below what is shown too.
+const HINTS: &str = "inlayHintProvider";
+const AROUND: u32 = 100;
 
 /// By file.
 type AllProblems = Vec<(PathBuf, Vec<Diagnostic>)>;
@@ -30,11 +35,25 @@ pub struct Help {
     pub signatures: Option<Signatures>,
     popup: Option<Popup>,
     outlines: HashMap<FileId, Outline>,
+    hinted: HashMap<FileId, Hinted>,
+    /// How many outlines there were.
+    outlined: u64,
     /// The file that a picker for the project's names was opened from.
     picking: Option<FileId>,
+    offered: Option<Offered>,
     /// The GUI shows a list of all problems: what it was told last, if it was told yet.
     listed: Option<Option<AllProblems>>,
     shown: Shown,
+}
+
+/// What servers can do, to choose from.
+struct Offered {
+    /// The question's number.
+    id: u64,
+    file: FileId,
+    /// Of the text that they are for.
+    version: u64,
+    all: Vec<Action>,
 }
 
 /// What the GUI has.
@@ -45,6 +64,9 @@ struct Shown {
     completion: Option<Completion>,
     problems: Vec<Problems>,
     progress: Vec<Progress>,
+    running: Vec<Running>,
+    /// Whose names, and which (`Outline::number`), or why there are none.
+    names: Option<(FileId, Result<u64, String>)>,
 }
 
 /// The names that a file defines, moved along to the text as it is now.
@@ -56,6 +78,21 @@ struct Outline {
     /// The servers that were asked (`Servers::able`). Others, or the same started again, are asked too.
     of: Vec<(u64, u64)>,
     changed: Option<Instant>,
+    /// It is Markdown: its headings are its names, and no server is asked.
+    markdown: bool,
+    /// The names, or where they are, were said to be others so many outlines ago. 0: they aren't
+    /// known yet.
+    number: u64,
+    /// They were moved since.
+    moved: bool,
+}
+
+/// What the hints were asked for that a file has.
+struct Hinted {
+    version: u64,
+    /// The servers, as `Outline::of`.
+    of: Vec<(u64, u64)>,
+    lines: Range<u32>,
 }
 
 /// A question to the servers, and where the cursor was.
@@ -87,6 +124,15 @@ pub enum Wants {
     ProjectSymbols { id: u64, found: Vec<PickerItem> },
     Rename(String),
     Format,
+    /// `version`: of the text that they are for.
+    Actions { version: u64, found: Vec<Action> },
+    /// What the chosen one is.
+    Action(Box<Action>),
+    Hints(Vec<Hint>),
+    /// The command that was the rest of it. Only a failure is of interest.
+    Command,
+    /// For the GUI, with this number.
+    Other(u64),
 }
 
 impl Help {
@@ -99,7 +145,10 @@ impl Help {
             signatures: None,
             popup: None,
             outlines: HashMap::new(),
+            hinted: HashMap::new(),
+            outlined: 0,
             picking: None,
+            offered: None,
             listed: None,
             shown: Shown::default(),
         }
@@ -109,6 +158,7 @@ impl Help {
         self.servers.edited(file, version, edits);
         let outline = self.outlines.entry(file).or_default();
         outline.changed = Some(Instant::now());
+        outline.moved = true;
         for s in &mut outline.symbols {
             for edit in edits {
                 s.start = ed_lsp::moved(s.start, edit, false);
@@ -121,7 +171,8 @@ impl Help {
     pub fn closed(&mut self, file: FileId) {
         self.servers.close(file);
         self.outlines.remove(&file);
-        self.waiting.retain(|w| w.file != file);
+        self.hinted.remove(&file);
+        self.waiting.retain(|w| w.file != file || matches!(w.wants, Wants::Other(_)));
     }
 
     /// Nothing is typed any more.
@@ -137,6 +188,38 @@ impl Help {
         self.outlines.get(&file).into_iter().flat_map(|o| &o.symbols).filter(part).filter(around).map(|s| s.name.clone()).collect()
     }
 
+    /// The language of `file`, which can be another one now.
+    pub fn set_language(&mut self, file: FileId, language: Option<&str>) {
+        let markdown = language == Some("markdown");
+        if self.outlines.get(&file).is_some_and(|o| o.markdown) != markdown {
+            self.outlines.insert(file, Outline { markdown, ..Outline::default() });
+        }
+    }
+
+    /// The names of `file` are others, or elsewhere.
+    fn outlined(&mut self, file: FileId, symbols: Option<Vec<Symbol>>) {
+        self.outlined += 1;
+        let outline = self.outlines.entry(file).or_default();
+        let same = outline.number > 0 && !outline.moved && symbols.as_ref().is_none_or(|s| *s == outline.symbols);
+        if let Some(symbols) = symbols {
+            outline.symbols = symbols;
+        }
+        outline.moved = false;
+        if !same {
+            outline.number = self.outlined;
+        }
+    }
+
+    /// What there is to say of the names in `file`; `None`: that isn't known yet.
+    fn names(&self, file: FileId) -> Option<Result<u64, String>> {
+        let outline = self.outlines.get(&file);
+        let markdown = outline.is_some_and(|o| o.markdown);
+        if !markdown && !self.servers.can(file, NAMES) {
+            return Some(Err(self.servers.why_not(file)));
+        }
+        outline.map(|o| o.number).filter(|n| *n > 0).map(Ok)
+    }
+
     fn is_waiting(&self, for_what: impl Fn(&Waiting) -> bool) -> bool {
         self.waiting.iter().any(for_what)
     }
@@ -144,10 +227,28 @@ impl Help {
     /// The names of `file` are to be asked for, and from when on.
     fn names_due(&self, file: FileId, version: u64) -> Option<Instant> {
         let outline = self.outlines.get(&file);
+        if let Some(outline) = outline.filter(|o| o.markdown) {
+            return (outline.version != Some(version)).then(|| outline.changed.map_or_else(Instant::now, |t| t + QUIET));
+        }
         let able = self.servers.able(file, NAMES);
         let old = outline.is_none_or(|o| o.version != Some(version) || o.of != able);
         let asked = self.is_waiting(|w| w.file == file && matches!(w.wants, Wants::Symbols { .. }));
         (old && !asked && !able.is_empty()).then(|| outline.and_then(|o| o.changed).map_or_else(Instant::now, |t| t + QUIET))
+    }
+
+    /// The same for the hints in these lines of it.
+    fn hints_due(&self, file: FileId, version: u64, lines: &Range<u32>) -> Option<Instant> {
+        let able = self.servers.able(file, HINTS);
+        if able.is_empty() || self.is_waiting(|w| w.file == file && matches!(w.wants, Wants::Hints(_))) {
+            return None;
+        }
+        match self.hinted.get(&file) {
+            Some(h) if h.version == version && h.of == able => {
+                let has = h.lines.start <= lines.start && lines.end <= h.lines.end;
+                (!has).then(Instant::now)
+            }
+            _ => Some(self.outlines.get(&file).and_then(|o| o.changed).map_or_else(Instant::now, |t| t + QUIET)),
+        }
     }
 }
 
@@ -163,6 +264,7 @@ impl State {
             cmd: s.cmd.clone(),
             filetypes: s.filetypes.iter().map(|f| self.languages.name(f).unwrap_or_else(|| f.clone())).collect(),
             root_markers: s.root_markers.clone(),
+            needs_root: s.needs_root,
             settings: read(&s.settings),
             init_options: read(&s.init_options),
             env: s.env.clone(),
@@ -178,7 +280,7 @@ impl State {
         match self.help.servers.ask(file, question) {
             Ok(ask) => {
                 // (Only the last of these is answered.)
-                if matches!(wants, Wants::Signatures | Wants::Completion | Wants::Symbols { .. } | Wants::ProjectSymbols { .. }) {
+                if matches!(wants, Wants::Signatures | Wants::Completion | Wants::Symbols { .. } | Wants::ProjectSymbols { .. } | Wants::Actions { .. } | Wants::Hints(_)) {
                     let same = std::mem::discriminant(&wants);
                     self.help.waiting.retain(|w| w.file != file || std::mem::discriminant(&w.wants) != same);
                 }
@@ -214,12 +316,18 @@ impl State {
                 let columns = if indent.shiftwidth == 0 { indent.tabstop } else { indent.shiftwidth };
                 (Question::Format { columns, spaces: indent.expandtab }, Wants::Format)
             }
+            Ask::Actions(part) => (Question::Actions(part), Wants::Actions { version: self.core.version(file), found: Vec::new() }),
             Ask::Diagnostic => {
                 let found = self.help.servers.diagnostics_on(file, at.line..at.line + 1);
                 return if found.is_empty() { self.say("Nothing is wrong in this line") } else { self.pop_up(view, at, About::Diagnostics(found)) };
             }
             Ask::NextDiagnostic | Ask::PreviousDiagnostic => return self.go_to_problem(view, file, at, what == Ask::PreviousDiagnostic),
             Ask::Problems => return self.pick_problem(file, at),
+            Ask::Symbols if self.help.outlines.get(&file).is_some_and(|o| o.markdown) => {
+                self.read_headings(file);
+                let found = self.help.outlines[&file].symbols.clone();
+                return if found.is_empty() { self.say("There are no headings in this file") } else { self.pick_symbol(file, at, found) };
+            }
             Ask::Symbols => {
                 let known = self.help.outlines.get(&file).filter(|o| o.version == Some(self.core.version(file)) && !o.symbols.is_empty());
                 if let Some(symbols) = known.map(|o| o.symbols.clone()) {
@@ -257,6 +365,14 @@ impl State {
         self.question(&question, wants, view, file, at, false);
     }
 
+    fn read_headings(&mut self, file: FileId) {
+        let version = self.core.version(file);
+        if self.help.outlines.get(&file).is_some_and(|o| o.version != Some(version)) {
+            self.help.outlined(file, Some(headings(&self.core.rope(file))));
+            self.help.outlines.entry(file).or_default().version = Some(version);
+        }
+    }
+
     /// Something else is typed in the picker for the project's names.
     pub(super) fn look_for_symbols(&mut self, id: u64, text: String) {
         let Some(file) = self.help.picking else { return };
@@ -266,12 +382,22 @@ impl State {
         }
     }
 
+    /// Ask a server what only the GUI knows about.
+    pub(super) fn ask_server(&mut self, id: u64, server: &str, method: &str, params: serde_json::Value, cursor: bool) {
+        let (view, file, at) = (self.core.active(), self.file(), self.cursor());
+        match self.help.servers.ask_server(server, method, params, file, cursor.then_some(at)) {
+            Ok(ask) => self.help.waiting.push(Waiting { ask, view, file, at, wants: Wants::Other(id), why: None }),
+            Err(why) => self.events.push(Event::ServerAnswer { id, answer: Err(why) }),
+        }
+    }
+
     // What they say.
 
     /// When to do something without a command: ask for names, or show words.
     pub(super) fn next_help(&self) -> Option<Instant> {
         let names = self.visible().into_iter().filter_map(|f| self.help.names_due(f, self.core.version(f)));
-        names.chain(self.help.servers.next()).chain(self.help.menu.as_ref().and_then(Menu::next)).min()
+        let hints = self.lines_for_hints().into_iter().filter_map(|(f, lines)| self.help.hints_due(f, self.core.version(f), &lines));
+        names.chain(hints).chain(self.help.servers.next()).chain(self.help.menu.as_ref().and_then(Menu::next)).min()
     }
 
     /// The files that splits show, each once.
@@ -280,6 +406,46 @@ impl State {
         files.sort();
         files.dedup();
         files
+    }
+
+    /// The lines of each file that show, if hints are wanted.
+    fn lines_for_hints(&self) -> Vec<(FileId, Range<u32>)> {
+        let mut all: Vec<(FileId, Range<u32>)> = Vec::new();
+        let views = if self.core.wants_hints() { self.core.areas() } else { Vec::new() };
+        for (view, _) in views {
+            let shown = self.core.shown(view);
+            let (Some(file), Some(first), Some(last)) = (self.core.file_of(view), shown.first(), shown.last()) else { continue };
+            let lines = first.start as u32..last.end as u32;
+            match all.iter_mut().find(|(f, _)| *f == file) {
+                Some((_, all)) => *all = all.start.min(lines.start)..all.end.max(lines.end),
+                None => all.push((file, lines)),
+            }
+        }
+        all
+    }
+
+    /// Ask for the hints of what shows, where they aren't known, and take those away that nobody
+    /// wants or says any more.
+    fn look_for_hints(&mut self) {
+        let wanted = self.lines_for_hints();
+        let gone: Vec<FileId> = self.help.hinted.keys().copied().filter(|f| !self.core.wants_hints() || !self.help.servers.can(*f, HINTS)).collect();
+        for file in gone {
+            self.help.hinted.remove(&file);
+            self.core.set_hints(file, Vec::new());
+        }
+        for (file, lines) in wanted {
+            let version = self.core.version(file);
+            if self.help.hints_due(file, version, &lines).is_none_or(|t| t > Instant::now()) {
+                continue;
+            }
+            let count = self.core.line_count(file) as u32;
+            let lines = lines.start.saturating_sub(AROUND)..(lines.end + AROUND).min(count);
+            let last = lines.end.saturating_sub(1);
+            let end = Pos::new(last, self.core.text_of_line(file, last as usize).len() as u32);
+            let of = self.help.servers.able(file, HINTS);
+            self.help.hinted.insert(file, Hinted { version, of, lines: lines.clone() });
+            self.question(&Question::Hints(Pos::new(lines.start, 0)..end), Wants::Hints(Vec::new()), self.core.active(), file, Pos::default(), true);
+        }
     }
 
     /// Say what all problems are, if the GUI wants to know.
@@ -311,7 +477,16 @@ impl State {
                         self.events.push(Event::Problems(problems));
                     }
                 }
+                News::Show(place) => self.open(&place.path, None, Some(place.start)),
+                News::Change { by, changes } => self.change_for(&by, changes),
+                News::Hints => self.help.hinted.values_mut().for_each(|h| h.of.clear()),
+                News::Said { server, method, params } => self.events.push(Event::ServerSaid { server, method, params }),
                 News::Progress => {
+                    let running = self.help.servers.running();
+                    if running != self.help.shown.running {
+                        self.help.shown.running = running.clone();
+                        self.events.push(Event::Servers(running));
+                    }
                     let progress = self.help.servers.progress();
                     if progress != self.help.shown.progress {
                         self.help.shown.progress = progress.clone();
@@ -324,12 +499,21 @@ impl State {
         for file in self.visible() {
             let version = self.core.version(file);
             if self.help.names_due(file, version).is_some_and(|t| t <= Instant::now()) {
+                if self.help.outlines.get(&file).is_some_and(|o| o.markdown) {
+                    self.read_headings(file);
+                    continue;
+                }
+                // (Until there is an answer, they are where they were moved to.)
+                if self.help.outlines.get(&file).is_some_and(|o| o.number > 0 && o.moved) {
+                    self.help.outlined(file, None);
+                }
                 let of = self.help.servers.able(file, NAMES);
                 let outline = self.help.outlines.entry(file).or_default();
                 (outline.version, outline.of) = (Some(version), of);
                 self.question(&Question::Symbols, Wants::Symbols { pick: false, found: None }, self.core.active(), file, Pos::default(), true);
             }
         }
+        self.look_for_hints();
         self.carry_out();
     }
 
@@ -376,7 +560,7 @@ impl State {
             (Wants::Signatures, Answer::Signatures(signatures)) => {
                 self.help.signatures = signatures;
             }
-            (Wants::Rename(_), Answer::Renamed(_)) | (Wants::Format, Answer::Formatted(_)) if stale => {
+            (Wants::Rename(_), Answer::Renamed(_)) | (Wants::Format, Answer::Formatted(_)) | (Wants::Action(_), Answer::Action { .. }) if stale => {
                 waiting.why = Some("The text was changed meanwhile, so nothing was done".into());
             }
             (Wants::Rename(name), Answer::Renamed(changes)) => {
@@ -400,6 +584,25 @@ impl State {
                 // (A formatter that can't read the text changes nothing either.)
                 let wrong = self.help.servers.diagnostics(file).iter().any(|d| d.severity == Severity::Error);
                 return self.say(if wrong { "Nothing was formatted: there are errors in this file" } else { "It is formatted already" });
+            }
+            (Wants::Hints(found), Answer::Hints(mut hints)) => {
+                found.append(&mut hints);
+                found.sort_by_key(|h| h.at);
+            }
+            (Wants::Actions { found, .. }, Answer::Actions(mut actions)) => found.append(&mut actions),
+            (Wants::Action(action), Answer::Action { changes, command }) => {
+                let action = action.clone();
+                self.help.waiting.remove(at);
+                return self.carry_out_action(&action, changes, command);
+            }
+            (Wants::Command, Answer::Other(Err(why))) => {
+                self.help.waiting.remove(at);
+                return self.complain(why);
+            }
+            (Wants::Other(id), Answer::Other(answer)) => {
+                let id = *id;
+                self.help.waiting.remove(at);
+                return self.events.push(Event::ServerAnswer { id, answer });
             }
             _ => {}
         }
@@ -439,11 +642,8 @@ impl State {
                 }
             },
             Wants::Symbols { pick, found } => {
-                let outline = self.help.outlines.entry(file).or_default();
                 // (Without an answer, what was known before is still better.)
-                if let Some(found) = &found {
-                    outline.symbols = found.clone();
-                }
+                self.help.outlined(file, found.clone());
                 let found = found.unwrap_or_default();
                 if pick && found.is_empty() {
                     self.nothing(why, "There are no names in this file");
@@ -458,6 +658,21 @@ impl State {
                     self.narrow_menu();
                 }
             }
+            // (Without an answer, those that are there are still better. If they aren't wanted any
+            // more, this one is too late.)
+            Wants::Hints(found) if why.is_none() && self.help.hinted.contains_key(&file) => self.core.set_hints(file, found),
+            Wants::Actions { .. } if !here => {}
+            Wants::Actions { found, .. } if found.is_empty() => self.nothing(why, "There is nothing to do here"),
+            Wants::Actions { version, mut found } => {
+                // (What is wrong first, and the most likely of that.)
+                found.sort_by_key(|a| (rank(&a.kind), !a.preferred));
+                let all = found.iter().map(|a| Offer { title: a.title.clone(), kind: called(&a.kind) }).collect();
+                self.help.offered = Some(Offered { id: ask, file, version, all: found });
+                self.events.push(Event::Actions { id: ask, all });
+            }
+            Wants::Action(_) => self.nothing(why, "The language server has nothing to change here"),
+            // (It is gone.)
+            Wants::Other(id) => self.events.push(Event::ServerAnswer { id, answer: Err("The language server ended".into()) }),
             Wants::Rename(_) | Wants::Format => self.nothing(why, "The language server has nothing to change here"),
             _ => {}
         }
@@ -488,16 +703,92 @@ impl State {
         self.carry_out();
     }
 
-    /// The changes to each file. Those that aren't open are opened; none is saved.
+    /// Do what was chosen of what `Event::Actions` offered.
+    pub(super) fn run_action(&mut self, id: u64, index: usize) {
+        let Some(offered) = self.help.offered.take_if(|o| o.id == id) else { return };
+        let Offered { file, version, mut all, .. } = offered;
+        if index >= all.len() {
+            return;
+        }
+        // (`Core::version` would go wrong with one that is closed.)
+        if !self.core.files().contains(&file) || self.core.version(file) != version {
+            return self.complain("The text was changed meanwhile, so nothing was done");
+        }
+        let action = all.swap_remove(index);
+        match self.help.servers.choose(file, &action) {
+            Ok(ask) => {
+                let (view, at) = (self.core.active(), self.cursor());
+                self.help.waiting.push(Waiting { ask, view, file, at, wants: Wants::Action(Box::new(action)), why: None });
+            }
+            Err(why) => self.complain(why),
+        }
+    }
+
+    fn carry_out_action(&mut self, action: &Action, changes: Vec<(PathBuf, Vec<Change>)>, command: Option<serde_json::Value>) {
+        if changes.is_empty() && command.is_none() {
+            return self.nothing(None, "The language server has nothing to change here");
+        }
+        if let Err(why) = self.change_all(changes) {
+            return self.complain(why);
+        }
+        let Some(command) = command else { return };
+        match self.help.servers.run_command(action, &command) {
+            Ok(ask) => {
+                let (view, file, at) = (self.core.active(), self.file(), self.cursor());
+                self.help.waiting.push(Waiting { ask, view, file, at, wants: Wants::Command, why: None });
+            }
+            Err(why) => self.complain(why),
+        }
+    }
+
+    /// Changes that a server asked for by itself, such as while it runs a command.
+    fn change_for(&mut self, by: &Asker, changes: Vec<(PathBuf, Vec<Change>)>) {
+        let made = self.change_all(changes);
+        if let Err(why) = &made {
+            self.complain(why.clone());
+        }
+        self.help.servers.changed(by, made);
+    }
+
+    /// The same as `apply_all`. That others than the active file were changed is said.
+    fn change_all(&mut self, changes: Vec<(PathBuf, Vec<Change>)>) -> Result<(), String> {
+        let own = self.path(self.file());
+        let others = changes.iter().filter(|(path, _)| Some(path) != own.as_ref()).count();
+        self.apply_all(changes).map_err(|why| format!("Nothing was changed: {why}"))?;
+        match others {
+            0 => {}
+            1 => self.say("One other file was changed, which isn't saved yet (:wa saves it)"),
+            n => self.say(format!("{n} other files were changed, which aren't saved yet (:wa saves them)")),
+        }
+        Ok(())
+    }
+
     fn rename(&mut self, name: &str, changes: Vec<(PathBuf, Vec<Change>)>) {
+        let (places, count) = match self.apply_all(changes) {
+            Ok(done) => done,
+            Err(why) => return self.complain(format!("Nothing was renamed: {why}")),
+        };
+        if places == 0 {
+            return self.nothing(None, "There is nothing to rename here");
+        }
+        let places = if places == 1 { "one place".into() } else { format!("{places} places") };
+        self.say(match count {
+            1 => format!("Renamed to {name} in {places}"),
+            _ => format!("Renamed to {name} in {places} in {count} files, which aren't saved yet (:wa saves them)"),
+        });
+    }
+
+    /// Make the changes to each file: how many places, in how many files. Those that aren't open
+    /// are opened; none is saved. If one can't be read, nothing is done.
+    fn apply_all(&mut self, changes: Vec<(PathBuf, Vec<Change>)>) -> Result<(usize, usize), String> {
         let mut files = Vec::new();
         for (path, changes) in changes {
             let read = match self.opened(&path) {
                 Some(_) => None,
                 None => match disk::read(&path) {
                     Ok(Some(read)) => Some(read),
-                    Ok(None) => return self.complain(format!("Nothing was renamed: {} isn't there", path.display())),
-                    Err(why) => return self.complain(format!("Nothing was renamed: {} can't be read: {why}", path.display())),
+                    Ok(None) => return Err(format!("{} isn't there", path.display())),
+                    Err(why) => return Err(format!("{} can't be read: {why}", path.display())),
                 },
             };
             files.push((path, read, changes));
@@ -513,14 +804,7 @@ impl State {
                 self.change(file, changes);
             }
         }
-        if places == 0 {
-            return self.nothing(None, "There is nothing to rename here");
-        }
-        let places = if places == 1 { "one place".into() } else { format!("{places} places") };
-        self.say(match count {
-            1 => format!("Renamed to {name} in {places}"),
-            _ => format!("Renamed to {name} in {places} in {count} files, which aren't saved yet (:wa saves them)"),
-        });
+        Ok((places, count))
     }
 
     // What there is to show.
@@ -547,7 +831,13 @@ impl State {
                 | Command::PathRenamed { .. }
                 | Command::PathDeleted(_)
                 | Command::Workspace(_)
+                | Command::ListProblems(_)
+                | Command::FollowSelection(_)
+                | Command::FollowArrangement
+                | Command::FollowTexts(_)
+                | Command::Save(_)
                 | Command::Servers(_)
+                | Command::AskServer { .. }
                 | Command::Configure { .. }
                 | Command::LanguagesChanged
                 | Command::CheckFiles
@@ -558,7 +848,20 @@ impl State {
         }
     }
 
+    /// What the active file defines.
+    fn show_names(&mut self) {
+        let file = self.file();
+        let Some(names) = self.help.names(file) else { return };
+        let now = Some((file, names));
+        if self.help.shown.names != now {
+            let list = now.as_ref().expect("it was just made").1.clone().map(|_| self.help.outlines[&file].symbols.clone().into());
+            self.help.shown.names = now;
+            self.events.push(Event::Names(Names { file, list }));
+        }
+    }
+
     pub(super) fn show_help(&mut self) {
+        self.show_names();
         let help = &mut self.help;
         if help.popup != help.shown.popup {
             help.shown.popup = help.popup.clone();
@@ -624,5 +927,25 @@ impl State {
         let selected = symbols.iter().rposition(|s| s.start <= at && at <= s.end).unwrap_or(0);
         let items = symbols.into_iter().map(|s| PickerItem { path: path.clone(), pos: s.at, what: Listed::Symbol { name: s.name, kind: s.kind, depth: s.depth, of: s.detail } }).collect();
         self.pick("Symbols", items, false, selected);
+    }
+}
+
+/// The order in which actions are offered.
+fn rank(kind: &str) -> usize {
+    ["quickfix", "refactor", "", "source"].iter().position(|k| kind.split('.').next() == Some(k)).unwrap_or(2)
+}
+
+/// What a kind of action is called.
+fn called(kind: &str) -> &'static str {
+    let mut parts = kind.split('.');
+    match (parts.next(), parts.next()) {
+        (Some("quickfix"), _) => "Quick Fix",
+        (Some("refactor"), Some("extract")) => "Extract",
+        (Some("refactor"), Some("inline")) => "Inline",
+        (Some("refactor"), Some("rewrite")) => "Rewrite",
+        (Some("refactor"), Some("move")) => "Move",
+        (Some("refactor"), _) => "Refactor",
+        (Some("source"), _) => "Source",
+        _ => "",
     }
 }

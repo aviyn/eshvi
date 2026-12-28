@@ -53,6 +53,8 @@ pub struct Typing {
     prefix: Option<Prefix>,
     /// `Ctrl-r` was typed in insert mode or after `:`, and the register's name is next.
     inserting_register: bool,
+    /// The text to insert is this register's: each cursor has its own.
+    pub from_register: Option<char>,
     count: Option<usize>,
     /// A count typed before the register's name.
     first_count: Option<usize>,
@@ -183,6 +185,40 @@ impl Typing {
         Typing { depth: self.depth + 1, normals: self.normals, played: self.played.max(1), column: self.column, confined: true, reading, ..Typing::default() }
     }
 
+    /// For one more cursor: what `.` needs to know of the last change.
+    pub fn for_cursor(&self) -> Typing {
+        Typing {
+            changed_with: self.changed_with,
+            repeat_count: self.repeat_count,
+            changed_by: self.changed_by,
+            changed_to_ends: self.changed_to_ends,
+            block_size: self.block_size,
+            changed_lines: self.changed_lines,
+            over_folds: self.over_folds.clone(),
+            ..Typing::default()
+        }
+    }
+
+    /// `other` was in the place of `self` until now: this takes back what isn't a cursor's.
+    pub fn keep_shared(&mut self, other: &mut Typing) {
+        use std::mem::swap;
+        swap(&mut self.recording, &mut other.recording);
+        swap(&mut self.recorded, &mut other.recorded);
+        swap(&mut self.last_macro, &mut other.last_macro);
+        swap(&mut self.plays, &mut other.plays);
+        swap(&mut self.depth, &mut other.depth);
+        swap(&mut self.played, &mut other.played);
+        swap(&mut self.normals, &mut other.normals);
+        swap(&mut self.entered, &mut other.entered);
+        swap(&mut self.exact, &mut other.exact);
+        swap(&mut self.begun, &mut other.begun);
+        swap(&mut self.literal, &mut other.literal);
+    }
+
+    pub fn after_g(&self) -> bool {
+        self.prefix == Some(Prefix::G)
+    }
+
     pub fn note_operator(&mut self, id: u64) {
         self.changed_by = Some(id);
     }
@@ -223,9 +259,10 @@ impl Typing {
 impl Core {
     /// A key was typed.
     pub fn key(&mut self, key: Key) {
-        if matches!(key, Key::Named(_)) && !self.bound.iter().any(|b| b.keys.contains(&key)) {
+        if matches!(key, Key::Named(_)) && above_or_below(&key).is_none() && !self.bound.iter().any(|b| b.keys.contains(&key)) {
             return;
         }
+        let several = self.cursors.is_some();
         let before = self.keys.recording.is_some().then(|| self.record_state());
         if let (Some(before), Some(recorder)) = (&before, &mut self.keys.recording) {
             recorder.settle(before);
@@ -237,6 +274,7 @@ impl Core {
         self.press(key.clone());
         let played = self.play_next();
         self.report(played);
+        self.keys.exact |= several || self.cursors.is_some();
         if let Some(before) = before {
             let after = self.record_state();
             let (entered, exact) = (self.keys.entered.take(), self.keys.exact);
@@ -279,6 +317,7 @@ impl Core {
         if !inserting && self.confirm.is_none() {
             self.files.iter_mut().for_each(|f| f.history.close());
         }
+        self.settle_cursors();
     }
 
     /// `:normal`: type `keys`, and end what they leave open.
@@ -303,7 +342,15 @@ impl Core {
         let inserting = matches!(self.view().state.mode(), Mode::Insert | Mode::Replace);
         let key = match key {
             Key::Char(name) if std::mem::take(&mut self.keys.inserting_register) => match self.register(name) {
-                Some((text, _)) => Key::Text(text),
+                Some((text, _)) => {
+                    self.keys.from_register = Some(name);
+                    Key::Text(text)
+                }
+                // (Another cursor can have something there.)
+                None if self.cursors.is_some() => {
+                    self.keys.from_register = Some(name);
+                    Key::Text(String::new())
+                }
                 None => return self.finish(Did::Failed),
             },
             Key::Ctrl('r') if self.line.is_some() || inserting => {
@@ -327,8 +374,20 @@ impl Core {
     /// A key that isn't a plugin's.
     fn do_key(&mut self, key: Key) -> bool {
         if matches!(key, Key::Named(_)) {
-            return true;
+            return above_or_below(&key).is_none_or(|up| self.add_cursor_away(up));
         }
+        // (Plugins have only the main cursor.)
+        if self.line.is_none() && !self.keys.confined {
+            if let Some(done) = self.cursors_key(&key) {
+                return done;
+            }
+        }
+        self.keys.from_register = None;
+        self.do_one(key)
+    }
+
+    /// The same for the main cursor only.
+    pub(crate) fn do_one(&mut self, key: Key) -> bool {
         let did = if self.line.is_some() {
             self.line_key(key)
         } else if self.is_inserting() {
@@ -353,7 +412,7 @@ impl Core {
     }
 
     /// Whether the next key is the first of a command, but for its count and register.
-    fn begins_command(&self) -> bool {
+    pub(crate) fn begins_command(&self) -> bool {
         self.line.is_none() && self.confirm.is_none() && self.keys.prefix.is_none() && !self.view().state.has_pending_input()
     }
 
@@ -448,7 +507,7 @@ impl Core {
         }
         self.keys.indent_like = None;
         self.uncover();
-        if let Some(from) = self.keys.jump.take() {
+        if let Some(from) = self.keys.jump.take().filter(|_| self.cursors.is_none()) {
             let to = self.place();
             if did == Did::Done && (from.file, from.pos) != (to.file, to.pos) {
                 self.view_mut().jumps.leave(from);
@@ -929,6 +988,14 @@ impl Core {
             'r' => self.ask(Ask::References),
             'I' => self.ask(Ask::Implementation),
             'l' => self.ask(Ask::Diagnostic),
+            '.' => {
+                let selected = self.view().selection.is_some();
+                if visual {
+                    self.feed(Key::Esc);
+                }
+                let part = self.file().selected.filter(|_| selected).map(|s| self.part_of(s));
+                self.ask(Ask::Actions(part.unwrap_or(self.pos()..self.pos())))
+            }
             't' | 'T' if !self.may("go to another file") => Did::Failed,
             't' => {
                 let to = self.keys.take_count();
@@ -1170,7 +1237,7 @@ impl Core {
             return x;
         }
         let (content, at) = (text.line(line), view.cursor - text.start(line));
-        let x = |at: usize| self.layout.x_of(&content, at as u32, self.endless()).1;
+        let x = |at: usize| self.layout.x_of((&*content).into(), at as u32, self.endless()).1;
         let inserting = matches!(view.state.mode(), Mode::Insert | Mode::Replace);
         if content[at..].starts_with('\t') && !inserting { x(at + 1) - 1.0 } else { x(at) }
     }
@@ -1182,10 +1249,10 @@ impl Core {
         let (content, x, room) = (text.line(line), self.keys.column, self.endless());
         let visual = self.view().state.mode().is_visual();
         // (A selection can go on to the line's end, with the line break.)
-        if visual && x >= self.layout.x_of(&content, content.len() as u32, room).1 {
+        if visual && x >= self.layout.x_of((&*content).into(), content.len() as u32, room).1 {
             return text.end(line);
         }
-        text.start(line) + self.layout.byte_at(&content, 0, x, room) as usize
+        text.start(line) + self.layout.byte_at((&*content).into(), 0, x, room) as usize
     }
 
     /// Room for a whole line in one row.
@@ -1447,6 +1514,16 @@ impl Core {
     }
 }
 
+/// `Ctrl-Up` and `Ctrl-Down`, which make another cursor: whether it is above.
+fn above_or_below(key: &Key) -> Option<bool> {
+    let Key::Named(name) = key else { return None };
+    match name.as_str() {
+        "C-up" => Some(true),
+        "C-down" => Some(false),
+        _ => None,
+    }
+}
+
 /// For a request that vimlet leaves to the core.
 impl Target {
     pub fn request(self) -> TargetRequest {
@@ -1463,7 +1540,7 @@ impl Core {
             Key::Tab if self.file().indent.expandtab => {
                 let (text, cursor, indent) = (&self.file().text, self.view().cursor, self.file().indent);
                 let start = text.start(text.line_of(cursor));
-                let x = self.layout.x_of(&text.slice(start..cursor), (cursor - start) as u32, self.endless()).1 as usize;
+                let x = self.layout.x_of((&*text.slice(start..cursor)).into(), (cursor - start) as u32, self.endless()).1 as usize;
                 self.feed(Key::Text(" ".repeat(indent.tab() - x % indent.tab())))
             }
             Key::Up | Key::Down => self.insert_line_away(key),
@@ -1487,17 +1564,21 @@ impl Core {
         let closed = &self.view().closed;
         let to = if key == Key::Up { closed.before(line) } else { closed.after(line, text.last_line()) };
         let Some(to) = to else { return Did::Done };
-        let room = self.endless();
         let x = self.column();
-        let content = text.line(to);
-        let end = self.layout.x_of(&content, content.len() as u32, room).1;
-        let byte = if x >= end { content.len() } else { self.layout.byte_at(&content, 0, x, room) as usize };
-        let at = text.start(to) + byte;
+        let at = self.insert_column(to, x);
         self.feed(key);
         self.keys.insert_start = at;
         let view = self.view_mut();
         (view.cursor, view.want) = (at, Some((x, at)));
         Did::Done
+    }
+
+    /// Column `x` of `line`, or its end.
+    pub(crate) fn insert_column(&self, line: usize, x: f32) -> usize {
+        let (text, room) = (&self.file().text, self.endless());
+        let content = text.line(line);
+        let end = self.layout.x_of((&*content).into(), content.len() as u32, room).1;
+        text.start(line) + if x >= end { content.len() } else { self.layout.byte_at((&*content).into(), 0, x, room) as usize }
     }
 
     /// Have vimlet ask for an edit that is the core's own, which `.` then repeats.

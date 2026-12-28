@@ -23,6 +23,11 @@ pub enum Do {
     StageFile,
     UnstageFile,
     DiscardFile,
+    /// Take the change out of what is proposed.
+    LeaveOut,
+    /// Write what is proposed, or don't.
+    AcceptEdit,
+    RejectEdit,
 }
 
 impl Do {
@@ -37,6 +42,9 @@ impl Do {
             Do::StageFile => "Stage file",
             Do::UnstageFile => "Unstage file",
             Do::DiscardFile => "Discard file",
+            Do::LeaveOut => "Leave out",
+            Do::AcceptEdit => "Accept",
+            Do::RejectEdit => "Reject",
         }
     }
 
@@ -51,7 +59,9 @@ impl Do {
 
     pub fn key(self) -> Option<&'static str> {
         match self {
-            Do::Revert => Some("r"),
+            Do::Revert | Do::LeaveOut => Some("r"),
+            Do::AcceptEdit => Some("a"),
+            Do::RejectEdit => Some("q"),
             Do::Stage | Do::Unstage => Some("-"),
             Do::Discard => Some("X"),
             _ => None,
@@ -75,6 +85,9 @@ impl Do {
             Do::StageFile => "Stage the whole file",
             Do::UnstageFile => "Unstage the whole file",
             Do::DiscardFile => "Discard the whole file from the working tree (asks again)",
+            Do::LeaveOut => "Leave this change out of what is accepted",
+            Do::AcceptEdit => "Write the file with these changes",
+            Do::RejectEdit => "Leave the file as it is, and tell the agent so",
         };
         match self.key() {
             Some(key) => format!("{what} ({key})"),
@@ -91,6 +104,7 @@ impl Mode {
             Mode::Agents => &[Do::Revert],
             Mode::Stage => &[Do::Stage, Do::Discard],
             Mode::Unstage => &[Do::Unstage],
+            Mode::Proposal => &[Do::LeaveOut],
         }
     }
 
@@ -101,6 +115,7 @@ impl Mode {
             Mode::Agents => &[Do::RevertFile, Do::Accept],
             Mode::Stage => &[Do::StageFile, Do::DiscardFile],
             Mode::Unstage => &[Do::UnstageFile],
+            Mode::Proposal => &[Do::RejectEdit, Do::AcceptEdit],
         }
     }
 }
@@ -151,8 +166,10 @@ pub enum Edit {
     /// (which must be `expect`, as the view read them) become `put`, and the
     /// file is written. Reverts a change, or (all the lines) a file.
     Revert { path: String, start: usize, expect: Vec<String>, put: Vec<String> },
-    /// Keep the file's changes (the Changes popup's Accept).
+    /// Keep the file's changes (the Changes popup's Accept), or write what is proposed.
     Accept { path: String },
+    /// Don't write what is proposed.
+    Reject { path: String },
     /// One change as a patch, for `git apply` (`cached`: the index; `reverse`:
     /// taken out again). Stage: `cached`; unstage: `cached` and `reverse`;
     /// discard: `reverse`.
@@ -166,7 +183,7 @@ impl Edit {
     /// The file it is about.
     pub fn path(&self) -> &str {
         match self {
-            Edit::Revert { path, .. } | Edit::Accept { path } | Edit::Patch { path, .. } => path,
+            Edit::Revert { path, .. } | Edit::Accept { path } | Edit::Reject { path } | Edit::Patch { path, .. } => path,
             Edit::Files { paths, .. } => paths.first().map_or("", String::as_str),
         }
     }
@@ -181,7 +198,7 @@ impl Edit {
             Edit::Files { how: FileOp::Unstage, paths, .. } => Op::Unstage(paths),
             Edit::Files { how: FileOp::Discard, paths, untracked: true } => Op::Discard { tracked: Vec::new(), untracked: paths },
             Edit::Files { how: FileOp::Discard, paths, untracked: false } => Op::Discard { tracked: paths, untracked: Vec::new() },
-            Edit::Revert { .. } | Edit::Accept { .. } => return None,
+            Edit::Revert { .. } | Edit::Accept { .. } | Edit::Reject { .. } => return None,
         })
     }
 
@@ -271,6 +288,9 @@ impl DiffView {
         if s.loaded.is_none() || self.mode.file_actions().is_empty() || s.accepting.is_some_and(|(_, when)| when.elapsed() < ACCEPT_WAIT) {
             return false;
         }
+        if self.mode == Mode::Proposal {
+            return true;
+        }
         let identical = s.diff().is_some_and(|d| d.is_identical());
         !identical && (what != Do::RevertFile || s.diff().is_some())
     }
@@ -285,8 +305,8 @@ impl DiffView {
     /// Press button `what` at `c` (a change's row, or a header). Returns the
     /// edit to make. Discarding asks twice: the first press only says so.
     pub fn do_action(&mut self, what: Do, c: Cursor) -> Option<Action> {
-        self.sections.get(c.section)?;
-        let file_level = matches!(what, Do::RevertFile | Do::Accept | Do::StageFile | Do::UnstageFile | Do::DiscardFile);
+        self.sections.get(c.section).filter(|_| self.typing.is_none())?;
+        let file_level = matches!(what, Do::RevertFile | Do::Accept | Do::StageFile | Do::UnstageFile | Do::DiscardFile | Do::AcceptEdit | Do::RejectEdit);
         let change = if file_level { None } else { Some(self.change_under(c)?) };
         let op = change.as_ref().map(|(op, _)| *op);
         let here = Armed { what, section: c.section, op };
@@ -321,7 +341,8 @@ impl DiffView {
         let s = &self.sections[section];
         let path = s.spec.path.clone();
         match what {
-            Do::Accept => Some(Edit::Accept { path }),
+            Do::Accept | Do::AcceptEdit => Some(Edit::Accept { path }),
+            Do::RejectEdit => Some(Edit::Reject { path }),
             Do::RevertFile => {
                 let d = s.diff().filter(|d| !d.is_identical())?;
                 Some(Edit::Revert { path, start: 0, expect: d.new.clone(), put: d.old.clone() })
@@ -341,7 +362,7 @@ impl DiffView {
         let s = &self.sections[section];
         let d = s.diff()?;
         let path = s.spec.path.clone();
-        if what == Do::Revert {
+        if matches!(what, Do::Revert | Do::LeaveOut) {
             let (old, new) = d.change(op)?;
             return Some(Edit::Revert { path, start: new.start, expect: d.new[new].to_vec(), put: d.old[old].to_vec() });
         }
@@ -375,12 +396,14 @@ impl DiffView {
         if let Some(p) = &mut self.place {
             p.armed = path.is_none_or(|q| q == p.path);
         }
+        self.typing_written(path);
     }
 
     /// The edit failed, or didn't happen.
     pub fn cancel_edit(&mut self) {
         self.place = None;
         self.armed = None;
+        self.typing_refused();
     }
 
     /// Section `index` was read: if the cursor waits for it, put it where it goes.
@@ -412,6 +435,14 @@ impl DiffView {
                 self.goto_change(true);
             }
         }
+    }
+
+    /// What is proposed for the file at `path` is `text` now.
+    pub fn propose(&mut self, path: &str, text: std::sync::Arc<str>) {
+        for s in self.sections.iter_mut().filter(|s| s.spec.path == path) {
+            s.spec.right = Side::Text(text.clone());
+        }
+        self.refresh(Some(path));
     }
 
     /// The agents' snapshot changed (a file was accepted): the files are read

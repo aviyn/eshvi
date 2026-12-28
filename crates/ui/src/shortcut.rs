@@ -71,6 +71,8 @@ pub fn accelerator(s: &Shortcut) -> Option<muda::accelerator::Accelerator> {
             '\'' => Code::Quote,
             '[' => Code::BracketLeft,
             ']' => Code::BracketRight,
+            '↑' => Code::ArrowUp,
+            '↓' => Code::ArrowDown,
             _ => return None,
         },
     };
@@ -91,6 +93,7 @@ mod tests {
         assert_eq!(parse_shortcut("⌃⇧-"), s(false, true, false, true, "-"));
         assert_eq!(parse_shortcut("⇧F12"), s(false, true, false, false, "F12"));
         assert_eq!(parse_shortcut("⌘\\"), s(true, false, false, false, "\\"));
+        assert_eq!(parse_shortcut("⌥⌘↑"), s(true, false, true, false, "↑"));
         for bad in ["", "⌘", ":w", "Ctrl-S", "F99"] {
             assert_eq!(parse_shortcut(bad), None, "{bad:?}");
         }

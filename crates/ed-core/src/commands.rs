@@ -2,10 +2,11 @@
 
 use std::ops::Range;
 
-use ed_proto::{Key, Lines, Pos};
+use ed_proto::{Design, Key, Lines, Pane, Pos, Signal};
 use vimlet::{Register, Shape};
 
 use crate::ex::{self, Address, Base};
+use crate::file::Selected;
 use crate::registers::Name;
 use crate::scripts::Call;
 use ed_proto::Side;
@@ -44,6 +45,8 @@ const NAMES: &[(&str, &str)] = &[
     ("PickProjectSymbols", "PickProjectSymbols"),
     ("PickProblems", "PickProblems"),
     ("Explorer", "Explorer"),
+    ("Outline", "Outline"),
+    ("Preview", "Preview"),
     ("SourceControl", "SourceControl"),
     ("Panel", "Panel"),
     ("Terminal", "Terminal"),
@@ -54,15 +57,29 @@ const NAMES: &[(&str, &str)] = &[
     ("AgentNew", "AgentNew"),
     ("AgentMaximize", "AgentMaximize"),
     ("AgentSend", "AgentSend"),
+    ("AgentDiff", "AgentDiff"),
     ("NextChange", "NextChange"),
     ("PreviousChange", "PreviousChange"),
     ("StageChange", "StageChange"),
     ("UndoChange", "UndoChange"),
     ("Rename", "Rename"),
     ("Format", "Format"),
+    ("CodeActions", "CodeActions"),
     ("LspInfo", "LspInfo"),
     ("LspRestart", "LspRestart"),
     ("LspLog", "LspLog"),
+    ("Hierarchy", "Hierarchy"),
+    ("DesignSearch", "DesignSearch"),
+    ("TraceDrivers", "TraceDrivers"),
+    ("TraceLoads", "TraceLoads"),
+    ("DriverEndpoints", "DriverEndpoints"),
+    ("LoadEndpoints", "LoadEndpoints"),
+    ("DesignUp", "DesignUp"),
+    ("DesignSelect", "DesignSelect"),
+    ("DesignTop", "DesignTop"),
+    ("DesignBuild", "DesignBuild"),
+    ("AddToWaves", "AddToWaves"),
+    ("OpenWaveform", "OpenWaveform"),
     ("TSInstall", "TSInstall"),
     ("TSUpdate", "TSUpdate"),
     ("TSUninstall", "TSUninstall"),
@@ -125,7 +142,7 @@ impl Core {
             Some((from, to)) => from.saturating_sub(1)..to.max(1),
             None => here..here + 1,
         };
-        if lines.is_some() && !matches!(*name, "substitute" | "delete" | "move" | "copy" | "t" | "sort" | "normal" | "PickGrepWord" | "AgentSend") {
+        if lines.is_some() && !matches!(*name, "substitute" | "delete" | "move" | "copy" | "t" | "sort" | "normal" | "PickGrepWord" | "AgentSend" | "CodeActions") {
             return Err(format!(":{name} takes no lines"));
         }
         // (A closed fold is all of its lines.)
@@ -209,6 +226,20 @@ impl Core {
             "PickProjectSymbols" => drop(self.ask(Ask::ProjectSymbols)),
             "PickProblems" => drop(self.ask(Ask::Problems)),
             "Explorer" => self.out.push(Out::Panel(Panel::Explorer)),
+            "Outline" => {
+                let what = match words {
+                    "" | "toggle" => Pane::Toggle,
+                    "show" => Pane::Show,
+                    "hide" => Pane::Hide,
+                    "focus" => Pane::Focus,
+                    _ => return Err(format!(":Outline has toggle, show, hide and focus, not {words}")),
+                };
+                self.out.push(Out::Panel(Panel::Outline(what)));
+            }
+            "Preview" => match words {
+                "" | "side" => self.out.push(Out::Panel(Panel::Preview { beside: !words.is_empty() })),
+                _ => return Err(format!(":Preview is for this split, and :Preview side for one beside it, not {words}")),
+            },
             "SourceControl" => self.out.push(Out::Panel(Panel::SourceControl)),
             "Panel" => self.out.push(Out::Panel(Panel::Bottom)),
             "Terminal" => self.out.push(Out::Panel(Panel::Terminal)),
@@ -218,6 +249,7 @@ impl Core {
             "Agent" => self.out.push(Out::Panel(Panel::Agent)),
             "AgentNew" => self.out.push(Out::Panel(Panel::NewAgent)),
             "AgentMaximize" => self.out.push(Out::Panel(Panel::MaximizeAgent)),
+            "AgentDiff" => self.out.push(Out::Panel(Panel::ProposedEdit)),
             "AgentSend" => {
                 let lines = lines.map(|_| (within.start as u32, within.end as u32 - 1));
                 self.out.push(Out::Panel(Panel::SendToAgent(lines)));
@@ -229,9 +261,32 @@ impl Core {
             "Rename" if words.is_empty() => return Err("It needs the new name (:Rename name)".into()),
             "Rename" => drop(self.ask(Ask::Rename(words.to_owned()))),
             "Format" => drop(self.ask(Ask::Format)),
+            "CodeActions" => {
+                let part = match lines {
+                    // (What was selected, or else these lines.)
+                    Some(lines) => self.selected_in(lines).map(|s| self.part_of(s)).unwrap_or_else(|| {
+                        let text = &self.file().text;
+                        Pos::new(within.start as u32, 0)..text.pos(text.end(within.end - 1))
+                    }),
+                    None => self.pos()..self.pos(),
+                };
+                self.ask(Ask::Actions(part));
+            }
             "LspInfo" => drop(self.ask(Ask::Info)),
             "LspRestart" => drop(self.ask(Ask::Restart)),
             "LspLog" => drop(self.ask(Ask::Log)),
+            "Hierarchy" => self.out.push(Out::Design(Design::Hierarchy)),
+            "DesignSearch" => self.out.push(Out::Design(Design::Search)),
+            "TraceDrivers" => self.out.push(Out::Design(Design::Trace(Signal::Drivers))),
+            "TraceLoads" => self.out.push(Out::Design(Design::Trace(Signal::Loads))),
+            "DriverEndpoints" => self.out.push(Out::Design(Design::Endpoints(Signal::Drivers))),
+            "LoadEndpoints" => self.out.push(Out::Design(Design::Endpoints(Signal::Loads))),
+            "DesignUp" => self.out.push(Out::Design(Design::Up)),
+            "DesignSelect" => self.out.push(Out::Design(Design::Select)),
+            "DesignTop" => self.out.push(Out::Design(Design::Top(path()))),
+            "DesignBuild" => self.out.push(Out::Design(Design::Build(path().ok_or("It needs the build file (:DesignBuild file)")?))),
+            "AddToWaves" => self.out.push(Out::Design(Design::AddToWaves { all: command.bang })),
+            "OpenWaveform" => self.out.push(Out::Design(Design::OpenWaveform(path().ok_or("It needs the waveforms' file (:OpenWaveform file)")?))),
             "TSInstall" | "TSUpdate" | "TSUninstall" => {
                 let names: Vec<String> = words.split_whitespace().map(str::to_owned).collect();
                 let what = match *name {
@@ -347,13 +402,28 @@ impl Core {
         Ok(Some((from, to)))
     }
 
-    /// The first line of what was selected last, which `lines` are the lines of (`:'<,'>`).
-    fn text_of_selection(&self, lines: (usize, usize)) -> Result<Option<String>, String> {
-        let selected = self.file().selected.filter(|s| {
+    /// The last selection, if it is the one with these lines, counted from 1.
+    fn selected_in(&self, lines: (usize, usize)) -> Option<Selected> {
+        self.file().selected.filter(|s| {
             let (a, b) = (s.anchor.line.min(s.cursor.line), s.anchor.line.max(s.cursor.line));
             lines == (a as usize + 1, b as usize + 1)
-        });
-        let Some(s) = selected else { return Err("It takes the lines of a selection only".into()) };
+        })
+    }
+
+    /// From the start of a selection to its end.
+    pub(crate) fn part_of(&self, s: Selected) -> Range<Pos> {
+        let text = &self.file().text;
+        let (from, to) = (text.at(s.anchor.min(s.cursor)), text.at(s.anchor.max(s.cursor)));
+        let end = text.end(text.line_of(to));
+        if s.shape == Shape::Line {
+            return text.pos(text.start(text.line_of(from)))..text.pos(end);
+        }
+        text.pos(from)..text.pos(vimlet::TextSource::next_grapheme(text, to).min(end))
+    }
+
+    /// The first line of what was selected last, which `lines` are the lines of (`:'<,'>`).
+    fn text_of_selection(&self, lines: (usize, usize)) -> Result<Option<String>, String> {
+        let Some(s) = self.selected_in(lines) else { return Err("It takes the lines of a selection only".into()) };
         let text = &self.file().text;
         let (from, to) = (text.at(s.anchor.min(s.cursor)), text.at(s.anchor.max(s.cursor)));
         let line = text.line_of(from);

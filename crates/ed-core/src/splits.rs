@@ -1,6 +1,6 @@
 //! How the window is divided among splits.
 
-use ed_proto::{Area, Divider, Side, ViewId};
+use ed_proto::{Area, Divider, OneView, Side, Split, ViewId};
 
 #[derive(Clone, Debug)]
 enum Node {
@@ -23,6 +23,18 @@ const LEAST: f32 = 0.05;
 impl Splits {
     pub fn new(view: ViewId) -> Splits {
         Splits { root: Node::View(view), zoomed: None }
+    }
+
+    /// From what was kept of others; `view` makes one of them, or doesn't. `None`: there is none.
+    pub fn from_kept(kept: &Split, view: &mut impl FnMut(&OneView) -> Option<ViewId>) -> Option<Splits> {
+        Node::from_kept(kept, view).map(|mut root| {
+            root.flatten();
+            Splits { root, zoomed: None }
+        })
+    }
+
+    pub fn to_keep(&self, view: &impl Fn(ViewId) -> OneView) -> Split {
+        self.root.to_keep(view)
     }
 
     /// Every split and its place, from the left and the top; only the zoomed one, if there is
@@ -152,6 +164,27 @@ fn part(area: Area, across: bool, from: f32, share: f32) -> Area {
 }
 
 impl Node {
+    fn from_kept(kept: &Split, view: &mut impl FnMut(&OneView) -> Option<ViewId>) -> Option<Node> {
+        let (across, parts) = match kept {
+            Split::View(one) => return view(one).map(Node::View),
+            Split::Group { across, parts } => (*across, parts),
+        };
+        let mut left: Vec<(f32, Node)> = parts.iter().filter_map(|(share, part)| Some((share.clamp(LEAST, 1.0), Node::from_kept(part, view)?))).collect();
+        if left.len() < 2 {
+            return left.pop().map(|(_, node)| node);
+        }
+        let all: f32 = left.iter().map(|(share, _)| share).sum();
+        left.iter_mut().for_each(|(share, _)| *share /= all);
+        Some(Node::Group { across, parts: left })
+    }
+
+    fn to_keep(&self, view: &impl Fn(ViewId) -> OneView) -> Split {
+        match self {
+            Node::View(v) => Split::View(view(*v)),
+            Node::Group { across, parts } => Split::Group { across: *across, parts: parts.iter().map(|(share, node)| (*share, node.to_keep(view))).collect() },
+        }
+    }
+
     fn areas(&self, area: Area, out: &mut Vec<(ViewId, Area)>) {
         match self {
             Node::View(view) => out.push((*view, area)),

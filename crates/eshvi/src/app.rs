@@ -2,13 +2,18 @@
 
 mod agent_panel;
 mod bottom_panel;
+mod claude;
+mod design;
 mod dialogs;
 mod diff;
 mod editing;
 mod help;
 mod input;
+mod markdown;
 mod notice;
+mod outline;
 mod panels;
+mod session;
 mod source_control;
 pub mod title;
 #[cfg(test)]
@@ -20,7 +25,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ed_engine::{Cells, Clipboard, Engine, Start, System};
-use ed_proto::{Command, Do, Event, FileId, Frame, Keymap, Mode, Panel, Pos, Tab, Unsaved, ViewFrame, ViewId};
+use ed_proto::{Command, Do, Event, FileId, Frame, Keymap, Mode, Pane, Panel, Pos, Tab, Unsaved, ViewFrame, ViewId};
 use ed_syntax::Languages;
 use egui::{Rect, Vec2};
 use grid::{ChunkStyle, Cmdline, Editor, StyledChunk};
@@ -34,17 +39,19 @@ use ui::fonts::{self, GridFonts};
 use ui::icons::IconTextures;
 use ui::input::KeyTranslator;
 use ui::messages::MessageView;
+use ui::outline::OutlineState;
 use ui::picker::PickerView;
 use ui::popup::PopupTheme;
 use ui::renderer::{rgb, EguiGridRenderer, GridRenderer};
 use ui::scrollbar::Scrollbars;
-use ui::side_bar::SideView;
+use ui::side_bar::{SideView, SideViews};
 use ui::style::{self, Chrome};
 use ui::title_bar::LayoutToggle;
 
 use crate::config::Config;
 use crate::folders::Folders;
 use crate::menu::{Act, ItemState, MenuBar};
+use crate::outside::Outside;
 use crate::preview::Previews;
 use crate::setup::{News, Setup};
 use crate::splits::Splits;
@@ -59,11 +66,13 @@ pub enum App {
 }
 
 impl App {
-    pub fn new(ctx: &egui::Context, folders: Folders, opening: Opening) -> Self {
+    pub fn new(ctx: &egui::Context, folders: Folders, opening: Opening, outside: Outside) -> Self {
         match folders.eshvi_ns() {
             Some(found) => App::Notice(Box::new(notice::Notice::new(ctx, found))),
             None => {
-                let mut window = Window::new(ctx, folders, opening, Box::new(System::default()));
+                outside.wake(ctx);
+                let mut window = Window::new(ctx, folders, opening.with(outside.take_paths()), Box::new(System::default()));
+                window.outside = outside;
                 window.menu = Some(MenuBar::new(ctx));
                 App::Window(Box::new(window))
             }
@@ -94,6 +103,8 @@ pub struct Window {
     setup: Setup,
     previews: Previews,
     menu: Option<MenuBar>,
+    /// What macOS wants of it.
+    outside: Outside,
 
     config: Config,
     theme: Arc<Theme>,
@@ -143,8 +154,16 @@ pub struct Window {
     // What is around the text.
     messages: MessageView,
     explorer: ExplorerView,
-    /// What the side bar shows: the explorer, or Source Control.
+    /// What the side bar shows: the explorer, Source Control, or one of the trees.
     side: SideView,
+    side_views: SideViews,
+    outline: outline::Outline,
+    pages: markdown::Pages,
+    design: crate::design::Design,
+    /// The list that it wants something chosen from.
+    design_picker: Option<i64>,
+    /// The picker that shows what a language server can do, and the number of that offer.
+    action_picker: Option<(i64, u64)>,
     scm: source_control::SourceControl,
     diff: Option<diff::Diff>,
     /// How the next one is laid out, and what of its width the left side has.
@@ -155,6 +174,11 @@ pub struct Window {
     diff_opened: bool,
     bottom: bottom_panel::Bottom,
     agents: agent_panel::Agents,
+    claude: claude::Claude,
+    session: session::Keeper,
+    /// The side bar's, as it was drawn last. It is to be this, once.
+    side_width: f32,
+    force_side_width: bool,
     /// The files with problems and changes, in the explorer.
     decos: Decorations,
     help: help::Help,
@@ -202,8 +226,11 @@ fn repaint(ctx: &egui::Context) -> impl Fn() + Clone + Send + Sync + 'static {
 }
 
 impl Window {
-    pub fn new(ctx: &egui::Context, folders: Folders, opening: Opening, clipboard: Box<dyn Clipboard>) -> Self {
+    pub fn new(ctx: &egui::Context, folders: Folders, mut opening: Opening, clipboard: Box<dyn Clipboard>) -> Self {
         let (config, wrong) = Config::load(&folders.config_toml());
+        if opening == Opening::default() && config.session.auto {
+            opening.folder = session::latest(&folders);
+        }
         let (theme, no_theme) = load_theme(&folders, &config);
         let languages = Arc::new(Languages::new(folders.grammars(), folders.languages()));
         let engine = Engine::start(Start {
@@ -220,11 +247,13 @@ impl Window {
         });
         let setup = Setup::new(folders.init_lua(), folders.home().to_owned(), languages.clone(), repaint(ctx));
         setup.run();
+        preview::install(ctx);
+        preview::web_images::set_enabled(config.preview.web_images);
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let fonts = install_fonts(ctx, &config, 0.0);
         let mut explorer = ExplorerView::new(config.explorer.visible && opening.folder.is_some(), config.explorer.show_ignored, 13.0);
         explorer.nesting = config.explorer.nesting;
-        (explorer.outline_enabled, explorer.windows) = (false, false);
+        explorer.windows = false;
         let (bookmarks, note) = ui::bookmarks::Bookmarks::load_from(folders.bookmarks());
         explorer.bookmarks = bookmarks;
         let mut editor = Editor::new();
@@ -236,6 +265,7 @@ impl Window {
             languages,
             setup,
             menu: None,
+            outside: Outside::default(),
             renderer: EguiGridRenderer::new(fonts.clone()),
             pending_fonts: Some(fonts.clone()),
             fonts,
@@ -265,6 +295,12 @@ impl Window {
             messages: MessageView::default(),
             explorer,
             side: SideView::Explorer,
+            side_views: SideViews::default(),
+            outline: outline::Outline::default(),
+            pages: markdown::Pages::default(),
+            design: Default::default(),
+            design_picker: None,
+            action_picker: None,
             scm: source_control::SourceControl::new(repaint(ctx)),
             diff: None,
             diff_layout: config.diff.layout,
@@ -273,6 +309,10 @@ impl Window {
             diff_opened: false,
             bottom: bottom_panel::Bottom::new(),
             agents: agent_panel::Agents::new(&config.agent, repaint(ctx)),
+            claude: claude::Claude::default(),
+            session: session::Keeper::new(!opening.files.is_empty()),
+            side_width: config.explorer.width,
+            force_side_width: false,
             decos: Decorations::default(),
             help: help::Help::default(),
             icons: IconTextures::default(),
@@ -295,7 +335,8 @@ impl Window {
         window.keys.alt_is_meta = window.config.alt_is_meta;
         window.apply_theme();
         window.size_panels();
-        window.offer_agents();
+        window.set_outline();
+        window.offer_agents(ctx);
         [wrong, no_theme, note].into_iter().flatten().for_each(|w| window.complain(&w));
         if let Some(folder) = opening.folder {
             window.show_folder(ctx, folder);
@@ -333,10 +374,11 @@ impl Window {
     }
 
     /// What agents there are, by the config, and whether files can be sent to one.
-    fn offer_agents(&mut self) {
+    fn offer_agents(&mut self, ctx: &egui::Context) {
         let config = &self.config.agent;
         self.agents.panel.tools = ui::agent_panel::tools(&config.command, &config.commands);
         (self.explorer.agent, self.scm.view.agent) = (config.enabled, config.enabled);
+        self.offer_claude(ctx);
     }
 
     fn set_zoom(&mut self, ctx: &egui::Context, zoom: f32) {
@@ -379,8 +421,12 @@ impl Window {
             self.diff_layout = self.config.diff.layout;
         }
         self.explorer.set_filters(self.config.explorer.show_ignored, self.config.explorer.nesting);
+        preview::web_images::set_enabled(self.config.preview.web_images);
+        if old.outline != self.config.outline {
+            self.set_outline();
+        }
         if old.agent != self.config.agent {
-            self.offer_agents();
+            self.offer_agents(ctx);
         }
         let fonts = |c: &Config| [&c.font, &c.ui_font, &c.terminal.font, &c.agent.font].map(Clone::clone);
         if fonts(&old) != fonts(&self.config) {
@@ -407,7 +453,7 @@ impl Window {
                 News::Init { set, keymaps, servers, disabled } => {
                     self.configure(set, keymaps);
                     self.send(Command::Plugins { disabled });
-                    self.send(Command::Servers(servers));
+                    self.send(Command::Servers(design::with_svtrace(servers)));
                 }
                 News::Languages => {
                     self.send(Command::LanguagesChanged);
@@ -432,7 +478,10 @@ impl Window {
         self.follow_diff();
         self.follow_terminals(ctx);
         self.follow_agents(ctx, changed);
+        self.follow_claude(ctx);
         self.follow_git(ctx, changed);
+        self.follow_session(ctx);
+        self.follow_design(ctx);
     }
 
     fn configure(&self, set: Vec<String>, keymaps: Vec<Keymap>) {
@@ -445,6 +494,8 @@ impl Window {
                 let before = self.active().map(|v| v.file);
                 self.frame = Some(frame);
                 self.stale = true;
+                self.follow_outline();
+                self.follow_pages();
                 // (`:e` in a file, and whatever else shows another one.)
                 if before.is_some_and(|file| self.active().is_some_and(|v| v.file != file)) {
                     self.reveal_text();
@@ -469,6 +520,7 @@ impl Window {
                 if error {
                     // (Whatever it is, what was to be closed after saving stays open.)
                     self.saving = None;
+                    self.claude.saved(Err(&text));
                 }
                 let kind = if error {
                     "emsg"
@@ -487,6 +539,10 @@ impl Window {
             Event::PickFiles => self.pick_files(ctx),
             Event::Grep(what) => self.grep(ctx, what),
             Event::Panel(panel) => self.toggle_panel(ctx, panel),
+            Event::Design(what) => self.design_command(ctx, what),
+            Event::Servers(running) => self.design.servers(running),
+            Event::ServerAnswer { id, answer } => self.design.answered(id, answer),
+            Event::ServerSaid { method, params, .. } => self.design.said(&method, &params),
             Event::Leave(side) => self.leave_text(side),
             Event::ProblemList(files) => self.set_problems(&files),
             Event::ConfigReload => {
@@ -497,6 +553,7 @@ impl Window {
             Event::MacroExists { from, to } => self.ask(dialogs::Question::Macro { from, to }),
             Event::Pick(picker) => self.pick(ctx, picker),
             Event::PickerItems { id, items } => self.found(id, items),
+            Event::Actions { id, all } => self.offer(ctx, id, all),
             Event::Popup(popup) => self.help.set_popup(popup),
             Event::Signatures(signatures) => self.help.set_signatures(signatures),
             Event::Completion(completion) => self.help.set_completion(completion),
@@ -504,9 +561,14 @@ impl Window {
                 self.help.counts = true;
                 self.decos.set_problems(files.into_iter().map(|p| (p.path, Problems { errors: p.errors, warnings: p.warnings })));
             }
+            Event::Names(names) => self.set_names(names),
+            Event::Text { file, text } => self.pages.shown.set_text(file.0.into(), &text),
+            Event::Arranged(text) => self.session.text = text,
+            Event::Selected(selected) => self.claude.set_selected(selected),
             Event::Progress(progress) => self.help.progress = progress,
             Event::Exited => {
                 self.leaving = true;
+                self.keep_session(ctx, true);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
@@ -514,6 +576,7 @@ impl Window {
 
     fn saved(&mut self, ctx: &egui::Context, path: &Path) {
         self.scm.saved = true;
+        self.claude.saved(Ok(path));
         self.agents.changes.saved(path);
         let is = |p: PathBuf| p == path || p.canonicalize().is_ok_and(|p| path.canonicalize().is_ok_and(|q| p == q));
         if is(self.folders.init_lua()) || path.starts_with(self.folders.plugins()) {
@@ -553,13 +616,21 @@ impl Window {
         if !dir.is_dir() {
             return self.complain(&format!("Not a folder: {}", dir.display()));
         }
+        let another = self.folder.as_ref() != Some(&dir);
+        if another {
+            self.keep_session(ctx, true);
+        }
         self.explorer.set_folder(dir.clone(), false, Some(dir.clone()), ctx);
         self.folder = Some(dir);
         self.tell_folders();
+        if another {
+            self.take_up_session(ctx);
+        }
     }
 
     fn tell_folders(&self) {
         let others = self.explorer.folders().into_iter().map(|(_, dir)| dir).filter(|d| Some(d) != self.folder.as_ref());
+        self.claude.set_workspace(&self.folder.iter().cloned().chain(others.clone()).collect::<Vec<_>>());
         // (Without a folder of its own, the engine stays where it started.)
         let own = self.folder.clone().unwrap_or_else(|| self.folders.home().to_owned());
         self.send(Command::Workspace(std::iter::once(own).chain(others).collect()));
@@ -597,6 +668,9 @@ impl Window {
             Act::FindNext => self.send(doing(Do::FindNext)),
             Act::FindPrevious => self.send(doing(Do::FindPrevious)),
             Act::FindInFiles => self.send(doing(Do::Grep)),
+            Act::AddMatch => self.send(doing(Do::AddMatch)),
+            Act::CursorAbove => self.send(doing(Do::CursorAbove)),
+            Act::CursorBelow => self.send(doing(Do::CursorBelow)),
             Act::SideBar => {
                 self.explorer.visible = !self.explorer.visible;
                 if self.focus == Focus::Side && !self.explorer.visible {
@@ -605,6 +679,9 @@ impl Window {
             }
             Act::Explorer => self.toggle_side(SideView::Explorer),
             Act::SourceControl => self.toggle_side(SideView::Git),
+            Act::Outline => self.toggle_panel(ctx, Panel::Outline(Pane::Toggle)),
+            Act::Preview => self.toggle_panel(ctx, Panel::Preview { beside: false }),
+            Act::PreviewBeside => self.toggle_panel(ctx, Panel::Preview { beside: true }),
             Act::Panel => self.toggle_panel(ctx, Panel::Bottom),
             Act::Problems => self.toggle_panel(ctx, Panel::Problems),
             Act::GitOutput => self.toggle_panel(ctx, Panel::GitOutput),
@@ -625,6 +702,8 @@ impl Window {
             Act::Symbols => self.send(doing(Do::Symbols)),
             Act::ProjectSymbols => self.send(doing(Do::ProjectSymbols)),
             Act::GoToProblem => self.send(doing(Do::Problems)),
+            Act::CodeActions => self.send(doing(Do::Actions)),
+            Act::InlayHints => self.send(doing(Do::Hints)),
             Act::NextProblem => self.send(doing(Do::NextProblem)),
             Act::PreviousProblem => self.send(doing(Do::PreviousProblem)),
             Act::NextChange => self.send(doing(Do::NextChange)),
@@ -654,6 +733,8 @@ impl Window {
         let selecting = matches!(self.mode(), Mode::Visual | Mode::VisualLine | Mode::VisualBlock);
         let enabled = match act {
             Act::Copy if self.copies_message(ctx) => true,
+            Act::Copy if self.page_has_selection(ctx) => true,
+            Act::Preview | Act::PreviewBeside => self.active().is_some_and(|v| self.pages.get(v.view).is_some() || self.is_markdown(v.file)),
             Act::Copy if self.focus == Focus::Diff || self.focus.in_terminal() => true,
             Act::Cut | Act::Copy => selecting || self.focus == Focus::Side || self.field_has_keyboard(ctx),
             Act::EqualSplits | Act::CloseOtherSplits => self.frame.as_ref().is_some_and(|f| f.views.len() > 1),
@@ -661,6 +742,7 @@ impl Window {
             Act::NextTerminal | Act::PreviousTerminal => self.bottom.panel.tabs.tabs.len() > 1,
             Act::CloseTerminal => !self.bottom.panel.tabs.tabs.is_empty(),
             Act::Agent | Act::MaximizeAgent | Act::SendToAgent => self.config.agent.enabled,
+            Act::Outline => self.config.outline.enabled,
             _ => true,
         };
         let shows = |side| Some(self.explorer.visible && self.side == side);
@@ -669,6 +751,9 @@ impl Window {
             Act::SideBar => Some(self.explorer.visible),
             Act::Explorer => shows(SideView::Explorer),
             Act::SourceControl => shows(SideView::Git),
+            Act::Preview => Some(self.active().is_some_and(|v| self.pages.get(v.view).is_some())),
+            Act::Outline => Some(self.explorer.outline_enabled && OutlineState::of(&self.explorer, self.side).is_open()),
+            Act::InlayHints => Some(self.frame.as_ref().is_some_and(|f| f.inlay_hints)),
             Act::Panel => Some(self.bottom.panel.shown),
             Act::Problems => panel(View::Problems),
             Act::GitOutput => panel(View::Git),
@@ -699,7 +784,7 @@ impl Window {
         };
         if self.dialog.is_some() {
             ui::file_dialog::edit(edit);
-        } else if self.field_has_keyboard(ctx) || self.focus.in_terminal() || (act == Act::Copy && ((self.focus == Focus::Side && self.side == SideView::Explorer) || self.copies_message(ctx))) {
+        } else if self.field_has_keyboard(ctx) || self.focus.in_terminal() || (act == Act::Copy && ((self.focus == Focus::Side && self.side == SideView::Explorer) || self.copies_message(ctx) || self.page_has_selection(ctx))) {
             // The field gets it as it would the keys.
             let key = |key, shift| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers { mac_cmd: true, command: true, shift, ..Default::default() } };
             let event = match act {
@@ -749,6 +834,9 @@ impl Window {
     /// The text shows and has the keyboard, as when a file opens: no diff or large agent panel
     /// is over it.
     fn go_to_text(&mut self) {
+        if !self.typing_done() {
+            return;
+        }
         self.close_diff();
         self.reveal_text();
         self.set_focus(Focus::Editor);
@@ -785,11 +873,14 @@ impl Window {
         self.follow_bars(&ctx);
         self.follow_focus(&ctx);
         self.follow_close(&ctx);
+        self.follow_outside(&ctx);
         self.poll_dialog(&ctx);
         self.run_menu(&ctx);
         self.take_keys(&ctx);
         let theme = PopupTheme::from_editor(&self.editor);
         if self.egui_theme != Some(theme) {
+            // (Whatever the system's appearance is.)
+            ctx.set_theme(style::egui_theme(self.editor.default_colors.bg));
             style::apply_to_egui(&ctx, &theme);
             self.egui_theme = Some(theme);
         }
@@ -846,6 +937,7 @@ impl Window {
             }
         }
         self.show_changes(ctx);
+        self.open_links(ctx, None);
         self.show_question(ctx);
         self.show_dialog(ctx, os);
         self.name_window(ctx);

@@ -1113,6 +1113,28 @@ fn reverting_a_change_names_its_lines_for_neovim() {
 }
 
 #[test]
+fn a_change_is_left_out_of_what_is_proposed() {
+    let r = Repo::new("proposed");
+    r.write("a.txt", "one\ntwo\nthree\n");
+    let proposed = "ONE\ntwo\nTHREE\n";
+    let mut v = mode_view(&r, Mode::Proposal, vec![file("a.txt", Side::Disk, Side::Text(proposed.into()))]);
+    on_change(&mut v, 1);
+    let Edit::Revert { start, expect, put, .. } = edit_of(v.key(Key::R, NONE)) else { panic!() };
+    let left = reverted(proposed, start, &expect, &put).unwrap();
+    assert_eq!(left, "ONE\ntwo\nthree\n");
+    v.propose("a.txt", left.into());
+    settle(&mut v);
+    assert_eq!(v.totals(), (1, 1));
+    v.cursor = Cursor { section: 0, row: None };
+    assert_eq!(edit_of(v.key(Key::A, NONE)), Edit::Accept { path: "a.txt".into() });
+    assert_eq!(edit_of(v.do_action(Do::RejectEdit, v.cursor)), Edit::Reject { path: "a.txt".into() });
+    // (With nothing left of it there still is something to answer.)
+    v.propose("a.txt", "one\ntwo\nthree\n".into());
+    settle(&mut v);
+    assert!(v.file_action_offered(Do::AcceptEdit, 0));
+}
+
+#[test]
 fn a_created_file_reverts_to_nothing_and_a_deleted_one_to_its_lines() {
     let r = Repo::new("created");
     r.write("gone.txt", "a\nb\n");
@@ -1742,4 +1764,204 @@ fn a_cursor_that_was_in_view_is_kept_in_it_when_the_room_shrinks() {
     v.viewport_h = 200.0;
     v.resized(200.0);
     assert_eq!(v.scroll, 0.0);
+}
+
+// Typing.
+
+/// The view of f0.txt, whose line 15 changed, that can be typed in.
+fn typed_view(name: &str) -> (Repo, DiffView) {
+    let r = repo(name, 1, &[0]);
+    let mut v = view(&r, 1);
+    v.writable = true;
+    settle(&mut v);
+    v.goto_change(true);
+    (r, v)
+}
+
+fn press(v: &mut DiffView, key: Key, modifiers: Modifiers) -> Option<Action> {
+    v.typing_event(&egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers })
+}
+
+fn type_in(v: &mut DiffView, text: &str) {
+    for c in text.chars() {
+        assert_eq!(v.typing_event(&egui::Event::Text(c.into())), None);
+    }
+}
+
+fn new_line(v: &DiffView, line: usize) -> &str {
+    &v.sections[0].diff().unwrap().new[line]
+}
+
+#[test]
+fn lines_are_typed_in_and_handed_over_as_one_change() {
+    let (_r, mut v) = typed_view("typing");
+    // (From the removed line it is the one that took its place. The key's own text is not typed.)
+    assert_eq!(v.key(Key::I, NONE), Some(Action::Typing { path: "f0.txt".into() }));
+    type_in(&mut v, "i");
+    assert_eq!(new_line(&v, 14), "file 0 CHANGED");
+    press(&mut v, Key::End, NONE);
+    type_in(&mut v, " twice");
+    press(&mut v, Key::Enter, NONE);
+    type_in(&mut v, "and é more");
+    press(&mut v, Key::Backspace, NONE);
+    assert_eq!((new_line(&v, 14), new_line(&v, 15), new_line(&v, 16)), ("file 0 CHANGED twice", "and é mor", "file 0 line 16"));
+    assert_eq!(v.sections[0].counts(), Some((2, 1)));
+    // The cursor's row is the line's.
+    assert_eq!(v.row_identity(v.cursor), Some((None, Some(15))));
+    // The two lines are one again, and the word before the cursor goes.
+    press(&mut v, Key::Home, NONE);
+    press(&mut v, Key::Backspace, NONE);
+    assert_eq!(new_line(&v, 14), "file 0 CHANGED twiceand é mor");
+    press(&mut v, Key::Backspace, Modifiers::ALT);
+    assert_eq!(new_line(&v, 14), "file 0 CHANGED and é mor");
+    let put = vec!["file 0 CHANGED and é mor".to_owned()];
+    let edit = Edit::Revert { path: "f0.txt".into(), start: 14, expect: vec!["file 0 CHANGED".into()], put };
+    assert_eq!(press(&mut v, Key::Escape, NONE), Some(Action::Edit(edit)));
+    // It shows until it is said how it went. Refused, one goes on with it.
+    assert!(v.is_typing());
+    v.cancel_edit();
+    assert!(v.is_typing() && new_line(&v, 14).ends_with("mor"));
+    type_in(&mut v, "!");
+    assert!(matches!(press(&mut v, Key::Escape, NONE), Some(Action::Edit(_))));
+    v.cancel_edit();
+    assert_eq!(press(&mut v, Key::Escape, NONE), None);
+    assert!(!v.is_typing(), "the second Esc leaves it");
+    settle(&mut v);
+    assert_eq!(new_line(&v, 14), "file 0 CHANGED");
+}
+
+#[test]
+fn what_is_written_is_read_again() {
+    let (r, mut v) = typed_view("typing-written");
+    v.key(Key::I, NONE);
+    type_in(&mut v, "i");
+    type_in(&mut v, "my ");
+    // Whatever happens to the file meanwhile, what is typed stays.
+    v.on_disk_changed(Instant::now() - Duration::from_secs(1));
+    settle(&mut v);
+    assert_eq!(new_line(&v, 14), "my file 0 CHANGED");
+    let Some(Action::Edit(Edit::Revert { start, expect, put, .. })) = v.finish_typing() else { panic!() };
+    let text = std::fs::read_to_string(r.dir.join("f0.txt")).unwrap();
+    r.write("f0.txt", &reverted(&text, start, &expect, &put).unwrap());
+    v.refresh(Some("f0.txt"));
+    assert!(!v.is_typing());
+    settle(&mut v);
+    assert_eq!((new_line(&v, 14), v.sections[0].counts()), ("my file 0 CHANGED", Some((1, 1))));
+    // Nothing changed: nothing to write.
+    v.key(Key::I, NONE);
+    assert_eq!((v.finish_typing(), v.is_typing()), (None, false));
+}
+
+#[test]
+fn typing_is_undone_a_run_of_letters_at_a_time() {
+    let (_r, mut v) = typed_view("typing-undo");
+    v.key(Key::I, NONE);
+    type_in(&mut v, "iabc");
+    press(&mut v, Key::Enter, NONE);
+    v.paste("one\r\n\ttwo ");
+    assert_eq!((new_line(&v, 14), new_line(&v, 15), new_line(&v, 16)), ("abc", "one", "\ttwo file 0 CHANGED"));
+    v.undo_typing(true);
+    assert_eq!(new_line(&v, 15), "file 0 CHANGED");
+    v.undo_typing(true);
+    assert_eq!(new_line(&v, 14), "abcfile 0 CHANGED");
+    v.undo_typing(true);
+    assert_eq!(new_line(&v, 14), "file 0 CHANGED");
+    v.undo_typing(true);
+    v.undo_typing(false);
+    v.undo_typing(false);
+    assert_eq!((new_line(&v, 14), new_line(&v, 15)), ("abc", "file 0 CHANGED"));
+    assert_eq!(v.typing.as_ref().map(|t| (t.line, t.col)), Some((15, 0)));
+}
+
+#[test]
+fn the_lines_one_types_in_stay_whatever_they_become() {
+    let (_r, mut v) = typed_view("typing-same");
+    v.key(Key::I, NONE);
+    let rows = v.sections[0].body_rows();
+    // Written as it was, there is no change, and the lines around it still show.
+    press(&mut v, Key::ArrowRight, Modifiers::MAC_CMD);
+    press(&mut v, Key::Backspace, Modifiers::ALT);
+    type_in(&mut v, "line 15");
+    assert_eq!(new_line(&v, 14), "file 0 line 15");
+    assert_eq!((v.sections[0].counts(), v.sections[0].body_rows()), (Some((0, 0)), rows - 1));
+    // Down into the fold: it gives way, a line at a time.
+    for _ in 0..5 {
+        press(&mut v, Key::ArrowDown, NONE);
+    }
+    assert_eq!(v.typing.as_ref().map(|t| t.line), Some(19));
+    assert_eq!(v.row_identity(v.cursor), Some((Some(19), Some(19))));
+    let Some((.., Rows::Unified(rows))) = &v.sections[0].rows else { panic!() };
+    assert!(matches!((rows.first(), rows.last()), (Some(Row::Fold { hidden: 11, .. }), Some(Row::Fold { hidden: 10, .. }))), "{rows:?}");
+}
+
+#[test]
+fn only_a_file_is_typed_in() {
+    let (_r, mut v) = typed_view("typing-where");
+    v.writable = false;
+    assert_eq!((v.key(Key::I, NONE), v.is_typing()), (None, false), "the app doesn't let it");
+    v.writable = true;
+    v.sections[0].spec.right = Side::Index;
+    assert_eq!((v.key(Key::I, NONE), v.is_typing()), (None, false), "the index");
+    v.sections[0].spec.right = Side::Disk;
+    v.move_by(-1000, false);
+    assert_eq!((v.key(Key::I, NONE), v.is_typing()), (None, false), "a header");
+}
+
+/// Any keys, in either layout: undone, the text is what it was, and the cursor is always in it.
+#[test]
+fn any_typing_can_be_undone() {
+    let (_r, mut v) = typed_view("typing-any");
+    let mut seed = 7u64;
+    let mut next = |n: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    v.key(Key::I, NONE);
+    let was = v.sections[0].diff().unwrap().new.clone();
+    let keys = [Key::ArrowUp, Key::ArrowDown, Key::ArrowLeft, Key::ArrowRight, Key::Backspace, Key::Delete, Key::Enter, Key::Tab, Key::Home, Key::End];
+    for _ in 0..1500 {
+        match next(14) {
+            n @ 0..10 => {
+                let m = [NONE, NONE, Modifiers::ALT, Modifiers::MAC_CMD][next(4) as usize];
+                press(&mut v, keys[n as usize], m);
+            }
+            10 => v.undo_typing(next(2) == 0),
+            11 => v.toggle_layout(),
+            n => type_in(&mut v, ["é\t", "x y"][n as usize - 12]),
+        }
+        let t = v.typing.as_ref().unwrap();
+        assert!(new_line(&v, t.line).is_char_boundary(t.col));
+        let (.., new) = v.row_identity(v.cursor).unwrap();
+        assert_eq!(new, Some(t.line));
+    }
+    for _ in 0..1500 {
+        v.undo_typing(true);
+    }
+    assert_eq!(v.sections[0].diff().unwrap().new, was);
+}
+
+#[test]
+fn typing_pictures() {
+    let mut results = egui_kittest::SnapshotResults::new();
+    for (layout, name) in [(Layout::Unified, "unified"), (Layout::Split, "split")] {
+        let (mut h, _repo) = pic_harness(&format!("pic-typing-{name}"), "dark", layout, Vec2::new(900.0, 560.0), |v| {
+            v.writable = true;
+            v.goto_change(true);
+            v.key(Key::I, NONE);
+            type_in(v, "i");
+            press(v, Key::End, NONE);
+            type_in(v, " // each one");
+            press(v, Key::Enter, NONE);
+            type_in(v, "let twice = p * 2;");
+            let start = Instant::now();
+            while v.typing.as_ref().is_some_and(|t| t.is_coloring()) && start.elapsed() < Duration::from_secs(20) {
+                v.poll();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        h.run();
+        h.snapshot(format!("diff_view_typing_{name}"));
+        results.extend_harness(&mut h);
+    }
+    results.unwrap();
 }

@@ -358,22 +358,8 @@ impl WinbarButton {
 /// A winbar button's icon, `s` points tall, centered at `c`: an eye (the
 /// preview), or a box halved (beside, as the panel's split button).
 pub(super) fn paint_winbar_button(p: &egui::Painter, button: WinbarButton, c: Pos2, s: f32, color: egui::Color32) {
-    let stroke = egui::Stroke::new(style::STROKE, color);
     match button {
-        WinbarButton::Preview => {
-            let (w, h) = (s * 0.62, s * 0.42);
-            let lid = |dir: f32| {
-                egui::epaint::QuadraticBezierShape::from_points_stroke(
-                    [c + Vec2::new(-w, 0.0), c + Vec2::new(0.0, dir * h * 1.6), c + Vec2::new(w, 0.0)],
-                    false,
-                    egui::Color32::TRANSPARENT,
-                    stroke,
-                )
-            };
-            p.add(lid(-1.0));
-            p.add(lid(1.0));
-            p.circle_stroke(c, s * 0.18, stroke);
-        }
+        WinbarButton::Preview => style::paint_eye(p, c, s, color),
         WinbarButton::PreviewSide => style::paint_halves(p, c, s, color),
     }
 }

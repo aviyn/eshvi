@@ -4,12 +4,11 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use ed_engine::{places, Cells};
-use ed_proto::{Change, Folding, Layout, Mode, Pos, Room, Scope, Severity, ViewFrame, SEARCH_CURRENT, SEARCH_MATCH, SELECTION};
+use ed_engine::{places, Cells, Shows};
+use ed_proto::{Change, Folding, Layout, Line, Mode, Pos, Room, Scope, Severity, StyledLine, ViewFrame, SEARCH_CURRENT, SEARCH_MATCH, SELECTION};
 use grid::{CursorShape, Editor, Grid, HlId, LineCell, ModeInfo};
-use unicode_segmentation::UnicodeSegmentation;
 use ui::renderer::{CHEVRONS, GUIDE};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthChar;
 
 use crate::theme::{Style, Theme, LAST_GROUP};
 
@@ -67,6 +66,8 @@ pub struct Shown {
     pub rows: Vec<(u32, u32)>,
     /// Where the cursor is on the grid, if it is.
     pub cursor: Option<(usize, usize)>,
+    /// The same for the others, if there are several.
+    pub others: Vec<(usize, usize)>,
     pub folds: Vec<FoldAt>,
 }
 
@@ -87,6 +88,8 @@ pub struct Lit {
     pub arrows: bool,
     /// The blocks that have a line at their edge.
     pub scopes: Vec<Scope>,
+    /// What is typed goes in at the cursor, so that is before a hint about what it is after.
+    pub typing: bool,
 }
 
 /// The innermost block that `line` is in.
@@ -98,6 +101,10 @@ fn room(view: &ViewFrame, columns: usize) -> Room {
     Room { width: columns as f32, tab: view.tab, wrap: view.wrap }
 }
 
+fn laid_out(line: &StyledLine) -> Line<'_> {
+    Line { text: &line.text, hints: &line.hints }
+}
+
 /// Put what `view` shows on the grid `id` of this size.
 #[allow(clippy::too_many_arguments)]
 pub fn fill(editor: &mut Editor, inks: &mut Inks, theme: &Theme, view: &ViewFrame, lit: &Lit, id: u64, cols: usize, rows: usize) -> Shown {
@@ -105,6 +112,8 @@ pub fn fill(editor: &mut Editor, inks: &mut Inks, theme: &Theme, view: &ViewFram
     let columns = cols.saturating_sub(gutter + SPARE).max(1);
     let mut shown = Shown { gutter, columns, ..Shown::default() };
     let cursor = view.cursors.first().map(|c| c.pos);
+    let mut others: Vec<Pos> = view.cursors.iter().skip(1).map(|c| c.pos).collect();
+    others.sort_unstable();
     let mut out: Vec<Vec<Cell>> = Vec::with_capacity(rows);
     for line in &view.lines {
         if out.len() >= rows {
@@ -112,6 +121,7 @@ pub fn fill(editor: &mut Editor, inks: &mut Inks, theme: &Theme, view: &ViewFram
         }
         let skip = if line.number == view.top_line { view.skipped_rows } else { 0 };
         let here = cursor.filter(|c| c.line == line.number);
+        let others_here = &others[others.partition_point(|c| c.line < line.number)..others.partition_point(|c| c.line <= line.number)];
         let first = out.len();
         let mut add = |out: &mut Vec<Vec<Cell>>, row: u32| {
             while out.len() <= first + row as usize && out.len() < rows {
@@ -134,16 +144,14 @@ pub fn fill(editor: &mut Editor, inks: &mut Inks, theme: &Theme, view: &ViewFram
             }
         }
         let left = if view.wrap { 0 } else { view.left };
-        let (mut cells, mut end) = (0, 0);
+        let mut end = 0;
         let mut spans = Marks::new(line.spans.iter().map(|s| (s.start, s.end, name(theme, &s.name))).collect());
-        let texts = line.text.graphemes(true).map(Some).chain([None]);
-        for ((at, row, x), text) in places(&line.text, room(view, columns)).zip(texts) {
-            let wide = match text {
-                None => 1,
-                Some("\t") => view.tab.max(1) - cells % view.tab.max(1),
-                Some(t) => (t.width() as u32).max(1),
-            };
-            cells += wide;
+        // Where a cursor is not on the character, but before what is said of the one before it.
+        let before = |at: usize| lit.typing && line.hints.iter().find(|h| h.at.byte as usize == at).is_some_and(|h| !h.of_next);
+        let mut hinted = None;
+        for ed_engine::Place { byte: at, row, x, wide, shows } in places(laid_out(line), room(view, columns)) {
+            let is_hint = matches!(shows, Shows::Hint(_));
+            let first_here = hinted.replace(at) != Some(at);
             if row < skip {
                 continue;
             }
@@ -152,25 +160,36 @@ pub fn fill(editor: &mut Editor, inks: &mut Inks, theme: &Theme, view: &ViewFram
                 break;
             }
             add(&mut out, row);
-            if here.is_some_and(|c| c.byte as usize == at) && x >= left && (x - left) as usize <= columns {
-                shown.cursor = Some((first + row as usize, (gutter + (x - left) as usize).min(cols - 1)));
+            if x >= left && (x - left) as usize <= columns && if before(at) { first_here } else { !is_hint } {
+                let place = (first + row as usize, (gutter + (x - left) as usize).min(cols - 1));
+                if here.is_some_and(|c| c.byte as usize == at) {
+                    shown.cursor = Some(place);
+                }
+                if others_here.iter().any(|c| c.byte as usize == at) {
+                    shown.others.push(place);
+                }
             }
-            if text.is_none() {
+            if shows == Shows::End {
                 end = gutter + x.saturating_sub(left) as usize;
             }
-            let style = spans.at(at as u32);
-            if text.is_none() && style == Style::default() {
+            let style = if is_hint {
+                let selected = line.spans.iter().any(|s| &*s.name == SELECTION && (s.start as usize) < at && at < s.end as usize);
+                Style { bg: theme.ui(SELECTION).bg.filter(|_| selected), ..theme.inlay_hint() }
+            } else {
+                spans.at(at as u32)
+            };
+            if shows == Shows::End && style == Style::default() {
                 continue;
             }
             // (The line's end is a cell of its own only when it is selected.)
             for (i, x) in (x..x + wide).enumerate() {
                 let Some(col) = x.checked_sub(left).map(|x| gutter + x as usize).filter(|c| *c < cols) else { continue };
-                let text = match text {
-                    Some("\t") | None => " ".to_owned(),
+                let text = match shows {
+                    Shows::Char("\t") | Shows::End => " ".to_owned(),
                     // (One that is cut off at the left.)
-                    Some(_) if i > 0 && x == left => " ".to_owned(),
-                    Some(_) if i > 0 => String::new(),
-                    Some(t) => visible(t),
+                    _ if i > 0 && x == left => " ".to_owned(),
+                    _ if i > 0 => String::new(),
+                    Shows::Char(t) | Shows::Hint(t) => visible(t),
                 };
                 out[first + row as usize][col] = Cell { text, style };
             }
@@ -349,14 +368,10 @@ pub fn pos_at(view: &ViewFrame, shown: &Shown, row: usize, col: f32) -> Pos {
     // (Below the text it is the end of the last line.)
     let x = if row >= shown.rows.len() { f32::MAX } else { x };
     let room = room(view, shown.columns);
-    let byte = Cells.byte_at(&line.text, of_line, x, room);
     // Right of the text it is the line's end, on its last row.
-    let past = |byte: u32| {
-        let last = Cells.rows(&line.text, room).saturating_sub(1) == of_line;
-        let end = Cells.x_of(&line.text, line.text.len() as u32, room).1;
-        if last && x >= end { line.text.len() as u32 } else { byte }
-    };
-    Pos::new(number, past(byte))
+    let end = places(laid_out(line), room).find(|p| p.byte == line.text.len() && p.row == of_line);
+    let past = end.is_some_and(|p| x >= p.x as f32);
+    Pos::new(number, if past { line.text.len() as u32 } else { Cells.byte_at(laid_out(line), of_line, x, room) })
 }
 
 /// The line whose fold a click on this cell is for.
@@ -369,9 +384,9 @@ pub fn fold_at(shown: &Shown, row: usize, col: usize) -> Option<u32> {
 /// The row and column of the grid that show `pos`, if any do.
 pub fn cell_of(view: &ViewFrame, shown: &Shown, pos: Pos) -> Option<(usize, usize)> {
     let line = view.lines.iter().find(|l| l.number == pos.line)?;
-    let (_, of_line, x) = places(&line.text, room(view, shown.columns)).take_while(|(at, ..)| *at <= pos.byte as usize).last()?;
-    let row = shown.rows.iter().position(|r| *r == (pos.line, of_line))?;
-    let x = x.checked_sub(if view.wrap { 0 } else { view.left }).filter(|x| *x as usize <= shown.columns)?;
+    let place = places(laid_out(line), room(view, shown.columns)).take_while(|p| p.byte <= pos.byte as usize).last()?;
+    let row = shown.rows.iter().position(|r| *r == (pos.line, place.row))?;
+    let x = place.x.checked_sub(if view.wrap { 0 } else { view.left }).filter(|x| *x as usize <= shown.columns)?;
     Some((row, shown.gutter + x as usize))
 }
 
@@ -414,7 +429,7 @@ mod tests {
     use super::*;
 
     fn view(lines: &[&str]) -> ViewFrame {
-        let lines: Vec<StyledLine> = lines.iter().enumerate().map(|(i, l)| StyledLine { number: i as u32, text: (*l).into(), spans: vec![], problem: None, change: None, fold: None }).collect();
+        let lines: Vec<StyledLine> = lines.iter().enumerate().map(|(i, l)| StyledLine { number: i as u32, text: (*l).into(), hints: vec![], spans: vec![], problem: None, change: None, fold: None }).collect();
         ViewFrame {
             view: ViewId(1),
             file: FileId(1),
@@ -468,6 +483,32 @@ mod tests {
         assert_eq!(text, ["     defgh", "      語", ""]);
         assert_eq!(shown.cursor, Some((0, 6)));
         assert_eq!(pos_at(&v, &shown, 0, 6.0), Pos::new(0, 4));
+    }
+
+    #[test]
+    fn hints_are_between_the_characters() {
+        let hint = |byte, text: &str, of_next| ed_proto::Hint { at: Pos::new(0, byte), text: text.into(), of_next };
+        let mut v = view(&["ab(c)", "d"]);
+        v.lines[0].hints = vec![hint(2, ":i", false), hint(3, "x:", true), hint(5, " !", false)];
+        let fill = |v: &ViewFrame, typing: bool| {
+            let mut editor = Editor::new();
+            let shown = fill(&mut editor, &mut Inks::new(), &Theme::own(), v, &Lit { typing, ..Lit::default() }, 7, 15, 3);
+            (editor, shown)
+        };
+        let (editor, shown) = fill(&v, false);
+        assert_eq!(editor.grid_text(7).iter().map(|r| r.trim_end()).collect::<Vec<_>>(), ["     ab:i(x:c)", "      !", "     d"]);
+        let color = |col| editor.hl_attr(editor.grids[&7].cell(0, col).unwrap().hl_id).foreground;
+        assert_eq!([6, 7, 8, 9].map(color), [None, Some(0x71839b), Some(0x71839b), None]);
+        // A click on one is on the character that it is before.
+        for ((row, col), byte) in [((0, 6.0), 1), ((0, 7.5), 2), ((0, 9.0), 2), ((0, 10.0), 3), ((0, 12.0), 3), ((1, 6.0), 5)] {
+            assert_eq!(pos_at(&v, &shown, row, col), Pos::new(0, byte), "{row} {col}");
+        }
+        // What is typed comes before what is said of it, but after the name of an argument.
+        for (byte, normal, typing) in [(2, (0, 9), (0, 7)), (3, (0, 12), (0, 12)), (5, (1, 7), (1, 5)), (1, (0, 6), (0, 6))] {
+            v.cursors[0].pos.byte = byte;
+            assert_eq!([false, true].map(|t| fill(&v, t).1.cursor), [Some(normal), Some(typing)], "{byte}");
+        }
+        assert_eq!(cell_of(&v, &shown, Pos::new(0, 3)), Some((0, 12)));
     }
 
     #[test]

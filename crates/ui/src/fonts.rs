@@ -168,6 +168,25 @@ impl GridFonts {
     }
 }
 
+/// Tells when egui has emptied its atlas of glyphs, which it does when that fills up and when the
+/// text options change (as from a dark theme to a light one). Galleys kept from before then show
+/// parts of other glyphs.
+///
+/// egui drops the galleys that it keeps itself along with the atlas. So a small one, asked for
+/// in every pass, is the same object for as long as the atlas is.
+#[derive(Default)]
+pub struct Atlas(Option<Arc<egui::Galley>>);
+
+impl Atlas {
+    /// Whether it is another than when this was last asked. (Ask in every pass.)
+    pub fn changed(&mut self, ctx: &egui::Context) -> bool {
+        let probe = ctx.fonts_mut(|f| f.layout_no_wrap("x".into(), FontId::monospace(12.0), egui::Color32::PLACEHOLDER));
+        let same = self.0.as_ref().is_some_and(|p| Arc::ptr_eq(p, &probe));
+        self.0 = Some(probe);
+        !same
+    }
+}
+
 /// Faces in the order regular, bold, italic, bold italic.
 #[derive(Clone)]
 struct FaceSet {
@@ -441,6 +460,28 @@ pub fn explorer_base_size(config: Option<f32>, ui: Option<&FontSpec>) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_atlas_made_anew_is_noticed() {
+        let ctx = egui::Context::default();
+        let mut atlas = Atlas::default();
+        let mut pass = |text: &str| {
+            let mut changed = false;
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                // (As full as before when it is asked, or fuller.)
+                ui.label(text);
+                changed = atlas.changed(ui.ctx());
+            });
+            out.textures_delta.clear();
+            changed
+        };
+        ctx.set_theme(egui::Theme::Light);
+        assert!(pass("a"));
+        assert!(!pass("a") && !pass("ab"));
+        ctx.set_theme(egui::Theme::Dark);
+        assert!(pass("abcdefghijklmnopqrstuvwxyz"));
+        assert!(!pass("a"));
+    }
 
     #[test]
     fn parse_guifont_values() {

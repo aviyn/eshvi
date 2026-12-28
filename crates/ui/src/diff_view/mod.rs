@@ -1,7 +1,8 @@
 //! The diff view: the changes of one or many files, drawn by the GUI over
-//! the editor area until it's closed. Read-only: the lines come from git (or
+//! the editor area until it's closed. The lines come from git (or
 //! the disk, or the agents' snapshot) and are diffed here, in Rust, off the
-//! UI thread; the editor isn't asked for anything. Files are sections of one
+//! UI thread; the editor isn't asked for anything. (`typing`: where the app lets it, the new
+//! side can be typed in.) Files are sections of one
 //! scrolling view, each with a header that sticks to the top while you are in
 //! it; a file's diff is computed when it scrolls near, so a change of 200
 //! files opens at once.
@@ -26,6 +27,7 @@ pub mod source;
 mod testing;
 #[cfg(test)]
 mod tests;
+mod typing;
 
 pub use edit::{reverted, Do, Edit};
 pub use find::{field_id as find_id, Find};
@@ -84,6 +86,8 @@ pub enum Action {
     /// Change the files: a change or a file reverted, accepted, staged,
     /// unstaged or discarded. The app does it.
     Edit(Edit),
+    /// The user begins to type in this file. (Where that can't be written, `forget_typing`.)
+    Typing { path: String },
     /// `:` was pressed: the editor's command line.
     Command,
 }
@@ -286,6 +290,11 @@ pub struct DiffView {
     base: Option<String>,
     /// The find field, when open.
     pub find: Option<Find>,
+    /// A file on the new side can be typed in.
+    pub writable: bool,
+    pub typing: Option<typing::Typing>,
+    /// The width the code has on the side that is typed in, as of the last frame.
+    code_w: f32,
 }
 
 /// The scroll, as it is wanted: `scroll`, unless it is past `max` (the end of the files, with the
@@ -350,6 +359,9 @@ impl DiffView {
             ptr: None,
             base: None,
             find: None,
+            writable: false,
+            typing: None,
+            code_w: 400.0,
         };
         match req.files {
             Files::List(files) => view.set_files(files),
@@ -437,7 +449,7 @@ impl DiffView {
             }
             Done::Colors { index, serial, colors } => {
                 // Only for the diff it was made from.
-                let Some(s) = self.sections.get_mut(index).filter(|s| s.serial == serial) else { return };
+                let Some(s) = self.sections.get_mut(index).filter(|s| s.serial == serial) else { return self.typing_colored(index) };
                 s.colors_asked = false;
                 if let (Some(l), Some(colors)) = (s.loaded.as_mut(), colors) {
                     match &mut l.colors {
@@ -445,6 +457,7 @@ impl DiffView {
                         None => l.colors = Some(colors),
                     }
                 }
+                self.typing_colored(index);
                 // (A fold opened while they were made.)
                 self.color_shown(index);
             }
@@ -488,6 +501,7 @@ impl DiffView {
                 self.scroll = top.clamp(0.0, self.max_scroll());
             }
         }
+        self.place_typing();
         let n = self.sections.len();
         if n > 0 {
             self.cursor.section = self.cursor.section.min(n - 1);
@@ -554,6 +568,10 @@ impl DiffView {
     }
 
     fn request(&mut self, i: usize, urgent: bool) {
+        // (What is typed stays, whatever happens to the file.)
+        if self.typing.as_ref().is_some_and(|t| t.section == i) {
+            return;
+        }
         let s = &mut self.sections[i];
         if s.requested || (s.loaded.is_some() && !s.stale) {
             return;
@@ -879,6 +897,7 @@ impl DiffView {
             });
             self.cursor.row = found.or(Some(0));
         }
+        self.place_typing();
         self.reveal(false);
     }
 
@@ -1020,11 +1039,20 @@ impl DiffView {
             Key::Colon if !m.ctrl && !m.mac_cmd && !m.alt => return Some(Action::Command),
             Key::Semicolon if m.shift && !m.ctrl && !m.mac_cmd && !m.alt => return Some(Action::Command),
             Key::R if !m.any() && self.mode == Mode::Agents => return self.act_key(Do::Revert, armed),
+            Key::R if !m.any() && self.mode == Mode::Proposal => return self.act_key(Do::LeaveOut, armed),
+            Key::A if !m.any() && self.mode == Mode::Proposal => return self.act_key(Do::AcceptEdit, armed),
             Key::Minus if !m.any() && matches!(self.mode, Mode::Stage | Mode::Unstage) => {
                 let what = if self.mode == Mode::Stage { Do::Stage } else { Do::Unstage };
                 return self.act_key(what, armed);
             }
             Key::X if m.shift && !m.ctrl && !m.mac_cmd && !m.alt && self.mode == Mode::Stage => return self.act_key(Do::Discard, armed),
+            Key::I if !m.any() => {
+                let begun = self.begin_typing(self.cursor, None);
+                if let Some(t) = &mut self.typing {
+                    t.began = true;
+                }
+                return begun;
+            }
             Key::J | Key::ArrowDown => self.move_by(1, m.shift),
             Key::K | Key::ArrowUp => self.move_by(-1, m.shift),
             Key::D if m.ctrl => self.move_by(page / 2, false),

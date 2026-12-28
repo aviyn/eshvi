@@ -142,7 +142,7 @@ mod tests {
             scopes: vec![],
             within: vec![],
         });
-        Frame { views: views.collect(), dividers, active: ViewId(1), mode: Mode::Normal, zoomed: false, recording: None }
+        Frame { views: views.collect(), dividers, active: ViewId(1), mode: Mode::Normal, zoomed: false, recording: None, inlay_hints: true }
     }
 
     /// One on the left, two above each other on the right.

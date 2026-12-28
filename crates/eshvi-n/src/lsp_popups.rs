@@ -5,7 +5,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use nvim_bridge::gui::{GuiEvent, SyntaxStyle};
-pub use ui::lsp_popups::{style_popup_ui, PopupCtx, PopupLimits};
+pub use ui::lsp_popups::{PopupCtx, PopupLimits};
 
 #[derive(Default)]
 pub struct LspPopups {

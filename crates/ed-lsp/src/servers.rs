@@ -10,14 +10,14 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ed_proto::{Diagnostic, Edit, FileId, Pos, Problems, Progress, Severity, Signatures};
+use ed_proto::{Diagnostic, Edit, FileId, Hint, Pos, Problems, Progress, Running, Severity, Signatures, Symbol};
 use ropey::Rope;
 use serde_json::{json, Value};
 
 use crate::client::{Client, Pending, State};
 use crate::position::{self, moved, Encoding};
 use crate::process::{self, Process, Said};
-use crate::read::{self, Change, Item, Location, Symbol, Texts};
+use crate::read::{self, Action, Change, Item, Location, Texts};
 use crate::{uri, Config};
 
 /// How often a server that ended by itself is started again, and how long after.
@@ -45,6 +45,10 @@ pub enum Question {
     Rename(Pos, String),
     /// How many columns an indentation has, and whether it is spaces.
     Format { columns: u32, spaces: bool },
+    /// What it can do about this part, and about what is wrong in its lines.
+    Actions(Range<Pos>),
+    /// What it has to say between the words of this part.
+    Hints(Range<Pos>),
 }
 
 /// What a request was for.
@@ -61,6 +65,12 @@ pub enum What {
     ProjectSymbols,
     Rename,
     Format,
+    Actions,
+    /// The rest of an action.
+    Action,
+    Hints,
+    /// Something for others.
+    Other,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -77,6 +87,12 @@ pub enum Answer {
     /// The changes to each file.
     Renamed(Vec<(PathBuf, Vec<Change>)>),
     Formatted(Vec<Change>),
+    Actions(Vec<Action>),
+    /// What an action is: these changes to each file, and then this command (`run_command`).
+    Action { changes: Vec<(PathBuf, Vec<Change>)>, command: Option<Value> },
+    Hints(Vec<Hint>),
+    /// To `ask_server`, as it is, or why there is none.
+    Other(Result<Value, String>),
     /// It has none, or won't say, and why if that is known.
     Nothing(Option<String>),
 }
@@ -91,6 +107,28 @@ pub enum News {
     /// They work on something else, or on nothing any more.
     Progress,
     Message { error: bool, text: String },
+    /// It wants this place to be shown.
+    Show(Location),
+    /// It wants these changes to each file, and to hear whether they were made (`changed`).
+    Change { by: Asker, changes: Vec<(PathBuf, Vec<Change>)> },
+    /// Its hints are others now.
+    Hints,
+    /// A notification that isn't known here.
+    Said { server: String, method: String, params: Value },
+}
+
+/// A server that asked something, and which of its questions that is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Asker {
+    server: u64,
+    run: u64,
+    id: Value,
+}
+
+/// Something that is wrong, and how the server said it, which it may want to hear again.
+struct Wrong {
+    is: Diagnostic,
+    said: Value,
 }
 
 /// A file that is open.
@@ -107,12 +145,12 @@ struct Doc {
     /// The servers it is for, in the order of the settings, and the version that each has.
     known: Vec<(u64, u64)>,
     /// What each server says is wrong, moved along to the text as it is now.
-    diagnostics: Vec<(u64, Vec<Diagnostic>)>,
+    diagnostics: Vec<(u64, Vec<Wrong>)>,
 }
 
 impl Doc {
     /// What the server `id` says is wrong now. In the order of the servers, whichever says it first.
-    fn wrong(&mut self, id: u64, all: Vec<Diagnostic>) {
+    fn wrong(&mut self, id: u64, all: Vec<Wrong>) {
         self.diagnostics.retain(|(i, _)| *i != id);
         self.diagnostics.push((id, all));
         self.diagnostics.sort_by_key(|(id, _)| self.known.iter().position(|(i, _)| i == id));
@@ -236,7 +274,7 @@ impl Servers {
         let Some(doc) = self.docs.get(&file) else { return };
         let mut ids = Vec::new();
         for config in self.configs.iter().filter(|c| c.filetypes.contains(&doc.language)) {
-            let root = root(config, &doc.path, doc.folder.as_deref());
+            let Some(root) = root(config, &doc.path, doc.folder.as_deref()) else { continue };
             let there = self.clients.iter().find(|c| c.config == *config && c.root == root).map(|c| c.id);
             ids.push(there.unwrap_or_else(|| {
                 self.last_id += 1;
@@ -342,7 +380,7 @@ impl Servers {
             position::apply(&mut doc.text, edit);
             doc.past.push_back((doc.version, before, edit.clone()));
             doc.version += 1;
-            for d in doc.diagnostics.iter_mut().flat_map(|(_, all)| all) {
+            for Wrong { is: d, .. } in doc.diagnostics.iter_mut().flat_map(|(_, all)| all) {
                 d.start = moved(d.start, edit, false);
                 d.end = moved(d.end, edit, true).max(d.start);
             }
@@ -415,6 +453,8 @@ impl Servers {
             Question::ProjectSymbols(_) => ("workspaceSymbolProvider", "workspace/symbol", What::ProjectSymbols),
             Question::Rename(..) => ("renameProvider", "textDocument/rename", What::Rename),
             Question::Format { .. } => ("documentFormattingProvider", "textDocument/formatting", What::Format),
+            Question::Actions(_) => ("codeActionProvider", "textDocument/codeAction", What::Actions),
+            Question::Hints(_) => ("inlayHintProvider", "textDocument/inlayHint", What::Hints),
         };
         let mut able = self.of(file).into_iter().filter(|at| self.clients[*at].has(needs)).collect::<Vec<_>>();
         if able.is_empty() {
@@ -431,7 +471,7 @@ impl Servers {
         for at in &able {
             let client = &mut self.clients[*at];
             // Only the last of these is of interest.
-            if matches!(what, What::Complete(_) | What::Signature | What::Symbols | What::ProjectSymbols) {
+            if matches!(what, What::Complete(_) | What::Signature | What::Symbols | What::ProjectSymbols | What::Actions | What::Hints) {
                 let same = |w: What| std::mem::discriminant(&w) == std::mem::discriminant(&what);
                 let old: Vec<i64> = client.pending.iter().filter(|(_, p)| same(p.what) && p.file == Some(file)).map(|(id, _)| *id).collect();
                 for id in old {
@@ -460,6 +500,19 @@ impl Servers {
                 Question::ProjectSymbols(query) => params = json!({ "query": query }),
                 Question::Rename(at, name) => (params["position"], params["newName"]) = (place(*at), name.as_str().into()),
                 Question::Format { columns, spaces } => params["options"] = json!({ "tabSize": columns, "insertSpaces": spaces }),
+                Question::Hints(part) => params["range"] = json!({ "start": place(part.start), "end": place(part.end) }),
+                Question::Actions(part) => {
+                    let wrong = doc.diagnostics.iter().filter(|(id, _)| *id == client.id).flat_map(|(_, all)| all);
+                    let wrong = wrong.filter(|w| w.is.start.line <= part.end.line && w.is.end.line >= part.start.line);
+                    // (Where it is now: that can be elsewhere than where it was said to be.)
+                    let as_said = |w: &Wrong| {
+                        let mut said = w.said.clone();
+                        said["range"] = json!({ "start": place(w.is.start), "end": place(w.is.end) });
+                        said
+                    };
+                    params["range"] = json!({ "start": place(part.start), "end": place(part.end) });
+                    params["context"] = json!({ "diagnostics": wrong.map(as_said).collect::<Vec<_>>(), "triggerKind": 1 });
+                }
             }
             client.request(method, params, Pending { what, ask, file: Some(file), version: doc.version, text: doc.text.clone() });
         }
@@ -482,6 +535,82 @@ impl Servers {
         client.request("completionItem/resolve", item.raw.clone(), Pending { what: What::Resolve(at), ask, file: Some(file), version: doc.version, text: doc.text.clone() });
         self.asked.push(Asked { id: ask, left: 1, until: None });
         Some(ask)
+    }
+
+    /// Ask what an action for `file` is (`Answer::Action`), whose server may say that only now.
+    /// The text is to be the one that the action was for.
+    pub fn choose(&mut self, file: FileId, action: &Action) -> Result<u64, String> {
+        self.flush();
+        let doc = self.docs.get(&file).ok_or("The file was closed")?;
+        let pending = |ask| Pending { what: What::Action, ask, file: Some(file), version: doc.version, text: doc.text.clone() };
+        let at = self.clients.iter().position(|c| (c.id, c.run) == (action.server, action.run) && c.is_running()).ok_or("The language server was started again meanwhile")?;
+        self.last_id += 1;
+        let ask = self.last_id;
+        let pending = pending(ask);
+        self.asked.push(Asked { id: ask, left: 1, until: None });
+        let client = &mut self.clients[at];
+        // (With a command and nothing to go on, that is all there is of it.)
+        let more = action.raw["command"].is_null() || !action.raw["data"].is_null();
+        if client.can["codeActionProvider"]["resolveProvider"] == true && action.raw["edit"].is_null() && more {
+            client.request("codeAction/resolve", action.raw.clone(), pending);
+        } else {
+            self.answer(at, pending, &json!({ "result": action.raw }));
+            (self.wake)();
+        }
+        Ok(ask)
+    }
+
+    /// Have the server of an action run the command that is the rest of it.
+    pub fn run_command(&mut self, action: &Action, command: &Value) -> Result<u64, String> {
+        self.flush();
+        let client = self.clients.iter_mut().find(|c| (c.id, c.run) == (action.server, action.run) && c.is_running()).ok_or("The language server was started again meanwhile")?;
+        self.last_id += 1;
+        let ask = self.last_id;
+        let mut params = json!({ "command": command["command"] });
+        if command["arguments"].is_array() {
+            params["arguments"] = command["arguments"].clone();
+        }
+        client.request("workspace/executeCommand", params, Pending { what: What::Other, ask, file: None, version: 0, text: Rope::new() });
+        self.asked.push(Asked { id: ask, left: 1, until: None });
+        Ok(ask)
+    }
+
+    /// Whether the changes that a server wanted (`News::Change`) were made, or why not.
+    pub fn changed(&mut self, by: &Asker, made: Result<(), String>) {
+        // (It hears of the changes first.)
+        self.flush();
+        if let Some(client) = self.clients.iter().find(|c| (c.id, c.run) == (by.server, by.run)) {
+            client.send(json!({ "jsonrpc": "2.0", "id": by.id, "result": applied(made) }));
+        }
+    }
+
+    /// Ask the server that calls itself `name` for something that isn't known here: the one for
+    /// `file`, or else any. With `at` that file and place are in what it is asked.
+    pub fn ask_server(&mut self, name: &str, method: &str, mut params: Value, file: FileId, at: Option<Pos>) -> Result<u64, String> {
+        self.flush();
+        let is = |c: &Client| c.is_running() && c.name == name;
+        let of = self.of(file).into_iter().find(|i| is(&self.clients[*i]));
+        let index = of.or_else(|| self.clients.iter().position(is)).ok_or_else(|| format!("{name} isn't running"))?;
+        let (client, doc) = (&mut self.clients[index], self.docs.get(&file));
+        if let Some(at) = at {
+            let doc = doc.ok_or("This file has no name yet")?;
+            let to = if params["arguments"][0].is_object() { &mut params["arguments"][0] } else { &mut params };
+            to["textDocument"] = json!({ "uri": doc.uri });
+            to["position"] = position::to_server(&doc.text, at, client.encoding);
+        }
+        self.last_id += 1;
+        let ask = self.last_id;
+        let (version, text) = doc.map(|d| (d.version, d.text.clone())).unwrap_or_default();
+        client.request(method, params, Pending { what: What::Other, ask, file: None, version, text });
+        self.asked.push(Asked { id: ask, left: 1, until: None });
+        Ok(ask)
+    }
+
+    /// Those that run.
+    pub fn running(&self) -> Vec<Running> {
+        let texts = |v: &Value| v.as_array().into_iter().flatten().filter_map(|t| t.as_str().map(str::to_owned)).collect();
+        let one = |c: &Client| Running { name: c.name.clone(), root: c.root.clone(), commands: texts(&c.can["executeCommandProvider"]["commands"]), utf8: c.encoding == Encoding::Utf8 };
+        self.clients.iter().filter(|c| c.is_running()).map(one).collect()
     }
 
     /// The servers for `file`, by their place in the list.
@@ -507,7 +636,8 @@ impl Servers {
         self.of(file).into_iter().map(|at| &self.clients[at]).filter(|c| c.has(provider)).map(|c| (c.id, c.run)).collect()
     }
 
-    fn why_not(&self, file: FileId) -> String {
+    /// Why no server for `file` answers.
+    pub fn why_not(&self, file: FileId) -> String {
         let clients: Vec<&Client> = self.of(file).into_iter().map(|at| &self.clients[at]).collect();
         let Some(first) = clients.first() else {
             return match self.docs.get(&file) {
@@ -613,7 +743,33 @@ impl Servers {
                         Some(items.map(|i| client.setting(i["section"].as_str())).collect())
                     }
                     "workspace/workspaceFolders" => Some(json!([{ "uri": uri::of(&client.root), "name": client.root.file_name().unwrap_or_default().to_string_lossy() }])),
-                    "workspace/applyEdit" => Some(json!({ "applied": false, "failureReason": "Eshvi doesn't do that yet" })),
+                    "workspace/applyEdit" => {
+                        let docs = &self.docs;
+                        let open = |path: &Path| docs.values().find(|d| d.path == *path).map(|d| d.text.clone());
+                        let old = |path: &Path, version: u64| docs.values().any(|d| d.path == *path && d.version > version);
+                        match read::workspace_edit(&params["edit"], client.encoding, &mut Texts { open: &open, read: HashMap::new() }, &old) {
+                            Ok(changes) => {
+                                let by = Asker { server: client.id, run: client.run, id: id.clone() };
+                                return self.news.push(News::Change { by, changes });
+                            }
+                            Err(why) => {
+                                self.news.push(News::Message { error: true, text: format!("{}: {why}", client.config.name) });
+                                Some(applied(Err(why)))
+                            }
+                        }
+                    }
+                    "workspace/inlayHint/refresh" => {
+                        self.news.push(News::Hints);
+                        Some(Value::Null)
+                    }
+                    "window/showDocument" => {
+                        let open = |path: &Path| self.docs.values().find(|d| d.path == *path).map(|d| d.text.clone());
+                        let place = json!({ "uri": params["uri"], "range": params["selection"] });
+                        let found = read::locations(&place, client.encoding, &mut Texts { open: &open, read: HashMap::new() }).pop();
+                        let success = found.is_some();
+                        self.news.extend(found.map(News::Show));
+                        Some(json!({ "success": success }))
+                    }
                     "client/registerCapability" | "client/unregisterCapability" | "window/workDoneProgress/create" | "window/showMessageRequest" => Some(Value::Null),
                     _ if method.starts_with("workspace/") && method.ends_with("/refresh") => Some(Value::Null),
                     _ => None,
@@ -638,6 +794,10 @@ impl Servers {
             Some("window/logMessage") => {
                 let name = self.clients[at].config.name.clone();
                 self.log(&name, params["message"].as_str().unwrap_or_default());
+            }
+            // (Those with `$/` can be left out.)
+            Some(method) if !method.starts_with("$/") => {
+                self.news.push(News::Said { server: self.clients[at].name.clone(), method: method.to_owned(), params: params.clone() });
             }
             Some(_) => {}
             None => {
@@ -672,6 +832,9 @@ impl Servers {
                 self.clients[at].state = State::Off(why.clone());
                 self.news.push(News::Message { error: true, text: format!("{name} isn't running: {why}") });
             }
+            if what == What::Other {
+                return self.answered(ask, Answer::Other(Err(why)), false);
+            }
             // (The text changed meanwhile, or it was told not to bother.)
             let quiet = matches!(error["code"].as_i64(), Some(-32802..=-32800));
             return self.answered(ask, Answer::Nothing((!quiet).then(|| format!("{name}: {why}"))), false);
@@ -689,6 +852,8 @@ impl Servers {
         let docs = &self.docs;
         let open = |path: &Path| docs.values().find(|d| d.path == *path).map(|d| d.text.clone());
         let texts = RefCell::new(Texts { open: &open, read: HashMap::new() });
+        let old = |path: &Path, version: u64| docs.values().any(|d| d.path == *path && d.version > version);
+        let edits = |edit: &Value| read::workspace_edit(edit, encoding, &mut texts.borrow_mut(), &old);
         let answer = match what {
             What::Start => return self.started(at, result),
             What::Stop => return,
@@ -715,11 +880,23 @@ impl Servers {
                 Answer::Symbols(symbols)
             }
             What::ProjectSymbols => Answer::ProjectSymbols(read::project_symbols(result, encoding, &mut texts.borrow_mut())),
-            What::Rename => match read::workspace_edit(result, encoding, &mut texts.borrow_mut()) {
+            What::Rename => match edits(result) {
                 Ok(changes) => Answer::Renamed(changes),
                 Err(why) => Answer::Nothing(Some(why)),
             },
             What::Format => Answer::Formatted(read::changes(result, &text, encoding)),
+            What::Actions => Answer::Actions(read::actions(result, id, self.clients[at].run)),
+            What::Action => match edits(&result["edit"]) {
+                Ok(changes) => Answer::Action { changes, command: read::command(result).cloned() },
+                Err(why) => Answer::Nothing(Some(why)),
+            },
+            What::Hints => {
+                let mut hints = read::hints(result, &text, encoding);
+                // (What is typed at its place goes on the other side of what it is about.)
+                hints.iter_mut().for_each(|h| h.at = doc.map_or(h.at, |d| d.now(version, h.at, !h.of_next)));
+                Answer::Hints(hints)
+            }
+            What::Other => Answer::Other(Ok(result.clone())),
         };
         self.answered(ask, answer, stale);
     }
@@ -730,6 +907,7 @@ impl Servers {
         client.can = result["capabilities"].clone();
         client.encoding = if client.can["positionEncoding"] == "utf-8" { Encoding::Utf8 } else { Encoding::Utf16 };
         client.state = State::Running;
+        client.name = result["serverInfo"]["name"].as_str().unwrap_or(&client.config.name).to_owned();
         client.notify("initialized", json!({}));
         if let Some(settings) = &client.config.settings {
             client.notify("workspace/didChangeConfiguration", json!({ "settings": settings }));
@@ -761,7 +939,7 @@ impl Servers {
             let of = |v: &Value| {
                 let mut d = read::diagnostic(v, &text, encoding)?;
                 Range { start: d.start, end: d.end } = doc.range_now(version, d.start..d.end);
-                Some(d)
+                Some(Wrong { is: d, said: v.clone() })
             };
             let all = said.iter().filter_map(of).collect();
             doc.wrong(id, all);
@@ -778,7 +956,7 @@ impl Servers {
     fn take_up(&mut self, at: usize, file: FileId) {
         let (client, doc) = (&self.clients[at], self.docs.get_mut(&file).expect("it is open"));
         if let Some(said) = client.said.get(&doc.path) {
-            let all = said.iter().filter_map(|d| read::diagnostic(d, &doc.text, client.encoding)).collect();
+            let all = said.iter().filter_map(|d| Some(Wrong { is: read::diagnostic(d, &doc.text, client.encoding)?, said: d.clone() })).collect();
             doc.wrong(client.id, all);
             self.news.push(News::Diagnostics);
         }
@@ -788,7 +966,7 @@ impl Servers {
 
     /// What is wrong with `file`, in the order of the text.
     pub fn diagnostics(&self, file: FileId) -> Vec<Diagnostic> {
-        let mut all: Vec<Diagnostic> = self.docs.get(&file).into_iter().flat_map(|d| d.diagnostics.iter().flat_map(|(_, all)| all.iter().cloned())).collect();
+        let mut all: Vec<Diagnostic> = self.docs.get(&file).into_iter().flat_map(|d| d.diagnostics.iter().flat_map(|(_, all)| all.iter().map(|w| w.is.clone()))).collect();
         all.sort_by_key(|d| (d.start, d.severity));
         all.dedup();
         all
@@ -797,7 +975,7 @@ impl Servers {
     /// The same, of what is on these lines.
     pub fn diagnostics_on(&self, file: FileId, lines: Range<u32>) -> Vec<Diagnostic> {
         let on = |d: &&Diagnostic| d.start.line < lines.end && d.end.line >= lines.start;
-        let mut all: Vec<Diagnostic> = self.docs.get(&file).into_iter().flat_map(|d| d.diagnostics.iter().flat_map(|(_, all)| all.iter().filter(on).cloned())).collect();
+        let mut all: Vec<Diagnostic> = self.docs.get(&file).into_iter().flat_map(|d| d.diagnostics.iter().flat_map(|(_, all)| all.iter().map(|w| &w.is).filter(on).cloned())).collect();
         all.sort_by_key(|d| (d.start, d.severity));
         all.dedup();
         all
@@ -897,6 +1075,14 @@ fn say_goodbye(mut clients: Vec<Client>) {
     }
 }
 
+/// The answer to `workspace/applyEdit`.
+fn applied(made: Result<(), String>) -> Value {
+    match made {
+        Ok(()) => json!({ "applied": true }),
+        Err(why) => json!({ "applied": false, "failureReason": why }),
+    }
+}
+
 fn trigger(typed: Option<char>) -> Value {
     match typed {
         Some(c) => json!({ "triggerKind": 2, "triggerCharacter": c }),
@@ -928,9 +1114,10 @@ fn language_id(language: &str) -> &str {
 }
 
 /// A file's project: the nearest folder above it with the first of the markers that one has.
-/// Without any it is the window's folder, or the one the file is in.
-fn root(config: &Config, path: &Path, folder: Option<&Path>) -> PathBuf {
+/// Without any it is the window's folder, or the one the file is in, or none if it needs one.
+fn root(config: &Config, path: &Path, folder: Option<&Path>) -> Option<PathBuf> {
     let own = path.parent().unwrap_or(path);
     let marked = config.root_markers.iter().find_map(|m| own.ancestors().find(|dir| dir.join(m).exists()));
-    marked.or(folder).unwrap_or(own).to_owned()
+    let other = (!config.needs_root).then(|| folder.unwrap_or(own));
+    marked.or(other).map(Path::to_owned)
 }

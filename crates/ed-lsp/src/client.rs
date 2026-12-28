@@ -53,6 +53,8 @@ pub struct Client {
     /// How often it ended by itself.
     pub crashes: u32,
     pub can: Value,
+    /// What it calls itself, or else its name in the settings.
+    pub name: String,
     pub encoding: Encoding,
     last_id: i64,
     pub pending: HashMap<i64, Pending>,
@@ -65,6 +67,7 @@ impl Client {
     pub fn new(id: u64, config: Arc<Config>, root: PathBuf) -> Client {
         Client {
             id,
+            name: config.name.clone(),
             config,
             root,
             process: None,
@@ -173,12 +176,14 @@ fn able() -> Value {
     let up_to = |n: u32| (1..=n).collect::<Vec<_>>();
     json!({
         "general": { "positionEncodings": ["utf-8", "utf-16"] },
-        "window": { "workDoneProgress": true },
+        "window": { "workDoneProgress": true, "showDocument": { "support": true } },
         "workspace": {
             "configuration": true,
             "workspaceFolders": true,
             "didChangeConfiguration": {},
             "workspaceEdit": { "documentChanges": true },
+            "applyEdit": true,
+            "inlayHint": { "refreshSupport": true },
             "symbol": { "symbolKind": { "valueSet": up_to(26) } },
         },
         "textDocument": {
@@ -210,6 +215,13 @@ fn able() -> Value {
             "documentSymbol": { "hierarchicalDocumentSymbolSupport": true, "symbolKind": { "valueSet": up_to(26) } },
             "formatting": {},
             "rename": {},
+            "codeAction": {
+                "codeActionLiteralSupport": { "codeActionKind": { "valueSet": ["", "quickfix", "refactor", "refactor.extract", "refactor.inline", "refactor.rewrite", "source", "source.organizeImports"] } },
+                "isPreferredSupport": true,
+                "dataSupport": true,
+                "resolveSupport": { "properties": ["edit", "command"] },
+            },
+            "inlayHint": {},
         },
     })
 }

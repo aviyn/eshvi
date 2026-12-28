@@ -9,6 +9,7 @@ mod disk;
 mod engine;
 mod files;
 mod frame;
+mod headings;
 mod keymaps;
 mod recovery;
 mod scripts;
@@ -22,7 +23,7 @@ use ed_proto::{Command, Event, Layout};
 use ed_syntax::Languages;
 
 pub use clipboard::System;
-pub use ed_core::{places, Cells, Clipboard, Private};
+pub use ed_core::{places, Cells, Clipboard, Place, Private, Shows};
 pub use ed_lsp::program;
 
 /// What an engine starts with.

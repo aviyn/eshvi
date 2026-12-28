@@ -6,6 +6,10 @@
 //! that word back, but on some it does something else (`hover`). A name is defined where `def`
 //! is before it.
 //!
+//! It can put any `wrong` right (a quick fix), and in what is selected swap the first two words
+//! (which it says how only when asked), add a line to all `.fake` files by a command, or
+//! fail. After each `let name` it has the hint `: fake`, and before what is in brackets `it:`.
+//!
 //! In the environment: `FAKE_NAME` is before what it says; `FAKE_CANNOT` lists what it can't do;
 //! `FAKE_FULL` makes it want whole texts, `FAKE_UTF16` count in UTF-16; `FAKE_SLOW` is how many
 //! milliseconds each answer takes; `FAKE_DEAF` never answers.
@@ -129,9 +133,12 @@ impl Server {
             return self.notified(method, params);
         }
         if method.is_empty() || (set("FAKE_DEAF").is_some() && method != "initialize") {
-            // (An answer to a question of its own: the settings.)
+            // (An answer to a question of its own: the settings, or whether a change was made.)
             if message["id"] == "settings" {
                 self.settings = message["result"][0].clone();
+            }
+            if message["id"] == "stamp" {
+                self.heard.push(message["result"].to_string());
             }
             return;
         }
@@ -212,14 +219,34 @@ impl Server {
                     "hoverProvider": true, "definitionProvider": true, "referencesProvider": true, "implementationProvider": {},
                     "documentSymbolProvider": true, "workspaceSymbolProvider": true, "renameProvider": true, "documentFormattingProvider": true,
                     "completionProvider": { "triggerCharacters": ["."], "resolveProvider": true },
+                    "codeActionProvider": { "resolveProvider": true }, "inlayHintProvider": true,
                     "signatureHelpProvider": { "triggerCharacters": ["(", ","] },
                 });
                 for cannot in set("FAKE_CANNOT").unwrap_or_default().split(',') {
                     can[cannot] = false.into();
                 }
-                json!({ "capabilities": can })
+                can["executeCommandProvider"] = json!({ "commands": ["echo", "show", "fail", "stamp"] });
+                json!({ "capabilities": can, "serverInfo": { "name": "fake one" } })
             }
             "shutdown" => Value::Null,
+            // `echo` says what it was given, `show` wants the second line of that file to be shown.
+            "workspace/executeCommand" => match params["command"].as_str().unwrap() {
+                "echo" => params["arguments"].clone(),
+                "show" => {
+                    let place = json!({ "line": 1, "character": 2 });
+                    send(json!({ "jsonrpc": "2.0", "id": "show", "method": "window/showDocument", "params": { "uri": params["arguments"][0], "selection": { "start": place, "end": place } } }));
+                    notify("fake/shown", json!({ "what": params["arguments"][0] }));
+                    Value::Null
+                }
+                // A line before the first of each file. What it hears of that it says too.
+                "stamp" => {
+                    let start = json!({ "line": 0, "character": 0 });
+                    let edits: serde_json::Map<_, _> = self.files().into_keys().map(|uri| (uri, json!([{ "range": { "start": start, "end": start }, "newText": "stamp\n" }]))).collect();
+                    send(json!({ "jsonrpc": "2.0", "id": "stamp", "method": "workspace/applyEdit", "params": { "edit": { "changes": edits } } }));
+                    Value::Null
+                }
+                command => return Err((-32602, format!("no command {command}"))),
+            },
             "textDocument/hover" => self.hover(&uri, params),
             "textDocument/definition" => self.places(&format!("def {}", self.word(params)), 4),
             "textDocument/implementation" => self.places(&format!("impl {}", self.word(params)), 5),
@@ -287,6 +314,43 @@ impl Server {
                     }
                 }
                 json!({ "changes": changes })
+            }
+            "textDocument/codeAction" => {
+                let text = &self.texts[&uri];
+                let mut all = Vec::new();
+                for d in params["context"]["diagnostics"].as_array().unwrap().iter().filter(|d| d["code"] == "wrong") {
+                    all.push(json!({ "title": "Put it right", "kind": "quickfix", "isPreferred": true, "diagnostics": [d], "edit": { "changes": { uri.clone(): [{ "range": d["range"], "newText": "right" }] } } }));
+                }
+                let (from, to) = (self.at(text, &params["range"]["start"]), self.at(text, &params["range"]["end"]));
+                if text[from..to].contains(' ') {
+                    all.insert(0, json!({ "title": "Swap", "kind": "refactor.rewrite", "data": { "uri": uri, "range": params["range"], "words": text[from..to] } }));
+                }
+                if !text.contains("still") {
+                    all.push(json!({ "title": "Stamp all files", "command": "stamp" }));
+                    all.push(json!({ "title": "Fail", "kind": "source", "command": { "title": "Fail", "command": "fail" } }));
+                }
+                all.into()
+            }
+            "codeAction/resolve" => {
+                let mut action = params.clone();
+                let (one, two) = action["data"]["words"].as_str().and_then(|w| w.split_once(' ')).ok_or((-32602, "nothing to swap".to_owned()))?;
+                let edit = json!({ "range": action["data"]["range"], "newText": format!("{two} {one}") });
+                action["edit"] = json!({ "documentChanges": [{ "textDocument": { "uri": action["data"]["uri"], "version": null }, "edits": [edit] }] });
+                action
+            }
+            "textDocument/inlayHint" => {
+                let text = &self.texts[&uri];
+                let lines = params["range"]["start"]["line"].as_u64().unwrap() as usize..=params["range"]["end"]["line"].as_u64().unwrap() as usize;
+                let mut all = Vec::new();
+                for (line, at) in all_of(text, "let").into_iter().filter(|(line, _)| lines.contains(line)) {
+                    let rest = &text.split('\n').nth(line).unwrap()[at + 4..];
+                    let end = at + 4 + rest.find(|c| !is_word(c)).unwrap_or(rest.len());
+                    all.push(json!({ "position": self.range(text, (line, end), 0)["start"], "label": format!("{}: fake", self.name), "kind": 1 }));
+                    if let Some(open) = rest.find('(') {
+                        all.push(json!({ "position": self.range(text, (line, at + 4 + open + 1), 0)["start"], "label": [{ "value": "it" }, { "value": ":" }], "kind": 2, "paddingRight": true }));
+                    }
+                }
+                all.into()
             }
             "textDocument/formatting" => {
                 let text = &self.texts[&uri];

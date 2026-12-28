@@ -85,6 +85,8 @@ pub struct Diff {
     pub new_eol: bool,
     pub old_cr: Vec<bool>,
     pub new_cr: Vec<bool>,
+    /// Lines of the new side that show even where they are the same (one types there).
+    pub keep: Range<usize>,
 }
 
 /// Which way a line changed.
@@ -173,7 +175,25 @@ pub type Shown = (Vec<Range<usize>>, Vec<Range<usize>>);
 
 impl Diff {
     pub fn new(old: &str, new: &str) -> Diff {
-        let (a, b) = (lines_of(old), lines_of(new));
+        let mut d = Diff::of(lines_of(old), lines_of(new));
+        d.old_eol = old.is_empty() || old.ends_with('\n');
+        d.new_eol = new.is_empty() || new.ends_with('\n');
+        d.old_cr = carriage_returns(old);
+        d.new_cr = carriage_returns(new);
+        d
+    }
+
+    /// The same old side against another new one.
+    pub fn with_new(&self, new: Vec<String>) -> Diff {
+        let cr = self.new_cr.first().copied().unwrap_or(false);
+        let mut d = Diff::of(self.old.clone(), new);
+        (d.old_eol, d.new_eol, d.old_cr) = (self.old_eol, self.new_eol, self.old_cr.clone());
+        d.new_cr = vec![cr; d.new.len()];
+        d
+    }
+
+    /// The diff of two sides whose lines all end alike.
+    fn of(a: Vec<String>, b: Vec<String>) -> Diff {
         let deadline = Instant::now() + DEADLINE;
         let raw = capture_diff_slices_deadline(Algorithm::Myers, &a, &b, Some(deadline));
         let mut ops = Vec::new();
@@ -199,19 +219,8 @@ impl Diff {
                 new_words[j] = nw;
             }
         }
-        Diff {
-            old: a,
-            new: b,
-            ops,
-            old_words,
-            new_words,
-            added,
-            removed,
-            old_eol: old.is_empty() || old.ends_with('\n'),
-            new_eol: new.is_empty() || new.ends_with('\n'),
-            old_cr: carriage_returns(old),
-            new_cr: carriage_returns(new),
-        }
+        let (old_cr, new_cr) = (vec![false; a.len()], vec![false; b.len()]);
+        Diff { old: a, new: b, ops, old_words, new_words, added, removed, old_eol: true, new_eol: true, old_cr, new_cr, keep: 0..0 }
     }
 
     /// The op of the change (not an equal run) that holds old line `old` or
@@ -297,9 +306,9 @@ impl Diff {
         Some(out)
     }
 
-    /// Nothing differs.
+    /// Nothing differs, so there is nothing to show.
     pub fn is_identical(&self) -> bool {
-        self.added == 0 && self.removed == 0
+        self.added == 0 && self.removed == 0 && self.keep.is_empty()
     }
 
     /// The equal runs' pieces for `context` lines of context: which of each
@@ -312,18 +321,29 @@ impl Diff {
                 &Op::Equal { old, new, len } => {
                     let head = if i > 0 { context } else { 0 };
                     let tail = if i + 1 < self.ops.len() { context } else { 0 };
-                    let hidden = len.saturating_sub(head + tail);
-                    // (A fold of one line is a row for a row: show the line.)
-                    if hidden < 2 || expanded.contains(&i) {
+                    if head + tail >= len || expanded.contains(&i) {
                         out.push(Piece::Equal { old, new, len });
-                    } else {
-                        if head > 0 {
-                            out.push(Piece::Equal { old, new, len: head });
+                        continue;
+                    }
+                    // What shows of it: next to the changes, and what is to stay.
+                    let kept = self.keep.start.clamp(new, new + len) - new..self.keep.end.clamp(new, new + len) - new;
+                    let mut shown = vec![0..head];
+                    for r in [Some(kept).filter(|r| !r.is_empty()), Some(len - tail..len)].into_iter().flatten() {
+                        match shown.last_mut() {
+                            // (A fold of one line is a row for a row: show the line.)
+                            Some(last) if r.start < last.end + 2 => last.end = last.end.max(r.end),
+                            _ => shown.push(r),
                         }
-                        out.push(Piece::Fold { op: i, hidden });
-                        if tail > 0 {
-                            out.push(Piece::Equal { old: old + len - tail, new: new + len - tail, len: tail });
+                    }
+                    let mut at = 0;
+                    for r in shown {
+                        if r.start > at {
+                            out.push(Piece::Fold { op: i, hidden: r.start - at });
                         }
+                        if !r.is_empty() {
+                            out.push(Piece::Equal { old: old + r.start, new: new + r.start, len: r.len() });
+                        }
+                        at = r.end;
                     }
                 }
             }

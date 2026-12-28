@@ -12,7 +12,7 @@ fn fake_server() {
 }
 
 /// An `init.lua` with the fake server, for the files that end with `.fake`.
-fn init(env: &[(&str, &str)]) -> String {
+pub(super) fn init(env: &[(&str, &str)]) -> String {
     let quoted = |s: &str| serde_json::to_string(s).unwrap();
     let cmd: Vec<String> = fake::command().iter().map(|c| quoted(c)).collect();
     let env: Vec<String> = fake::env(env).iter().map(|(k, v)| format!("{k} = {}", quoted(v))).collect();
@@ -39,7 +39,7 @@ fn changes_and_problems_are_told_apart() {
         let mut git = std::process::Command::new("git");
         assert!(git.arg("-C").arg(home.0.join("work")).args(["-c", "user.name=t", "-c", "user.email=t@example.com"]).args(args).output().unwrap().status.success(), "{args:?}");
     };
-    git(&["init", "-q"]);
+    git(&["init", "-q", "-b", "main"]);
     git(&["add", "a.fake"]);
     git(&["commit", "-qm", "first"]);
     let long = "a line that is so long that it goes on in the next row, and in one more after that, ".repeat(2);
@@ -183,4 +183,30 @@ fn places_are_chosen_from_a_list() {
     // (Enter waits for the answer.)
     w.key(Key::Enter, Modifiers::NONE);
     w.until("it is gone to", |w| w.active().unwrap().cursors[0].pos == Pos::new(2, 4));
+}
+
+#[test]
+fn hints_and_what_can_be_done_about_a_problem() {
+    let home = home("def one\nlet wrong = one(1, 2)\nlet two\n");
+    let mut w = open(&home);
+    let hinted = |w: &Window| w.active().unwrap().lines.iter().map(|l| l.hints.len()).collect::<Vec<_>>();
+    w.until("the hints are there", |w| hinted(w) == [0, 2, 1] && w.decos.totals().errors == 1);
+    quiet(&mut w);
+    w.h.snapshot("hints");
+    // From the menu, as it says.
+    let on = |w: &Win| w.w().item_state(&w.h.ctx, Act::InlayHints).checked;
+    assert_eq!(on(&w), Some(true));
+    w.act(Act::InlayHints);
+    w.until("they are gone", |w| hinted(w) == [0, 0, 0]);
+    assert_eq!(on(&w), Some(false));
+    w.typed("j");
+    w.key(Key::Period, Modifiers { mac_cmd: true, command: true, ..Modifiers::NONE });
+    w.until("the list is there", |w| w.picker.is_open());
+    w.settle();
+    quiet(&mut w);
+    w.h.snapshot("code_actions");
+    w.typed("put");
+    w.key(Key::Enter, Modifiers::NONE);
+    w.until("it is right", |w| w.active().unwrap().lines[1].text.as_ref() == "let right = one(1, 2)");
+    assert!(!w.w().picker.is_open());
 }

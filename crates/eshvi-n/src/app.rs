@@ -264,7 +264,7 @@ pub struct VimApp {
     /// That menu, shown by the GUI (Neovim's own grid isn't drawn).
     popup_open: Option<actions::OpenPopup>,
     /// Markdown previews (`:EshviPreview`), drawn over their windows.
-    preview: crate::preview::Previews,
+    preview: preview::Previews,
     /// A press the GUI took (opening or closing that menu): its release
     /// isn't Neovim's.
     swallow_release: Option<egui::PointerButton>,
@@ -428,7 +428,7 @@ impl VimApp {
     pub fn new(cc: &eframe::CreationContext<'_>, opts: Options, seat: crate::open_windows::Seat) -> Self {
         let ctx = cc.egui_ctx.clone();
         let config = opts.config;
-        crate::web_images::set_enabled(config.preview.web_images);
+        preview::web_images::set_enabled(config.preview.web_images);
         crate::popup::set_settings(crate::popup::ThemeSettings {
             colors: config.colors.resolve(),
             corner_radius: config.popup.corner_radius,
@@ -1290,8 +1290,7 @@ impl eframe::App for VimApp {
         let bg = self.editor.default_colors.bg;
         if self.theme_bg != Some(bg) {
             self.theme_bg = Some(bg);
-            let luma = 0.299 * ((bg >> 16) & 0xff) as f32 + 0.587 * ((bg >> 8) & 0xff) as f32 + 0.114 * (bg & 0xff) as f32;
-            ctx.set_theme(if luma < 128.0 { egui::Theme::Dark } else { egui::Theme::Light });
+            ctx.set_theme(style::egui_theme(bg));
         }
         self.title = self.editor.title.clone();
         let title = self.display_title();

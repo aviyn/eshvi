@@ -1,34 +1,58 @@
-//! Claude Code's IDE connection, served by eshvi-n the way the VS Code
+//! Claude Code's IDE connection, served by the editor the way the VS Code
 //! extension serves it: a WebSocket (subprotocol `mcp`) on 127.0.0.1 that
 //! Claude Code finds through a lock file, `~/.claude/ide/<port>.lock`
 //! (`$CLAUDE_CONFIG_DIR/ide` if set), and connects to with the lock's
 //! token in `X-Claude-Code-Ide-Authorization`. Agents started from the
 //! agent panel get `CLAUDE_CODE_SSE_PORT` and connect at once; others pick
-//! "Eshvi-n" with `/ide`.
+//! the editor with `/ide`.
 //!
-//! Over it, JSON-RPC (MCP): eshvi-n tells Claude the current file and
+//! Over it, JSON-RPC (MCP): the editor tells Claude the current file and
 //! selection (`selection_changed`) and sends files or lines as context
-//! (`at_mentioned`); Claude calls eshvi-n's tools (diagnostics, open editors,
+//! (`at_mentioned`); Claude calls the editor's tools (diagnostics, open editors,
 //! the diff view for proposed edits). Names and shapes as Claude Code 2.1
 //! uses them (checked against its binary): `ide_connected {pid}` after
 //! connecting, `openDiff` answered with `FILE_SAVED` + the final text,
 //! `DIFF_REJECTED` or `TAB_CLOSED`, then `close_tab`.
+//!
+//! What the tools do is the editor's ([`Editor`]). One without an async runtime takes the
+//! questions from a channel ([`serve`]).
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use futures::{SinkExt, StreamExt};
-use nvim_rs::Value;
 use serde_json::{json, Value as Json};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::{http, Message};
 
-use crate::Nvim;
+mod local;
+
+pub use local::{serve, Ask, Local};
 
 const TOKEN_HEADER: &str = "x-claude-code-ide-authorization";
+
+/// An editor's answer to one question.
+pub type Answer = Pin<Box<dyn Future<Output = Result<Json, String>> + Send>>;
+
+/// The editor behind the server.
+pub trait Editor: Send + Sync + 'static {
+    /// As Claude Code lists it (`/ide`).
+    fn name(&self) -> &'static str;
+
+    /// Do `what` and answer: `diagnostics {uri?}`, `open_editors`, `document_dirty {filePath}`,
+    /// `save_document {filePath}`, `open_file {filePath, startText?, endText?}`,
+    /// `open_diff {…, call_id}` (answered at once; the decision comes by [`Ide::diff_done`]),
+    /// `close_diff "tab"`, `close_all_diffs` (how many).
+    fn ask(&self, what: &'static str, args: Json) -> Answer;
+
+    /// An agent connected or went away.
+    fn clients_changed(&self) {}
+}
 
 /// The running server; cheap to clone.
 #[derive(Clone)]
@@ -40,7 +64,7 @@ struct Inner {
     port: u16,
     token: String,
     lock: PathBuf,
-    nvim: Nvim,
+    editor: Arc<dyn Editor>,
     state: Mutex<State>,
 }
 
@@ -54,7 +78,7 @@ impl Inner {
 }
 
 impl Drop for Inner {
-    /// (A window closed on a Neovim that hangs never gets to `shutdown`.)
+    /// (A window closed on an editor that hangs never gets to `shutdown`.)
     fn drop(&mut self) {
         self.remove_lock();
     }
@@ -90,7 +114,7 @@ struct Client {
 
 impl Ide {
     /// Listen on a free local port and write the lock file.
-    pub async fn start(nvim: Nvim, workspace: Vec<String>, dir: Option<PathBuf>) -> anyhow::Result<Ide> {
+    pub async fn start(editor: Arc<dyn Editor>, workspace: Vec<String>, dir: Option<PathBuf>) -> anyhow::Result<Ide> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let port = listener.local_addr()?.port();
         let mut bytes = [0u8; 16];
@@ -104,7 +128,7 @@ impl Ide {
                 port,
                 token,
                 lock,
-                nvim,
+                editor,
                 state: Mutex::new(State { workspace, ..Default::default() }),
             }),
         };
@@ -136,7 +160,7 @@ impl Ide {
         }
     }
 
-    /// Remove the lock file (Neovim exited).
+    /// Remove the lock file (the editor exited).
     pub fn shutdown(&self) {
         self.inner.remove_lock();
     }
@@ -146,7 +170,7 @@ impl Ide {
         let lock = json!({
             "pid": std::process::id(),
             "workspaceFolders": workspace,
-            "ideName": "Eshvi-n",
+            "ideName": self.inner.editor.name(),
             "transport": "ws",
             "runningInWindows": cfg!(windows),
             "authToken": self.inner.token,
@@ -167,10 +191,20 @@ impl Ide {
         std::fs::rename(&tmp, &self.inner.lock)
     }
 
-    /// The user's selection or current file changed (from Lua).
+    /// The user's selection or current file changed (from the editor).
     pub fn selection_changed(&self, params: Json) {
         self.inner.state.lock().unwrap().selection = Some(params.clone());
         self.broadcast("selection_changed", params, None);
+    }
+
+    /// Whether an agent is connected.
+    pub fn connected(&self) -> bool {
+        !self.inner.state.lock().unwrap().clients.is_empty()
+    }
+
+    /// Whether the agent with process `pid` is.
+    pub fn has_client(&self, pid: i64) -> bool {
+        self.inner.state.lock().unwrap().clients.values().any(|c| c.pid == Some(pid))
     }
 
     /// Send a file or lines to Claude as context: to the agent with process
@@ -179,7 +213,7 @@ impl Ide {
         self.broadcast("at_mentioned", params, pid);
     }
 
-    /// The user decided on a diff view (from Lua): `result` is the tool
+    /// The user decided on a diff view (from the editor): `result` is the tool
     /// result's content, for the `openDiff` call `id` that opened the view.
     pub fn diff_done(&self, id: u64, result: Json) {
         if let Some(p) = self.inner.state.lock().unwrap().diffs.remove(&id) {
@@ -230,6 +264,7 @@ impl Ide {
             id
         };
         log::info!("ide client {id} connected");
+        self.inner.editor.clients_changed();
         let writer = tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
                 if sink.send(msg).await.is_err() {
@@ -268,9 +303,10 @@ impl Ide {
             mine.into_iter().filter_map(|k| state.diffs.remove(&k)).map(|p| p.tab).collect()
         };
         for tab in tabs {
-            let _ = self.lua("close_diff", vec![json!(tab)]).await;
+            let _ = self.inner.editor.ask("close_diff", json!(tab)).await;
         }
         writer.abort();
+        self.inner.editor.clients_changed();
         log::info!("ide client {id} disconnected");
         Ok(())
     }
@@ -283,6 +319,7 @@ impl Ide {
                 if let Some(c) = self.inner.state.lock().unwrap().clients.get_mut(&client) {
                     c.pid = msg["params"]["pid"].as_i64();
                 }
+                self.inner.editor.clients_changed();
             }
             return;
         };
@@ -299,7 +336,7 @@ impl Ide {
                 reply(Ok(json!({
                     "protocolVersion": version,
                     "capabilities": { "tools": { "listChanged": false } },
-                    "serverInfo": { "name": "eshvi-n", "version": env!("CARGO_PKG_VERSION") },
+                    "serverInfo": { "name": self.inner.editor.name().to_lowercase(), "version": env!("CARGO_PKG_VERSION") },
                 })))
             }
             "ping" => reply(Ok(json!({}))),
@@ -341,7 +378,7 @@ impl Ide {
                 if let Some(map) = args.as_object_mut() {
                     map.insert("call_id".into(), json!(id));
                 }
-                if let Err(e) = self.lua("open_diff", vec![args]).await {
+                if let Err(e) = self.inner.editor.ask("open_diff", args).await {
                     self.inner.state.lock().unwrap().diffs.remove(&id);
                     return Err(e);
                 }
@@ -350,11 +387,11 @@ impl Ide {
             }
             "close_tab" => {
                 let tab = args["tab_name"].as_str().unwrap_or_default().to_owned();
-                self.lua("close_diff", vec![json!(tab)]).await?;
+                self.inner.editor.ask("close_diff", json!(tab)).await?;
                 Ok(text("TAB_CLOSED".into()))
             }
             "closeAllDiffTabs" => {
-                let n = self.lua("close_all_diffs", vec![]).await?;
+                let n = self.inner.editor.ask("close_all_diffs", Json::Null).await?;
                 Ok(text(format!("CLOSED_{}_DIFF_TABS", n.as_i64().unwrap_or(0))))
             }
             "getLatestSelection" | "getCurrentSelection" => {
@@ -375,24 +412,15 @@ impl Ide {
                     "saveDocument" => "save_document",
                     _ => "open_file",
                 };
-                Ok(text(self.lua(fun, vec![args]).await?.to_string()))
+                Ok(text(self.inner.editor.ask(fun, args).await?.to_string()))
             }
             _ => Err(format!("unknown tool {name}")),
         }
     }
-
-    /// Call `Eshvi.ide.<fun>(args...)` in Neovim.
-    async fn lua(&self, fun: &str, args: Vec<Json>) -> Result<Json, String> {
-        let code = format!("return Eshvi.ide.{fun}(...)");
-        let args = args.iter().map(to_value).collect();
-        match self.inner.nvim.exec_lua(&code, args).await {
-            Ok(v) => Ok(to_json(&v)),
-            Err(e) => Err(format!("{fun}: {e}")),
-        }
-    }
 }
 
-fn lock_dir() -> PathBuf {
+/// Where Claude Code looks for lock files.
+pub fn lock_dir() -> PathBuf {
     match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
         Some(dir) => PathBuf::from(dir).join("ide"),
         None => {
@@ -403,20 +431,19 @@ fn lock_dir() -> PathBuf {
 }
 
 /// `remove_stale_locks` in Claude Code's lock folder: run when an agent starts, as well as
-/// when an Eshvi-n does, so the agent's `/ide` doesn't list one killed since.
+/// when an editor does, so the agent's `/ide` doesn't list one killed since.
 pub fn remove_stale_ide_locks() {
     remove_stale_locks(&lock_dir());
 }
 
-/// Remove the lock files of Eshvi-n processes that are gone (killed: one that quits
+/// Remove the lock files of our processes that are gone (killed: one that quits
 /// removes its own), so Claude Code's `/ide` doesn't list them. Only ours,
 /// and only when the process that wrote one no longer exists.
-fn remove_stale_locks(dir: &std::path::Path) {
+pub fn remove_stale_locks(dir: &std::path::Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for path in entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "lock")) {
         let Some(info) = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Json>(&t).ok()) else { continue };
         let Some(pid) = info["pid"].as_i64() else { continue };
-        // ("Eshvi" is what it was called until 2026-12-26.)
         if (info["ideName"] == "Eshvi-n" || info["ideName"] == "Eshvi") && !process_exists(pid) {
             log::info!("ide: removing the lock of a process that is gone: {}", path.display());
             let _ = std::fs::remove_file(&path);
@@ -491,47 +518,12 @@ fn tools() -> Json {
     ])
 }
 
-pub(crate) fn to_value(j: &Json) -> Value {
-    match j {
-        Json::Null => Value::Nil,
-        Json::Bool(b) => Value::from(*b),
-        Json::Number(n) => n.as_i64().map(Value::from).or_else(|| n.as_f64().map(Value::from)).unwrap_or(Value::Nil),
-        Json::String(s) => Value::from(s.as_str()),
-        Json::Array(a) => Value::Array(a.iter().map(to_value).collect()),
-        Json::Object(o) => Value::Map(o.iter().map(|(k, v)| (Value::from(k.as_str()), to_value(v))).collect()),
-    }
-}
-
-pub(crate) fn to_json(v: &Value) -> Json {
-    match v {
-        Value::Nil => Json::Null,
-        Value::Boolean(b) => json!(b),
-        Value::Integer(i) => i.as_i64().map_or_else(|| json!(i.as_u64()), |i| json!(i)),
-        Value::F32(f) => json!(f),
-        Value::F64(f) => json!(f),
-        // (Not UTF-8, a file name for one: what can be read of it, not nothing.)
-        Value::String(s) => json!(String::from_utf8_lossy(s.as_bytes())),
-        Value::Binary(b) => json!(String::from_utf8_lossy(b)),
-        Value::Array(a) => Json::Array(a.iter().map(to_json).collect()),
-        Value::Map(m) => {
-            // An empty Lua table comes as an empty map; keep it a list.
-            if m.is_empty() {
-                return json!([]);
-            }
-            Json::Object(m.iter().map(|(k, v)| (k.as_str().map_or_else(|| k.to_string(), str::to_owned), to_json(v))).collect())
-        }
-        Value::Ext(..) => Json::Null,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn values_round_trip() {
-        let j = json!({ "a": [1, "x", true, null], "b": { "c": 2.5 } });
-        assert_eq!(to_json(&to_value(&j)), j);
+    fn the_last_part_of_a_path() {
         assert_eq!(basename("/a/b/"), "b");
     }
 

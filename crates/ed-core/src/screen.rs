@@ -13,7 +13,7 @@ impl Core {
 
     fn rows_of(&self, view: &View, line: usize) -> usize {
         let Some(file) = self.get(view.file) else { return 1 };
-        self.layout.rows(&file.text.line(line), self.room(view, file)) as usize
+        self.layout.rows(file.line(&file.text.line(line), line), self.room(view, file)) as usize
     }
 
     // A line that others are hidden under counts as itself, and they don't at all: from one line
@@ -106,9 +106,9 @@ impl Core {
         } else if line == view.top {
             let content = file.text.line(line);
             let room = self.room(view, file);
-            let rows = self.layout.rows(&content, room);
+            let rows = self.layout.rows(file.line(&content, line), room);
             if rows > view.rows {
-                let (row, _) = self.layout.x_of(&content, (view.cursor - file.text.start(line)) as u32, room);
+                let (row, _) = self.layout.x_of(file.line(&content, line), (view.cursor - file.text.start(line)) as u32, room);
                 skip = view.skip.min(rows - view.rows).clamp((row + 1).saturating_sub(view.rows), row);
             }
         }
@@ -121,7 +121,7 @@ impl Core {
         let view = &self.views[&id];
         let Some(file) = self.get(view.file) else { return 0 };
         let line = file.text.line_of(view.cursor);
-        self.layout.x_of(&file.text.line(line), (view.cursor - file.text.start(line)) as u32, file.endless()).1 as u32
+        self.layout.x_of(file.line(&file.text.line(line), line), (view.cursor - file.text.start(line)) as u32, file.endless()).1 as u32
     }
 
     /// How many columns the longest of the lines that show has.
@@ -131,8 +131,8 @@ impl Core {
         let last = view.closed.away(view.top, view.rows as usize - 1, false, file.text.last_line());
         let lines = view.runs(view.closed.first(view.top.min(last)), last).into_iter().flatten();
         let width = |line: usize| {
-            let line = file.text.line(line);
-            self.layout.x_of(&line, line.len() as u32, file.endless()).1 as u32
+            let text = file.text.line(line);
+            self.layout.x_of(file.line(&text, line), text.len() as u32, file.endless()).1 as u32
         };
         lines.map(width).max().unwrap_or(0)
     }
@@ -241,7 +241,7 @@ impl Core {
         let (view, file) = (self.view(), self.file());
         let room = self.room(view, file);
         let mut line = file.text.line_of(view.cursor);
-        let (mut row, now) = self.layout.x_of(&file.text.line(line), (view.cursor - file.text.start(line)) as u32, room);
+        let (mut row, now) = self.layout.x_of(file.line(&file.text.line(line), line), (view.cursor - file.text.start(line)) as u32, room);
         let x = view.x.unwrap_or(now);
         for _ in 0..count {
             if back && row > 0 {
@@ -255,7 +255,7 @@ impl Core {
                 (line, row) = (view.closed.after(line, file.text.last_line())?, 0);
             }
         }
-        let at = file.text.start(line) + self.layout.byte_at(&file.text.line(line), row, x, room) as usize;
+        let at = file.text.start(line) + self.layout.byte_at(file.line(&file.text.line(line), line), row, x, room) as usize;
         self.view_mut().x = Some(x);
         Some(at)
     }

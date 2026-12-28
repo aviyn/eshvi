@@ -136,6 +136,7 @@ fn what_is_not_saved_is_not_discarded() {
 #[test]
 fn the_side_bar_shows_source_control() {
     let home = Home::repository();
+    home.write(".config/eshvi/config.toml", "scrollbar = \"always\"");
     let mut w = home.open(&["b.txt"]);
     w.act(Act::SourceControl);
     w.until("git was asked", |w| changed(w, 0, 3) && w.scm.view.commit_count() == 1);
@@ -166,4 +167,74 @@ fn a_change_in_the_text_is_staged_and_undone() {
     w.typed("gg");
     w.settle();
     assert_eq!(w.text(0).lines().nth(4), Some("line 5"));
+}
+
+fn typing(w: &Window) -> bool {
+    w.typing_in_diff()
+}
+
+#[test]
+fn the_new_side_of_a_diff_is_typed_in() {
+    let home = Home::repository();
+    let mut w = home.open(&["a.rs"]);
+    w.act(Act::SourceControl);
+    w.until("git was asked", |w| changed(w, 0, 3));
+    let view_of = |w: &mut Win, path: &str| {
+        let top = home.0.join("work").canonicalize().unwrap();
+        let file = ui::diff_view::FileSpec { path: path.into(), old_path: None, status: ui::diff_view::Status::Modified, left: ui::diff_view::Side::Index, right: ui::diff_view::Side::Disk };
+        let request = ui::diff_view::Request { top, compared: String::new(), files: ui::diff_view::Files::List(vec![file]), focus: None, mode: ui::diff_view::Mode::Stage };
+        let ctx = w.h.ctx.clone();
+        w.h.state_mut().as_mut().unwrap().open_diff(&ctx, request);
+        w.until("it is read", |w| read(w, 1));
+        w.h.run_steps(3);
+    };
+    view_of(&mut w, "a.rs");
+    // Two clicks after "two" in "+    two();", which is the fourth row.
+    let at = {
+        let (room, d) = (w.w().room, &w.w().diff.as_ref().unwrap().view);
+        let g = d.geom;
+        // (Two numbers of 4 characters, the sign of 2.)
+        room.min + Vec2::new((8.0 + 2.0 + 7.0) * g.char_w, w.w().strip_height() + g.header_h + 2.5 * g.row_h)
+    };
+    // (A step of the test takes a quarter of a second.)
+    w.h.ctx.options_mut(|o| o.input_options.max_double_click_delay = 5.0);
+    w.click(at);
+    w.click(at);
+    w.until("one types", typing);
+    w.typed("_more");
+    w.key(Key::Q, Modifiers::NONE);
+    w.typed("q");
+    w.act(Act::Undo);
+    w.typed("_a");
+    assert_eq!(home.read("work/a.rs"), "fn main() {\n    two();\n}\n", "not written yet");
+    w.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(home.read("work/a.rs"), "fn main() {\n    two_a();\n}\n");
+    w.until("it is read again", |w| !typing(w) && w.diff.as_ref().unwrap().view.sections[0].diff().is_some_and(|d| d.new[1] == "    two_a();"));
+    // What is typed is written when the view closes, and when another file shows.
+    w.key(Key::I, Modifiers::NONE);
+    w.typed("i");
+    w.typed("// ");
+    w.act(Act::Close);
+    assert!(w.w().diff.is_none());
+    assert!(home.read("work/a.rs").contains("// "), "{}", home.read("work/a.rs"));
+    // The open text has both.
+    w.until("the text is the new one", |w| w.editor.grids.keys().any(|g| w.editor.grid_text(*g).iter().any(|r| r.contains("// ") && r.contains("two_a"))));
+}
+
+#[test]
+fn a_file_that_is_not_saved_is_not_typed_in_the_diff() {
+    let home = Home::repository();
+    let mut w = home.open(&["a.rs"]);
+    w.typed("x");
+    w.until("there is a change", |w| w.tabs[0].modified);
+    w.act(Act::SourceControl);
+    w.until("git was asked", |w| changed(w, 0, 3));
+    w.key(Key::Tab, Modifiers::NONE);
+    w.key(Key::Enter, Modifiers::NONE);
+    w.until("the changes show", |w| read(w, 1));
+    w.key(Key::CloseBracket, Modifiers::NONE);
+    w.key(Key::C, Modifiers::NONE);
+    w.key(Key::I, Modifiers::NONE);
+    assert!(!typing(w.w()) && w.message().contains("aren't saved"), "{}", w.message());
+    w.act(Act::Undo);
 }

@@ -9,6 +9,7 @@ use vimlet::{
     TextObjectScope, TextRange, Transaction,
 };
 
+use crate::cursors::shift;
 use crate::file::{File, Selected};
 use crate::keys::Did;
 use crate::registers::Name;
@@ -255,7 +256,8 @@ impl Core {
             line if line == pos.line as usize => pos,
             line => Pos::new(line as u32, 0),
         };
-        let before = if self.view().file == id { here(self.pos()) } else { self.get(id).map_or(Pos::default(), |f| f.cursor) };
+        let from = self.cursors.as_ref().and_then(|c| c.from);
+        let before = if self.view().file == id { here(from.unwrap_or_else(|| self.pos())) } else { self.get(id).map_or(Pos::default(), |f| f.cursor) };
         let Some(file) = self.files.iter_mut().find(|f| f.id == id) else { return };
         let mut edits = Vec::new();
         for (range, text) in changes.into_iter().flat_map(|(range, new)| line_by_line(&file.text, range, new)).collect::<Vec<_>>().into_iter().rev() {
@@ -278,24 +280,20 @@ impl Core {
                     continue;
                 }
                 view.closed.edited(edit);
-                let (removed, inserted) = (edit.removed.len(), edit.inserted.len());
-                let shift = |at: &mut usize| {
-                    if *at >= edit.at + removed && *at > edit.at {
-                        *at = *at - removed + inserted;
-                    } else if *at > edit.at {
-                        *at = edit.at;
-                    }
-                };
-                shift(&mut view.cursor);
+                shift(&mut view.cursor, edit);
                 if let Some(selection) = &mut view.selection {
-                    shift(&mut selection.anchor.0);
-                    shift(&mut selection.cursor.0);
+                    shift(&mut selection.anchor.0, edit);
+                    shift(&mut selection.cursor.0, edit);
                 }
                 // The other splits go on showing the same lines.
                 if *view_id != active && (edit.old_end.line as usize) < view.top {
                     view.top = view.top + edit.new_end.line as usize - edit.old_end.line as usize;
                 }
             }
+        }
+        if let Some(cursors) = self.cursors.as_mut().filter(|c| self.views.get(&c.view).is_some_and(|v| v.file == id)) {
+            let running = cursors.from.is_some();
+            cursors.others.iter_mut().for_each(|one| edits.iter().for_each(|edit| one.edited(edit, running)));
         }
         for mark in self.global_marks.values_mut().filter(|m| m.file == Some(id)) {
             for edit in &edits {

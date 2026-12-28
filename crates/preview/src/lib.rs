@@ -1,5 +1,5 @@
-//! Markdown previews (`:EshviPreview`, `preview.lua`): a buffer's Markdown
-//! rendered over a window, its own (in place) or one beside it. The text
+//! Markdown previews: a file's Markdown as a page over a split, its own (in place) or one
+//! beside it. Eshvi-n has them from Neovim (`preview.lua`), eshvi from its engine. The text
 //! is split into its top-level blocks with their source lines, so the view
 //! can follow the cursor: the block holding its line is scrolled to the
 //! top when the line changes (else the wheel scrolls freely). Prose is
@@ -11,18 +11,76 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use egui::text::LayoutJob;
+use egui::text_selection::LabelSelectionState;
 use egui::{Color32, FontId, Pos2, Rect, TextStyle, Ui, UiBuilder, Vec2};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use nvim_bridge::gui::PreviewWin;
+use lists::PreviewWin;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag};
+use ui::code::CodeColors;
+use ui::fonts::GridFonts;
+use ui::icons::IconTextures;
+use ui::popup::PopupTheme;
+use ui::style::{self, Chrome};
 
-use egui::text_selection::LabelSelectionState;
+pub mod doc_access;
+mod html;
+mod math;
+mod mermaid;
+pub mod web_images;
 
-use crate::fonts::GridFonts;
-use crate::html::{self, Align};
-use crate::icons::IconTextures;
-use crate::style::{self, Chrome};
-use crate::syntect_colors::Theme;
+use html::Align;
+
+/// What a window's egui needs before its first frame, for images (local files and https).
+pub fn install(ctx: &egui::Context) {
+    egui_extras::install_image_loaders(ctx);
+    // (After theirs, so asked first: an `<img width>` is drawn at its size.)
+    ctx.add_image_loader(Arc::new(ImageSizer::default()));
+    // (Ahead of its file loader: regular files of a sane size only.)
+    ctx.add_bytes_loader(Arc::new(ImageFileGuard));
+    // (After the guard, so first: it takes https and `[preview] web_images` switches it.)
+    ctx.add_bytes_loader(Arc::new(web_images::WebImageLoader::new()));
+}
+
+/// Set `ui` up for a page: prose in the UI font at `fonts`' size, headings bold and up to 1.6
+/// times it (egui_commonmark sizes them between Body and Heading), bold text further from the
+/// background than the rest (`emphasis`). `warning`: the color of a formula that isn't TeX.
+pub fn style_page(ui: &mut Ui, theme: &PopupTheme, fonts: &GridFonts, warning: Color32) {
+    ui::lsp_popups::style_popup_ui(ui, theme);
+    let (mut body, mut heading) = (fonts.sidebar_font_id(false), fonts.sidebar_font_id(true));
+    (body.size, heading.size) = (fonts.size, fonts.size * 1.6);
+    let style = ui.style_mut();
+    style.text_styles.insert(TextStyle::Body, body);
+    style.text_styles.insert(TextStyle::Heading, heading);
+    // (Code nested in a list or quote is egui_commonmark's: Monospace.)
+    style.text_styles.insert(TextStyle::Monospace, FontId::monospace(fonts.size));
+    style.visuals.override_text_color = None;
+    style.visuals.warn_fg_color = warning;
+    style.visuals.widgets.noninteractive.fg_stroke.color = theme.fg;
+    style.visuals.widgets.inactive.fg_stroke.color = theme.fg;
+    style.visuals.widgets.active.fg_stroke.color = ui::popup::emphasis(theme.fg, theme.bg, 0.35);
+}
+
+/// Takes the clicked links `doc_access::link` says the editor handles (files, anchors,
+/// missing files) out of egui's output, relative to `dir`, and with `refuse` the
+/// refused ones too; web and mail links stay for the OS.
+pub fn take_links(ctx: &egui::Context, dir: &std::path::Path, refuse: bool) -> Vec<(String, doc_access::LinkTarget)> {
+    use doc_access::{link, LinkTarget};
+    let mut taken = Vec::new();
+    ctx.output_mut(|o| {
+        o.commands.retain(|c| match c {
+            egui::OutputCommand::OpenUrl(open) => match link(&open.url, dir) {
+                LinkTarget::Web(_) | LinkTarget::Mail(_) => true,
+                LinkTarget::Refused(_) if !refuse => true,
+                target => {
+                    taken.push((open.url.clone(), target));
+                    false
+                }
+            },
+            _ => true,
+        })
+    });
+    taken
+}
 
 /// The room left and right of the text; the scroll bar is in the right one.
 const MARGIN: i8 = 28;
@@ -681,7 +739,7 @@ fn column_widths(natural: &[f32], least: &[f32], room: f32) -> Vec<f32> {
 /// A table in the width there is, its cells wrapping, with lines between its
 /// rows and a bold header (as VS Code's preview). Returns where it went.
 fn show_table(ui: &mut Ui, viewer: impl Fn() -> CommonMarkViewer<'static>, cache: &mut CommonMarkCache, align: &[Alignment], rows: &[Vec<String>], header: bool) -> Rect {
-    let pad = Vec2::new(f32::from(crate::style::POPUP_PAD.left), f32::from(crate::style::POPUP_PAD.top));
+    let pad = Vec2::new(f32::from(ui::style::POPUP_PAD.left), f32::from(ui::style::POPUP_PAD.top));
     let body = TextStyle::Body.resolve(ui.style());
     let mut bold = TextStyle::Heading.resolve(ui.style());
     bold.size = body.size;
@@ -807,7 +865,7 @@ fn show_summary(ui: &mut Ui, text: &str, open: bool, viewer: impl Fn() -> Common
     ui.advance_cursor_after_rect(row);
     let resp = ui.interact(row, ui.make_persistent_id("eshvi-summary"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
     let color = if resp.hovered() { ui.visuals().widgets.active.fg_stroke.color } else { ui.visuals().widgets.noninteractive.fg_stroke.color };
-    crate::explorer_view::paint_chevron(ui.painter(), Pos2::new(room.min.x + 7.0, room.min.y + line / 2.0 + 1.0), open, color);
+    ui::explorer_view::paint_chevron(ui.painter(), Pos2::new(room.min.x + 7.0, room.min.y + line / 2.0 + 1.0), open, color);
     (row, resp.clicked())
 }
 
@@ -961,9 +1019,9 @@ impl Previews {
     /// `scrolls`: false while something else is drawn over the pointer.
     /// `fonts` carries the preview's size (`[preview] font_size`, zoomed).
     #[allow(clippy::too_many_arguments)]
-    pub fn show(&mut self, ui: &mut Ui, win: i64, theme: Option<&Arc<Theme>>, fonts: &GridFonts, fg: Color32, scrolls: bool, chrome: &Chrome, icons: &mut IconTextures) {
+    pub fn show(&mut self, ui: &mut Ui, win: i64, theme: Option<&Arc<dyn CodeColors>>, fonts: &GridFonts, fg: Color32, scrolls: bool, chrome: &Chrome, icons: &mut IconTextures) {
         let Some(p) = self.win(win).cloned() else { return };
-        let key = (fonts.size, fg, theme.map_or(0, |t| Arc::as_ptr(t) as usize));
+        let key = (fonts.size, fg, theme.map_or(0, |t| Arc::as_ptr(t).cast::<()>() as usize));
         if self.code_key != key {
             self.code_key = key;
             for doc in self.docs.values_mut() {
@@ -1000,7 +1058,7 @@ impl Previews {
             self.pressed_in = None;
         }
         let drag = match pos {
-            Some(pos) if selected && self.pressed_in == Some(win) => crate::scrollbar::drag_scroll(pos, ui.clip_rect(), ui.text_style_height(&egui::TextStyle::Body)),
+            Some(pos) if selected && self.pressed_in == Some(win) => ui::scrollbar::drag_scroll(pos, ui.clip_rect(), ui.text_style_height(&egui::TextStyle::Body)),
             _ => 0.0,
         };
         // (No further than the page goes: it would spring back.)
@@ -1061,7 +1119,7 @@ impl Previews {
                         Body::Code { lang, text } if lang.eq_ignore_ascii_case("math") => {
                             let fill = ui.visuals().extreme_bg_color;
                             let rect = egui::Frame::new()
-                                .inner_margin(crate::style::POPUP_PAD)
+                                .inner_margin(ui::style::POPUP_PAD)
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     crate::math::show(ui, text, false);
@@ -1078,8 +1136,8 @@ impl Previews {
                             let fill = code_fill;
                             let rect = egui::Frame::new()
                                 .fill(fill)
-                                .corner_radius(crate::style::RADIUS)
-                                .inner_margin(crate::style::POPUP_PAD)
+                                .corner_radius(ui::style::RADIUS)
+                                .inner_margin(ui::style::POPUP_PAD)
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     // Down to the column, never up past its natural size.
@@ -1102,13 +1160,13 @@ impl Previews {
                             let pending = lang.eq_ignore_ascii_case("mermaid") && matches!(&diagrams[i], crate::mermaid::Poll::Pending);
                             let error = if let crate::mermaid::Poll::Failed(e) = &diagrams[i] { Some(e) } else { None };
                             let job = doc.code[i]
-                                .get_or_insert_with(|| ui::code::highlight(text, lang, theme.map(|t| &**t as _), fonts, fg))
+                                .get_or_insert_with(|| ui::code::highlight(text, lang, theme.map(|t| &**t), fonts, fg))
                                 .clone();
                             let fill = code_fill;
                             let rect = egui::Frame::new()
                                 .fill(fill)
-                                .corner_radius(crate::style::RADIUS)
-                                .inner_margin(crate::style::POPUP_PAD)
+                                .corner_radius(ui::style::RADIUS)
+                                .inner_margin(ui::style::POPUP_PAD)
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     // (Dimmed while its diagram is being drawn.)
@@ -1425,9 +1483,9 @@ mod tests {
     /// The previews' scroll tells the Outline which heading is at the top.
     #[test]
     fn a_previews_scroll_picks_the_heading_at_its_top() {
-        use crate::tree_view::TreeView;
+        use ui::tree_view::TreeView;
         use egui_kittest::Harness;
-        use nvim_bridge::gui::{TreeNode, TreeSet};
+        use lists::{TreeNode, TreeSet};
         let mut md = String::new();
         let mut headings = Vec::new();
         for i in 0..12 {
@@ -1442,9 +1500,9 @@ mod tests {
         let mut previews = Previews::default();
         previews.set_wins(vec![PreviewWin { win: 1, buf: 7, line: 1, side: false, path: "/x/n.md".into(), search: None }]);
         previews.set_text(7, &md);
-        let fonts = crate::fonts::install(&egui::Context::default(), &crate::fonts::FontSpec::default_with_size(13.0), None, None, None, None);
-        let chrome = crate::style::Chrome::new(Color32::BLACK, Color32::WHITE, Color32::BLUE);
-        let mut icons = crate::icons::IconTextures::default();
+        let fonts = ui::fonts::install(&egui::Context::default(), &ui::fonts::FontSpec::default_with_size(13.0), None, None, None, None);
+        let chrome = ui::style::Chrome::new(Color32::BLACK, Color32::WHITE, Color32::BLUE);
+        let mut icons = ui::icons::IconTextures::default();
         let mut h = Harness::builder().with_size(Vec2::new(420.0, 300.0)).with_accessibility_check(false).build_ui_state(
             move |ui, p: &mut Previews| {
                 p.show(ui, 1, None, &fonts, Color32::WHITE, true, &chrome, &mut icons);
@@ -1501,7 +1559,7 @@ mod tests {
     /// as come before it in the block's source, marked in its own colors.
     #[test]
     fn the_current_match_is_marked_apart() {
-        use nvim_bridge::gui::{PreviewSearch, SearchMatch};
+        use lists::{PreviewSearch, SearchMatch};
         let md = "Say hi\n\nhello **hello**\nand hello\n";
         let mut previews = Previews::default();
         let current = SearchMatch { line: 4, col: 4, text: "hello".into() };
@@ -1513,7 +1571,7 @@ mod tests {
         let mut fonts: Option<GridFonts> = None;
         let mut h = egui_kittest::Harness::builder().with_size(Vec2::new(400.0, 300.0)).with_accessibility_check(false).build_ui_state(
             move |ui, (p, marks): &mut (Previews, Vec<egui::Shape>)| {
-                let f = fonts.get_or_insert_with(|| crate::fonts::install(ui.ctx(), &crate::fonts::FontSpec::default_with_size(13.0), None, None, None, None));
+                let f = fonts.get_or_insert_with(|| ui::fonts::install(ui.ctx(), &ui::fonts::FontSpec::default_with_size(13.0), None, None, None, None));
                 if !f.is_live(ui.ctx()) {
                     return;
                 }
@@ -1551,7 +1609,7 @@ mod tests {
         let mut h = egui_kittest::Harness::builder().with_size(Vec2::new(400.0, 300.0)).with_accessibility_check(false).build_ui_state(
             move |ui, p: &mut Previews| {
                 // (Fonts are live a pass after they are installed.)
-                let f = fonts.get_or_insert_with(|| crate::fonts::install(ui.ctx(), &crate::fonts::FontSpec::default_with_size(13.0), None, None, None, None));
+                let f = fonts.get_or_insert_with(|| ui::fonts::install(ui.ctx(), &ui::fonts::FontSpec::default_with_size(13.0), None, None, None, None));
                 if f.is_live(ui.ctx()) {
                     p.show(ui, 1, None, f, Color32::WHITE, true, &chrome, &mut icons);
                 }
@@ -1602,7 +1660,7 @@ mod tests {
         let view = Rect::from_min_max(Pos2::new(0.0, 100.0), Pos2::new(400.0, 300.0));
         let mut h = egui_kittest::Harness::builder().with_size(Vec2::new(400.0, 400.0)).with_accessibility_check(false).build_ui_state(
             move |ui, (p, clicks): &mut (Previews, usize)| {
-                let f = fonts.get_or_insert_with(|| crate::fonts::install(ui.ctx(), &crate::fonts::FontSpec::default_with_size(13.0), None, None, None, None));
+                let f = fonts.get_or_insert_with(|| ui::fonts::install(ui.ctx(), &ui::fonts::FontSpec::default_with_size(13.0), None, None, None, None));
                 if !f.is_live(ui.ctx()) {
                     return;
                 }
@@ -1743,7 +1801,7 @@ mod tests {
     /// cells wrap and the row grows.
     #[test]
     fn a_table_wraps_in_its_room() {
-        use crate::style::testing::themes;
+        use ui::style::testing::themes;
         let md = "| Option | Meaning | Default |\n|---|---|--:|\n| `scrollbar` | Whether a window has a scroll bar: shown while it scrolls and on approach, always, or never | auto |\n| **tabs** | The tab pages' look, see https://example.com/a/very/long/link/that/has/no/spaces/at/all/and/must/break and [the notes](NOTES.md) | wide |\n";
         let Body::Table { align, rows, .. } = blocks(md).remove(0).body else { panic!() };
         let mut results = egui_kittest::SnapshotResults::new();
@@ -1758,7 +1816,7 @@ mod tests {
                     ui.ctx().set_theme(if chrome.bg.r() < 128 { egui::Theme::Dark } else { egui::Theme::Light });
                     egui::Frame::new().fill(theme.bg).show(ui, |ui| {
                         ui.set_min_size(ui.available_size());
-                        crate::lsp_popups::style_popup_ui(ui, &theme);
+                        ui::lsp_popups::style_popup_ui(ui, &theme);
                         placed.set(show_table(ui, CommonMarkViewer::new, &mut cache, &align, &rows, true));
                     });
                 });
@@ -1843,7 +1901,7 @@ mod tests {
         let mut fonts: Option<GridFonts> = None;
         let mut h = egui_kittest::Harness::builder().with_size(Vec2::new(400.0, 300.0)).with_accessibility_check(false).build_ui_state(
             move |ui, p: &mut Previews| {
-                let f = fonts.get_or_insert_with(|| crate::fonts::install(ui.ctx(), &crate::fonts::FontSpec::default_with_size(13.0), None, None, None, None));
+                let f = fonts.get_or_insert_with(|| ui::fonts::install(ui.ctx(), &ui::fonts::FontSpec::default_with_size(13.0), None, None, None, None));
                 if f.is_live(ui.ctx()) {
                     p.show(ui, 1, None, f, Color32::WHITE, true, &chrome, &mut icons);
                 }
@@ -1880,7 +1938,7 @@ mod tests {
         let mut fonts: Option<GridFonts> = None;
         let mut h = egui_kittest::Harness::builder().with_size(Vec2::new(400.0, 400.0)).with_accessibility_check(false).build_ui_state(
             move |ui, p: &mut Previews| {
-                let f = fonts.get_or_insert_with(|| crate::fonts::install(ui.ctx(), &crate::fonts::FontSpec::default_with_size(13.0), None, None, None, None));
+                let f = fonts.get_or_insert_with(|| ui::fonts::install(ui.ctx(), &ui::fonts::FontSpec::default_with_size(13.0), None, None, None, None));
                 if f.is_live(ui.ctx()) {
                     p.show(ui, 1, None, f, Color32::WHITE, true, &chrome, &mut icons);
                 }
@@ -2016,7 +2074,7 @@ mod tests {
         let mut fonts: Option<GridFonts> = None;
         let mut h = egui_kittest::Harness::builder().with_size(Vec2::new(400.0, 400.0)).with_accessibility_check(false).build_ui_state(
             move |ui, p: &mut Previews| {
-                let f = fonts.get_or_insert_with(|| crate::fonts::install(ui.ctx(), &crate::fonts::FontSpec::default_with_size(13.0), None, None, None, None));
+                let f = fonts.get_or_insert_with(|| ui::fonts::install(ui.ctx(), &ui::fonts::FontSpec::default_with_size(13.0), None, None, None, None));
                 if f.is_live(ui.ctx()) {
                     p.show(ui, 1, None, f, Color32::WHITE, true, &chrome, &mut icons);
                 }
@@ -2201,7 +2259,7 @@ mod tests {
                     ctx.add_bytes_loader(std::sync::Arc::new(ImageFileGuard));
                     ctx.add_image_loader(std::sync::Arc::new(ImageSizer::default()));
                 }
-                let f = fonts.get_or_insert_with(|| crate::fonts::install(&ctx, &crate::fonts::FontSpec::default_with_size(13.0), None, None, None, None));
+                let f = fonts.get_or_insert_with(|| ui::fonts::install(&ctx, &ui::fonts::FontSpec::default_with_size(13.0), None, None, None, None));
                 if f.is_live(&ctx) {
                     p.show(ui, 1, None, f, Color32::WHITE, true, &chrome, &mut icons);
                 }
@@ -2273,7 +2331,7 @@ mod tests {
         let mut h = egui_kittest::Harness::builder().with_size(Vec2::new(400.0, 400.0)).with_accessibility_check(false).build_ui_state(
             move |ui, p: &mut Previews| {
                 egui_extras::install_image_loaders(ui.ctx());
-                let f = fonts.get_or_insert_with(|| crate::fonts::install(ui.ctx(), &crate::fonts::FontSpec::default_with_size(13.0), None, None, None, None));
+                let f = fonts.get_or_insert_with(|| ui::fonts::install(ui.ctx(), &ui::fonts::FontSpec::default_with_size(13.0), None, None, None, None));
                 if f.is_live(ui.ctx()) {
                     p.show(ui, 1, None, f, Color32::WHITE, true, &chrome, &mut icons);
                 }
@@ -2305,7 +2363,7 @@ mod tests {
         let mut h = egui_kittest::Harness::builder().with_size(Vec2::new(500.0, 500.0)).with_accessibility_check(false).build_ui_state(
             move |ui, p: &mut Previews| {
                 egui_extras::install_image_loaders(ui.ctx());
-                let f = fonts.get_or_insert_with(|| crate::fonts::install(ui.ctx(), &crate::fonts::FontSpec::default_with_size(13.0), None, None, None, None));
+                let f = fonts.get_or_insert_with(|| ui::fonts::install(ui.ctx(), &ui::fonts::FontSpec::default_with_size(13.0), None, None, None, None));
                 if f.is_live(ui.ctx()) {
                     p.show(ui, 1, None, f, Color32::WHITE, true, &chrome, &mut icons);
                 }

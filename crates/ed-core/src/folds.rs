@@ -23,7 +23,7 @@ pub struct Closed {
 }
 
 impl Closed {
-    fn new(folds: Vec<Fold>) -> Closed {
+    pub fn new(folds: Vec<Fold>) -> Closed {
         let mut groups: Vec<(usize, usize)> = Vec::new();
         for fold in &folds {
             let (first, last) = (fold.first as usize, fold.last as usize);
@@ -33,6 +33,10 @@ impl Closed {
             }
         }
         Closed { folds, groups }
+    }
+
+    pub fn folds(&self) -> &[Fold] {
+        &self.folds
     }
 
     pub fn is_empty(&self) -> bool {

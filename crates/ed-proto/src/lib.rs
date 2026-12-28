@@ -1,12 +1,14 @@
 //! The types Eshvi's engine and its GUI share: the commands that go in, the events that come out
 //! (`messages.rs`), and what those and the core (`ed-core`) are made of.
 
+mod arrangement;
 mod folds;
 mod key;
 mod messages;
 mod scripts;
 mod servers;
 
+pub use arrangement::*;
 pub use folds::{only_ends, Fold, Scope};
 pub use key::{keys, notation, Key};
 pub use messages::*;
@@ -15,7 +17,7 @@ pub use servers::*;
 
 /// A place in a file: its line, and the byte in that line, both from 0. Never a column on the
 /// screen, nor a count of characters.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Pos {
     pub line: u32,
     pub byte: u32,
@@ -141,13 +143,26 @@ pub struct Room {
     pub wrap: bool,
 }
 
+/// A line's text, and the hints that are shown in it, in their order.
+#[derive(Clone, Copy, Debug)]
+pub struct Line<'a> {
+    pub text: &'a str,
+    pub hints: &'a [Hint],
+}
+
+impl<'a> From<&'a str> for Line<'a> {
+    fn from(text: &'a str) -> Line<'a> {
+        Line { text, hints: &[] }
+    }
+}
+
 /// How lines are laid out, which the GUI knows and the engine asks: rows of a line are from 0,
 /// and `x` is from the start of the row.
 pub trait Layout: Send {
     /// How many rows `line` takes, at least 1.
-    fn rows(&self, line: &str, room: Room) -> u32;
+    fn rows(&self, line: Line, room: Room) -> u32;
     /// Where the character at `byte` starts.
-    fn x_of(&self, line: &str, byte: u32, room: Room) -> (u32, f32);
+    fn x_of(&self, line: Line, byte: u32, room: Room) -> (u32, f32);
     /// The character that is at `x` in `row`, or the row's last one.
-    fn byte_at(&self, line: &str, row: u32, x: f32, room: Room) -> u32;
+    fn byte_at(&self, line: Line, row: u32, x: f32, room: Room) -> u32;
 }

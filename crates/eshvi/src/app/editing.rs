@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use ed_proto::{Command, Do, FileId, Frame, Place, Pos, Press, Scope, Tab, ViewFrame, ViewId};
+use ed_proto::{Command, Do, FileId, Frame, Mode, Place, Pos, Press, Scope, Tab, ViewFrame, ViewId};
 use egui::{CursorIcon, Modifiers, Pos2, Rect, Sense, Vec2};
 use grid::{Cursor, Scrolled};
 use ui::focus::Focus;
@@ -55,6 +55,9 @@ enum Over {
     Header(Placed),
     /// Of its header.
     Button(Placed),
+    Eye(Placed),
+    /// The page that is shown instead of its text.
+    Page(Placed),
     Line(splits::Line),
 }
 
@@ -95,12 +98,23 @@ impl Window {
         let mut over = None;
         for placed in self.splits.placed.clone() {
             let on = |rect: Rect, what: &str| ui.interact(rect, egui::Id::unique(("eshvi-split", what, placed.view.0)), mouse()).contains_pointer();
-            if on(placed.text, "text") {
+            if self.pages.get(placed.view).is_some() {
+                // (Its links and text have the mouse themselves.)
+                if ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| placed.text.contains(p) && !super::popup_at(&ctx, p)) {
+                    over = Some(Over::Page(placed));
+                }
+            } else if on(placed.text, "text") {
                 over = Some(Over::Text(placed));
             }
             if on(placed.header, "header") {
-                let on_button = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| split_button(&placed).contains(p));
-                over = Some(if on_button { Over::Button(placed) } else { Over::Header(placed) });
+                let is_at = |rect: Rect| ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| rect.contains(p));
+                over = Some(if is_at(split_button(&placed)) {
+                    Over::Button(placed)
+                } else if self.has_eye(placed.view) && is_at(eye_button(&placed)) {
+                    Over::Eye(placed)
+                } else {
+                    Over::Header(placed)
+                });
             }
         }
         for line in self.splits.lines.clone() {
@@ -120,6 +134,11 @@ impl Window {
         let active = self.frame.as_ref().map(|f| f.active);
         let typing_here = self.focused && self.focus == Focus::Editor && !self.picker.is_open();
         for placed in self.splits.placed.clone() {
+            if self.pages.get(placed.view).is_some() {
+                self.show_page(ui, &painter, &placed);
+                self.paint_header(&painter, &placed, over.as_ref());
+                continue;
+            }
             let clip = painter.with_clip_rect(placed.text.intersect(painter.clip_rect()));
             let shade = self.shown.get(&placed.view).map_or(0, |s| text::shade(s.shown.gutter));
             let width = (shade as f32 * self.renderer.metrics().width).round();
@@ -128,6 +147,15 @@ impl Window {
             let cursor = self.shown.get(&placed.view).is_some_and(|s| s.shown.cursor.is_some());
             if active == Some(placed.view) && cursor && self.editor.cmdline.is_empty() && (blink_on || !typing_here) {
                 self.renderer.paint_cursor(&clip, &self.editor, placed.text.min, typing_here);
+            }
+            // The others look as the main one does, which may not show itself.
+            if active == Some(placed.view) && self.editor.cmdline.is_empty() && (blink_on || !typing_here) {
+                let main = self.editor.cursor;
+                for (row, col) in self.shown.get(&placed.view).map(|s| s.shown.others.clone()).unwrap_or_default() {
+                    self.editor.cursor = Cursor { grid: grid_of(placed.view), row, col };
+                    self.renderer.paint_cursor(&clip, &self.editor, placed.text.min, typing_here);
+                }
+                self.editor.cursor = main;
             }
             self.paint_header(&painter, &placed, over.as_ref());
         }
@@ -198,7 +226,8 @@ impl Window {
         let cursor = view.cursors.first().filter(|_| frame.active == view.view).map(|c| c.pos.line);
         let mut scopes: Vec<Scope> = [pointed, cursor].into_iter().flatten().filter_map(|line| text::scope_at(view, line)).collect();
         scopes.dedup();
-        Lit { arrows: self.on_gutter == Some(view.view), scopes }
+        let typing = frame.active == view.view && matches!(frame.mode, Mode::Insert | Mode::Replace);
+        Lit { arrows: self.on_gutter == Some(view.view), scopes, typing }
     }
 
     // The mouse.
@@ -263,7 +292,7 @@ impl Window {
         });
         let Some(pos) = mouse.pos else { return };
         match over {
-            Some(Over::Header(p) | Over::Button(p)) if mouse.middle && !self.is_active(p.view) => self.send(Command::CloseView(p.view)),
+            Some(Over::Header(p) | Over::Button(p) | Over::Eye(p)) if mouse.middle && !self.is_active(p.view) => self.send(Command::CloseView(p.view)),
             _ => {}
         }
         if self.scrollbars.dragging() {
@@ -284,7 +313,7 @@ impl Window {
             (Some(Drag::Text { .. }), _) => CursorIcon::Text,
             (None, over) if self.fold_at(over, pos).is_some() => CursorIcon::PointingHand,
             (None, Some(Over::Text(_))) if !self.scrollbars.dragging() => CursorIcon::Text,
-            (None, Some(Over::Button(_))) => CursorIcon::PointingHand,
+            (None, Some(Over::Button(_) | Over::Eye(_))) => CursorIcon::PointingHand,
             _ => return,
         };
         ctx.set_cursor_icon(icon);
@@ -299,8 +328,8 @@ impl Window {
                     self.send(Command::FocusView(view));
                     self.send(Command::ToggleFold { view, line });
                 } else if let Some(at) = self.pos_in(placed.view, pos) {
-                    self.send(Command::Pointer { view: placed.view, pos: at, press: if shift { Press::Extend } else { Press::Down(times) } });
-                    self.drag = Some(Drag::Text { view: placed.view, last: at });
+                    self.send(Command::Pointer { view: placed.view, pos: at, press: if shift { Press::Extend } else if alt { Press::Add } else { Press::Down(times) } });
+                    self.drag = (!alt || shift).then_some(Drag::Text { view: placed.view, last: at });
                 }
             }
             Over::Button(placed) => match self.button_does(placed.view, alt) {
@@ -311,6 +340,13 @@ impl Window {
                     self.send(Command::Do(if split == SplitButton::Down { Do::SplitDown } else { Do::SplitRight }));
                 }
             },
+            Over::Eye(placed) => self.toggle_page_of(placed.view, alt),
+            // (One beside its text doesn't take the keyboard from that.)
+            Over::Page(placed) => {
+                if self.pages.get(placed.view).is_some_and(|p| !p.beside) {
+                    self.send(Command::FocusView(placed.view));
+                }
+            }
             Over::Header(placed) => {
                 self.send(Command::FocusView(placed.view));
                 self.drag = Some(Drag::Header { view: placed.view, from: pos, moving: false });
@@ -384,6 +420,7 @@ impl Window {
             None
         };
         match moved {
+            Some((Bar::Win(view), top)) if self.pages.get(ViewId(view as u32)).is_some() => self.pages.shown.scroll_to(view, top),
             Some((Bar::Win(view), line)) => {
                 self.scrolled = Some(Instant::now());
                 self.send(Command::ScrollTo { view: ViewId(view as u32), line: line.max(0) as u32 });
@@ -480,7 +517,9 @@ impl Window {
         let Some(frame) = &self.frame else { return };
         let Some(view) = frame.views.iter().find(|v| v.view == placed.view) else { return };
         let Some(tab) = self.tab(view.file).cloned() else { return };
-        let within = view.within.clone();
+        // (Beside the text, what the cursor is in is there.)
+        let beside = self.pages.get(placed.view).is_some_and(|p| p.beside);
+        let within = if beside { Vec::new() } else { view.within.clone() };
         let active = frame.active == placed.view;
         let chrome = Chrome::from_editor(&self.editor);
         let rect = placed.header;
@@ -492,16 +531,21 @@ impl Window {
         let painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
         let font = self.panel_font(false);
         let color = chrome.text(active);
-        let (dirs, name) = self.header_parts(&tab);
+        let (mut dirs, mut name) = self.header_parts(&tab);
+        if beside {
+            (dirs, name) = (Vec::new(), format!("Preview {name}"));
+        }
         let icon = style::file_icon_size(&font);
         let button = split_button(placed);
+        let eye = self.has_eye(placed.view).then(|| eye_button(placed));
+        let end = eye.unwrap_or(button).min.x - style::GAP;
         let from = rect.min.x + style::TAB_PAD;
         let icon_rect = Rect::from_center_size(Pos2::new(from + icon / 2.0, rect.center().y), Vec2::splat(icon));
-        self.paint_icon(&painter, IconTheme::get().file_icon(&name), icon_rect);
+        self.paint_icon(&painter, IconTheme::get().file_icon(name.strip_prefix("Preview ").unwrap_or(&name)), icon_rect);
         let mut x = icon_rect.max.x + style::GAP;
         // (A dot after the name while it isn't saved.)
         let dot = if tab.modified { style::GAP + 2.0 * DOT } else { 0.0 };
-        let room = (button.min.x - style::GAP - x - dot).max(font.size);
+        let room = (end - x - dot).max(font.size);
         let name = cut_title(&painter, &name, &font, color, room);
         // As many of the folders as there is room for, the nearest ones.
         let before = (0..=dirs.len()).find_map(|skip| {
@@ -522,7 +566,7 @@ impl Window {
             painter.circle_filled(Pos2::new(x + style::GAP + DOT, rect.center().y), DOT, color);
         }
         // What the cursor is in, as much of it as there is still room for, the innermost first.
-        let room = button.min.x - style::GAP - x - dot;
+        let room = end - x - dot;
         let code = (0..within.len()).find_map(|skip| {
             let text: String = (if skip > 0 { " › …" } else { "" }).chars().chain(within[skip..].iter().flat_map(|w| " › ".chars().chain(w.chars()))).collect();
             let galley = painter.layout_no_wrap(text, font.clone(), chrome.faint());
@@ -530,6 +574,16 @@ impl Window {
         });
         if let Some(code) = code {
             painter.galley(Pos2::new(x + dot, rect.center().y - code.size().y / 2.0), code, color);
+        }
+        if let Some(eye) = eye {
+            let on = matches!(over, Some(Over::Eye(p)) if p.view == placed.view);
+            let shown = self.pages.get(placed.view).is_some();
+            style::paint_button_fill(&painter, eye, &chrome, fill, on, shown);
+            style::paint_eye(&painter, eye.center(), (rect.height() * 0.5).round(), chrome.text(on || shown));
+            if on {
+                let tip = if shown { "Back to the Text (⇧⌘V)" } else { "Preview (⇧⌘V)" };
+                show_strip_tooltip(painter.ctx(), eye, &format!("{tip}\n⌥ click: Preview Beside"));
+            }
         }
         let on = matches!(over, Some(Over::Button(p)) if p.view == placed.view);
         let does = self.button_does(placed.view, painter.ctx().input(|i| i.modifiers.alt));
@@ -576,6 +630,10 @@ impl Window {
         let (fg, bg) = (rgb(self.theme.foreground), rgb(self.theme.background));
         let texts = views.filter_map(|v| {
             let area = self.splits.get(v.view)?.text;
+            if self.pages.get(v.view).is_some() {
+                let (top, bottom, lines) = self.pages.shown.viewport(v.view.0.into())?;
+                return Some(Target { bar: Bar::Win(v.view.0.into()), area, top, bottom, lines, fg, bg });
+            }
             let last = v.lines.last().map_or(v.top_line, |l| l.number);
             Some(Target { bar: Bar::Win(v.view.0.into()), area, top: v.top_line.into(), bottom: i64::from(last) + 1, lines: v.line_count.into(), fg, bg })
         });
@@ -602,6 +660,12 @@ impl Window {
         painter.rect_filled(rect, 0.0, accent.gamma_multiply(if to == Place::Swap { 0.15 } else { 0.22 }));
         painter.rect_stroke(rect, 0.0, egui::Stroke::new(1.0, accent), egui::StrokeKind::Inside);
     }
+}
+
+/// The one beside it, where the file is Markdown.
+fn eye_button(placed: &Placed) -> Rect {
+    let button = split_button(placed);
+    button.translate(Vec2::new(-button.width() - 2.0, 0.0))
 }
 
 /// The button at the right of a split's header.

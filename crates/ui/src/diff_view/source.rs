@@ -28,6 +28,8 @@ pub enum Side {
     Disk,
     /// Not there (a new file's left, a deleted file's right).
     Missing,
+    /// This text, which isn't written anywhere (an edit that an agent proposes).
+    Text(Arc<str>),
 }
 
 /// A file's change as the Git panel or the agents' list names it.
@@ -83,6 +85,7 @@ pub fn side_name(side: &Side) -> String {
         Side::Index => "index".into(),
         Side::Disk => "working tree".into(),
         Side::Missing => "nothing".into(),
+        Side::Text(_) => "proposed".into(),
         Side::Ref(r) if r == "HEAD" => "HEAD".into(),
         Side::Ref(r) => r.chars().take(7).collect(),
     }
@@ -105,6 +108,9 @@ pub enum Mode {
     Stage,
     /// `HEAD` against the index: unstage.
     Unstage,
+    /// The disk against what an agent wants to write: accept or reject that, or leave a change
+    /// out of it.
+    Proposal,
 }
 
 impl Mode {
@@ -146,6 +152,7 @@ fn read(top: &Path, side: &Side, path: &str) -> Content {
     };
     match side {
         Side::Missing => Content::Missing,
+        Side::Text(text) => Content::from_bytes(text.as_bytes()),
         Side::Disk => match std::fs::read(top.join(path)) {
             Ok(bytes) => Content::from_bytes(&bytes),
             Err(_) => Content::Missing,

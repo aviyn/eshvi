@@ -10,25 +10,19 @@ use ui::{
 mod app;
 mod config;
 mod debug;
-mod doc_access;
 mod focus;
 mod host;
-mod html;
 mod join;
 mod last_windows;
 mod launch_args;
 mod lsp_popups;
-mod math;
-mod mermaid;
 mod menu;
 mod neovim_diff;
 mod old_folders;
 mod open_windows;
-mod preview;
 #[cfg(test)]
 mod style_check;
 mod syntect_colors;
-mod web_images;
 
 fn usage() -> ! {
     eprintln!("usage: eshvi-n [--nvim PATH] [--font-size N] [--geometry WxH] [--new-instance] [--] [folder | nvim args...]");
@@ -169,14 +163,8 @@ fn join_message(first: &open_windows::Request, from_finder: bool) -> join::Messa
 fn prepare_egui(ctx: &egui::Context) {
     // Cmd/Ctrl +/- are for Neovim (and our own zoom), not egui's.
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
-    // Images in Markdown previews (local files and https).
-    egui_extras::install_image_loaders(ctx);
-    // (After theirs, so asked first: an `<img width>` is drawn at its size.)
-    ctx.add_image_loader(std::sync::Arc::new(preview::ImageSizer::default()));
-    // (Ahead of its file loader: regular files of a sane size only.)
-    ctx.add_bytes_loader(std::sync::Arc::new(preview::ImageFileGuard));
-    // (After the guard, so first: it takes https and `[preview] web_images` switches it.)
-    ctx.add_bytes_loader(std::sync::Arc::new(web_images::WebImageLoader::new()));
+    // (Markdown previews.)
+    preview::install(ctx);
 }
 
 /// The app icon (the window's, and the Dock's when not run from a bundle):

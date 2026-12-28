@@ -15,11 +15,12 @@ nvim-rs.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 arboard.workspace = true
-tokio-tungstenite = "0.30.0"
-getrandom = "0.3"
+ide.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-# Whether the process behind an old IDE lock file still exists (`kill(pid, 0)`).
+# A Neovim that hangs when its window has closed.
 libc = "0.2"
 
+[dev-dependencies]
+tokio-tungstenite = "0.30.0"

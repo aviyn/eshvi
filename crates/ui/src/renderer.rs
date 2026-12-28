@@ -486,7 +486,7 @@ pub struct EguiGridRenderer {
     hl_generation: u64,
     /// `None` until the first frame, when egui's fonts become available.
     pixels_per_point: Option<f32>,
-    atlas_fill: f32,
+    atlas: crate::fonts::Atlas,
     /// Kitty graphics protocol images, drawn in their placeholder cells.
     images: Images,
     /// Grids whose text is drawn shifted from its cells (an input line
@@ -525,7 +525,7 @@ impl EguiGridRenderer {
             status_seen: Default::default(),
             hl_generation: u64::MAX,
             pixels_per_point: None,
-            atlas_fill: 0.0,
+            atlas: Default::default(),
             images: Images::default(),
             text_offsets: HashMap::new(),
             scrolls: HashMap::new(),
@@ -988,15 +988,11 @@ impl GridRenderer for EguiGridRenderer {
         let seen = std::mem::take(&mut self.status_seen);
         self.status_rows.retain(|key, _| seen.contains(key));
         let ppp = ctx.pixels_per_point();
-        // egui empties its glyph atlas when it fills up; cached galleys
-        // would then point at stale texture coordinates.
-        let fill = ctx.fonts(|f| f.font_atlas_fill_ratio());
-        if self.pixels_per_point != Some(ppp) || fill < self.atlas_fill {
+        if self.atlas.changed(ctx) || self.pixels_per_point != Some(ppp) {
             self.pixels_per_point = Some(ppp);
             self.metrics = Self::measure(ctx, &self.fonts, self.linespace);
             self.invalidate_all();
         }
-        self.atlas_fill = fill;
         if editor.hl_generation != self.hl_generation {
             self.hl_generation = editor.hl_generation;
             self.invalidate_all();

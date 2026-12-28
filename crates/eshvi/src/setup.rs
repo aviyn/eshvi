@@ -218,9 +218,9 @@ impl Setup {
 
 /// What `lsp.server` said.
 fn server(server: ed_lua::Server) -> Server {
-    let ed_lua::Server { name, cmd, filetypes, root_markers, settings, init_options, env } = server;
+    let ed_lua::Server { name, cmd, filetypes, root_markers, needs_root, settings, init_options, env } = server;
     let json = |value: Option<_>| value.map_or(String::new(), |v| format!("{v}"));
-    Server { name, cmd, filetypes, root_markers, settings: json(settings), init_options: json(init_options), env }
+    Server { name, cmd, filetypes, root_markers, needs_root, settings: json(settings), init_options: json(init_options), env }
 }
 
 /// What `language.add` said, with its folder found: from the home folder, or from `init.lua`'s.

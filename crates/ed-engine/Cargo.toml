@@ -14,6 +14,7 @@ ed-proto.workspace = true
 ed-syntax.workspace = true
 arboard.workspace = true
 log.workspace = true
+pulldown-cmark.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 similar.workspace = true

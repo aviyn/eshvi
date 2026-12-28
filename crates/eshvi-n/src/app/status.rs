@@ -140,7 +140,7 @@ impl VimApp {
         // A panel terminal with the keyboard is a terminal mode, whatever Neovim is in.
         let terminal = self.terminal_focused();
         let bar = Bar {
-            mode: if terminal { "TERMINAL" } else { mode_label(&self.status.mode) },
+            mode: if terminal { "TERMINAL" } else { mode_label(&self.status.mode) }.into(),
             mode_color: self.highlight_mode.then(|| mode_color(if terminal { "terminal" } else { mode_kind(&self.status.mode) })),
             branch: self.status_branch(),
             file: self.status_file(),

@@ -166,6 +166,23 @@ impl Window {
         self.picker.open_gated(ctx, open, &|_| true);
     }
 
+    /// Choose something to be done, in the order that it is offered.
+    pub(super) fn offer(&mut self, ctx: &egui::Context, id: u64, all: Vec<ed_proto::Offer>) {
+        self.pickers += 1;
+        self.action_picker = Some((self.pickers, id));
+        self.help.unsaved.clear();
+        self.offered.clear();
+        let open = PickerOpen {
+            id: self.pickers,
+            title: "Code actions".into(),
+            source: "items".into(),
+            items: all.into_iter().map(|o| PickerItem { text: o.title, hint: o.kind.into(), ..PickerItem::default() }).collect(),
+            cwd: self.folder.as_deref().unwrap_or(self.folders.home()).to_string_lossy().into_owned(),
+            ..PickerOpen::default()
+        };
+        self.picker.open_gated(ctx, open, &|_| true);
+    }
+
     /// A row of the picker. `anywhere`: a name can be in any file, so that is said.
     fn row(&self, item: ed_proto::PickerItem, anywhere: bool) -> PickerItem {
         let ed_proto::PickerItem { path, pos, what } = item;

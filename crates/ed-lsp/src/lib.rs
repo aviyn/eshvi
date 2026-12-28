@@ -12,13 +12,13 @@ mod position;
 mod process;
 mod read;
 mod servers;
-mod uri;
+pub mod uri;
 mod wire;
 
 pub use position::moved;
 pub use process::program;
-pub use read::{Change, Item, Location, Symbol};
-pub use servers::{Answer, News, Question, Servers};
+pub use read::{Action, Change, Item, Location};
+pub use servers::{Answer, Asker, News, Question, Servers};
 
 /// `lsp.server` in `init.lua`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -30,6 +30,8 @@ pub struct Config {
     pub filetypes: Vec<String>,
     /// What a project's folder has in it, the one to look for first first.
     pub root_markers: Vec<String>,
+    /// It isn't started for a file whose folders have none of those.
+    pub needs_root: bool,
     pub settings: Option<serde_json::Value>,
     pub init_options: Option<serde_json::Value>,
     pub env: Vec<(String, String)>,

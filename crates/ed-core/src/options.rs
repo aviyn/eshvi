@@ -61,13 +61,15 @@ pub struct Options {
     pub ignorecase: bool,
     pub smartcase: bool,
     pub hlsearch: bool,
+    /// What language servers say between the words of a text is shown.
+    pub inlayhints: bool,
     /// How long a plugin may run, in milliseconds.
     pub plugintimeout: u32,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { indent: Indent::default(), look: Look::default(), ignorecase: false, smartcase: false, hlsearch: true, plugintimeout: 1000 }
+        Options { indent: Indent::default(), look: Look::default(), ignorecase: false, smartcase: false, hlsearch: true, inlayhints: true, plugintimeout: 1000 }
     }
 }
 
@@ -81,6 +83,7 @@ const NAMES: &[(&str, &str)] = &[
     ("ignorecase", "ic"),
     ("smartcase", "scs"),
     ("hlsearch", "hls"),
+    ("inlayhints", "inlayhints"),
     ("plugintimeout", "pto"),
 ];
 
@@ -100,6 +103,7 @@ impl Options {
             "expandtab" => Value::Flag(&mut self.indent.expandtab),
             "ignorecase" => Value::Flag(&mut self.ignorecase),
             "smartcase" => Value::Flag(&mut self.smartcase),
+            "inlayhints" => Value::Flag(&mut self.inlayhints),
             "plugintimeout" => Value::Number(&mut self.plugintimeout),
             _ => Value::Flag(&mut self.hlsearch),
         }

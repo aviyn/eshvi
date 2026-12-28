@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ed-core", "crates/ed-engine", "crates/ed-lsp", "crates/ed-lua", "crates/ed-proto", "crates/ed-syntax", "crates/grid", "crates/lists", "crates/nvim-bridge", "crates/eshvi", "crates/eshvi-n", "crates/svtrace", "crates/term", "crates/ui"]
+members = ["crates/ed-core", "crates/ed-engine", "crates/ed-lsp", "crates/ed-lua", "crates/ed-proto", "crates/ed-syntax", "crates/grid", "crates/ide", "crates/lists", "crates/nvim-bridge", "crates/preview", "crates/eshvi", "crates/eshvi-n", "crates/svtrace", "crates/term", "crates/ui"]
 
 [workspace.package]
 edition = "2021"
@@ -9,6 +9,7 @@ license = "MIT"
 
 [workspace.dependencies]
 grid = { path = "crates/grid", default-features = false }
+ide = { path = "crates/ide" }
 lists = { path = "crates/lists" }
 ui = { path = "crates/ui" }
 ed-core = { path = "crates/ed-core" }
@@ -18,6 +19,7 @@ ed-lua = { path = "crates/ed-lua" }
 ed-proto = { path = "crates/ed-proto" }
 ed-syntax = { path = "crates/ed-syntax" }
 nvim-bridge = { path = "crates/nvim-bridge" }
+preview = { path = "crates/preview" }
 term = { path = "crates/term" }
 anyhow = "1"
 log = "0.4"

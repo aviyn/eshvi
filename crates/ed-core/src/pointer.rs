@@ -12,6 +12,9 @@ impl Core {
         if !self.views.contains_key(&view) {
             return;
         }
+        if press != Press::Add || view != self.active {
+            self.one_cursor();
+        }
         self.cancel();
         // A drag that began in one split stays there.
         if press != Press::Drag {
@@ -33,6 +36,7 @@ impl Core {
                     _ => {}
                 }
             }
+            Press::Add => self.toggle_cursor(at),
             Press::Extend | Press::Drag => {
                 if !self.view().state.mode().is_visual() {
                     let from = self.view().cursor;
@@ -90,6 +94,7 @@ impl Core {
 
     /// End whatever is being typed or selected.
     pub(crate) fn end_typing(&mut self) {
+        self.one_cursor();
         self.cancel();
         self.end_visual();
         self.leave_insert();
@@ -99,7 +104,7 @@ impl Core {
     fn put_cursor(&mut self, at: usize) {
         if matches!(self.view().state.mode(), Mode::Insert | Mode::Replace) {
             // (A key that moves ends what `.` repeats, and begins a new insertion.)
-            self.press(Key::Left);
+            self.do_one(Key::Left);
             self.keys.insert_start = at;
             let view = self.view_mut();
             (view.cursor, view.want) = (at, None);
@@ -155,6 +160,10 @@ impl Core {
 
     /// Put the cursor of `id` on `line`: in the column it was in, or in column `x`.
     pub(crate) fn put_in_view(&mut self, id: ViewId, line: usize, x: Option<u32>) {
+        // (Of several, one alone doesn't go.)
+        if self.cursors.as_ref().is_some_and(|c| c.view == id) {
+            return;
+        }
         // (Its file may be another than the active split's.)
         let active = std::mem::replace(&mut self.active, id);
         self.keys.column = x.map_or_else(|| self.column(), |x| x as f32);

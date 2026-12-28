@@ -2,8 +2,10 @@
 
 mod app;
 mod config;
+mod design;
 mod folders;
 mod menu;
+mod outside;
 mod page;
 mod preview;
 mod setup;
@@ -36,6 +38,16 @@ impl Opening {
         let here = cwd.filter(|c| c.parent().is_some() && c != home);
         let real = |p: PathBuf| p.canonicalize().unwrap_or(p);
         Ok(Self { folder: folders.pop().or(here).map(real), files })
+    }
+}
+
+impl Opening {
+    /// With what it was opened with from the Finder.
+    fn with(mut self, paths: Vec<PathBuf>) -> Self {
+        let (folders, files): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| p.is_dir());
+        self.folder = folders.into_iter().next().or(self.folder);
+        self.files.extend(files);
+        self
     }
 }
 
@@ -79,7 +91,12 @@ fn main() -> anyhow::Result<()> {
             .with_title_shown(!app::title::OURS),
         ..Default::default()
     };
-    eframe::run_native("Eshvi", options, Box::new(move |cc| Ok(Box::new(app::App::new(&cc.egui_ctx, folders, opening))))).map_err(|e| anyhow::anyhow!("{e}"))
+    let event_loop = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event().build()?;
+    let outside = outside::Outside::default();
+    outside.listen();
+    let creator = move |cc: &eframe::CreationContext| -> Result<Box<dyn eframe::App>, _> { Ok(Box::new(app::App::new(&cc.egui_ctx, folders, opening, outside))) };
+    let mut app = eframe::create_native("Eshvi", options, Box::new(creator), &event_loop);
+    Ok(event_loop.run_app(&mut app)?)
 }
 
 #[cfg(test)]

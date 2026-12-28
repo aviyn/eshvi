@@ -2,7 +2,7 @@
 //! messages with the UI thread over channels. The UI never awaits RPC.
 
 pub mod gui;
-mod ide;
+mod ide_lua;
 pub use ide::remove_stale_ide_locks;
 pub mod parse;
 
@@ -480,7 +480,7 @@ impl Handler for NvimHandler {
             // decisions.
             "eshvi_ide_selection" | "eshvi_ide_mention" | "eshvi_ide_diff" => {
                 if let (Some(ide), Some(params)) = (self.ide.get(), args.first()) {
-                    let params = ide::to_json(params);
+                    let params = ide_lua::to_json(params);
                     match name.as_str() {
                         "eshvi_ide_selection" => ide.selection_changed(params),
                         "eshvi_ide_mention" => {
@@ -711,7 +711,7 @@ async fn run(
         // through CLAUDE_CODE_SSE_PORT.
         let mut env = Vec::new();
         let cwd = nvim.call_function("getcwd", vec![]).await.ok().and_then(|v| v.as_str().map(str::to_owned));
-        match ide::Ide::start(nvim.clone(), cwd.into_iter().collect(), agent.ide_dir.clone()).await {
+        match ide::Ide::start(Arc::new(ide_lua::Lua(nvim.clone())), cwd.into_iter().collect(), agent.ide_dir.clone()).await {
             Ok(ide) => {
                 env.push(("CLAUDE_CODE_SSE_PORT".into(), Value::from(ide.port().to_string())));
                 env.push(("ENABLE_IDE_INTEGRATION".into(), Value::from("true")));
