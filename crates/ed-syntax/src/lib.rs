@@ -4,7 +4,7 @@
 //!
 //! `highlight` reads a text once; `Live` keeps a file's tree while it is edited.
 //!
-//! A few languages are compiled in. The others are installed when `init.lua` lists them
+//! A few languages are compiled in. The others are installed when the settings list them
 //! (`Languages::want`): downloaded, checked, compiled with the system's C compiler once, and
 //! kept for every later start. One that Eshvi doesn't know is added there too, with a grammar
 //! from a git repository or a folder (`Languages::add`).
@@ -50,7 +50,7 @@ pub struct Languages {
     /// instead of the grammar's.
     own: PathBuf,
     list: Vec<Listed>,
-    /// What `init.lua` says.
+    /// What the settings say.
     added: RwLock<Vec<Added>>,
     /// Where the listed grammars' archives are.
     from: String,
@@ -128,7 +128,7 @@ impl Languages {
         self.loaded.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// What `init.lua` says of languages, instead of what it said before. Their grammars are
+    /// What the settings say of languages, instead of what it said before. Their grammars are
     /// there once they are asked for (`want`).
     pub fn add(&self, languages: Vec<Added>) {
         let mut all: Vec<Added> = Vec::new();

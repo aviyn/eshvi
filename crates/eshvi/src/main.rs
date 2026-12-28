@@ -7,6 +7,7 @@ mod folders;
 mod menu;
 mod page;
 mod preview;
+mod settings;
 mod setup;
 mod splits;
 mod text;
@@ -111,5 +112,5 @@ fn app_for_terminals(folders: Folders) -> anyhow::Result<()> {
 
 /// Where the open windows are noted (`[session] auto`).
 fn last_windows(folders: &Folders) -> Option<LastWindows> {
-    config::Config::load(&folders.config_toml()).0.session.auto.then(|| LastWindows::load_from(folders.windows()))
+    settings::Settings::of(&settings::Files::read(folders)).settings.config.session.auto.then(|| LastWindows::load_from(folders.windows()))
 }

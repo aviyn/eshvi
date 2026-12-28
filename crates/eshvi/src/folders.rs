@@ -39,13 +39,18 @@ impl Folders {
 
     /// Whether they hold what Eshvi-n left. The same rule as its `--move-old-folders`
     /// (`eshvi-n/src/old_folders.rs`), so what is found here is what that moves: Neovim's folder,
-    /// or settings with no `init.lua` beside them (Eshvi makes that first).
+    /// or settings with nothing of Eshvi's.
     pub fn eshvi_ns(&self) -> Option<InTheWay> {
         let there = |p: PathBuf| p.symlink_metadata().is_ok();
-        let settings = there(self.config.join("config.toml")) && !there(self.config.join("init.lua"));
+        let settings = host::whose::is_eshvi_ns(&self.config);
         let folder = if settings { Some(&self.config) } else { [&self.config, &self.data, &self.state].into_iter().find(|d| there(d.join("nvim"))) }?;
         let installed = [PathBuf::from("/Applications"), self.home.join("Applications")].into_iter().map(|a| a.join("Eshvi-n.app/Contents/MacOS/eshvi-n")).find(|p| p.is_file());
         Some(InTheWay { folder: self.show(folder), command: installed.map(|p| format!("{} --move-old-folders", quoted(&p))) })
+    }
+
+    /// Where the settings are: these two files, and the folders below.
+    pub fn settings(&self) -> &Path {
+        &self.config
     }
 
     pub fn init_lua(&self) -> PathBuf {
@@ -119,11 +124,11 @@ impl Folders {
         &self.home
     }
 
-    /// Make the settings' files where there are none: `init.lua` first (`eshvi_ns`). The app's
-    /// plugins are put there to be read and changed, if there is no folder for them.
+    /// Make `config.toml` if there is none. The app's plugins are put there to be read and
+    /// changed, if there is no folder for them. (`init.lua` is the user's to make.)
     pub fn make_settings(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.config)?;
-        let mut files = vec![(self.init_lua(), crate::config::NEW_INIT), (self.config_toml(), crate::config::NEW)];
+        let mut files = vec![(self.config_toml(), crate::config::NEW)];
         let plugins = self.plugins();
         if plugins.symlink_metadata().is_err() {
             std::fs::create_dir(&plugins)?;
@@ -231,7 +236,7 @@ mod tests {
         std::fs::write(folders.config_toml(), "theme = \"day\"").unwrap();
         folders.make_settings().unwrap();
         assert_eq!(std::fs::read_to_string(folders.config_toml()).unwrap(), "theme = \"day\"");
-        assert_eq!(std::fs::read_to_string(folders.init_lua()).unwrap(), crate::config::NEW_INIT);
+        assert!(!folders.init_lua().exists());
         // (One that was thrown away doesn't come back as a file.)
         let sort = folders.plugins().join("sort.lua");
         assert!(std::fs::read_to_string(&sort).unwrap().contains("SortLines"));

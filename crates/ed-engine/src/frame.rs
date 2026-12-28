@@ -61,6 +61,7 @@ fn view_frame(core: &Core, colors: &Colors, changes: &Changes, help: &Help, view
     }
     let (skipped_rows, left) = core.skipped(view);
     let look = core.look(view);
+    let cursors = core.cursors(view);
     Some(ViewFrame {
         view,
         file,
@@ -74,9 +75,10 @@ fn view_frame(core: &Core, colors: &Colors, changes: &Changes, help: &Help, view
         wrap: look.wrap,
         number: look.number,
         relative_number: look.relativenumber,
-        cursor_line: look.cursorline,
-        within: core.cursors(view).first().map_or(vec![], |c| help.within(file, c.pos)),
-        cursors: core.cursors(view),
+        // (What is selected would hardly be seen on it.)
+        cursor_line: look.cursorline && cursors.iter().all(|c| c.selection.is_none()),
+        within: cursors.first().map_or(vec![], |c| help.within(file, c.pos)),
+        cursors,
         scopes: core.scopes(view),
         jump: leap.map(|l| l.places.into_iter().filter_map(|(place, letter)| Some((place.end, letter?))).collect()),
         lines,

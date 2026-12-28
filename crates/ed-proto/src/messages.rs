@@ -54,16 +54,17 @@ pub enum Command {
     Recover { file: FileId, restore: bool },
     /// The window's folders, its own first.
     Workspace(Vec<PathBuf>),
-    /// What `init.lua` sets: the arguments of `:set`, and keys.
+    /// What the settings say: the arguments of `:set`, and keys.
     Configure { set: Vec<String>, keymaps: Vec<Keymap> },
-    /// Load the plugins again, but for these (`plugin.disable` in `init.lua`). There are none
-    /// before the first of this.
-    Plugins { disabled: Vec<String> },
+    /// Load the plugins again, but for these (`[plugins] disabled`). There are none before the
+    /// first of this. `init`: the code of `init.lua`, if its keymaps run functions, and the
+    /// settings that it reads.
+    Plugins { disabled: Vec<String>, init: Option<(String, Value)> },
     /// The answer to `MacroExists`: write over it.
     SaveMacro { from: char, to: String },
     /// A language can be colored now that couldn't be before, or is another one.
     LanguagesChanged,
-    /// The language servers that `init.lua` adds. Those that are as before go on.
+    /// The language servers there are. Those that are as before go on.
     Servers(Vec<Server>),
     /// Accept this item of the completion menu.
     Complete(usize),
@@ -184,7 +185,7 @@ pub struct Keymap {
     pub modes: String,
     pub keys: String,
     /// The keys it stands for, or a `:` command. With nothing here, `desc` is a name for all that
-    /// begins with `keys`.
+    /// begins with `keys`; without that too, they stand for nothing any more.
     pub to: String,
     /// What it does, if that was said.
     pub desc: String,

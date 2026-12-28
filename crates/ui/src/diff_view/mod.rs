@@ -37,7 +37,7 @@ pub use source::{compared, side_name, Coloring, FileSpec, Files, Mode, Request, 
 use source::{Done, Job, Loaded, Worker};
 
 /// How the lines are laid out (`[diff] layout`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Layout {
     /// One column, as `git diff` prints it.

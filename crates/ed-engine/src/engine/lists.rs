@@ -54,7 +54,7 @@ pub(super) fn one_line(text: &str) -> String {
     out
 }
 
-/// Keys as they are written in `init.lua`.
+/// Keys as they are written in the settings.
 pub(super) fn shown(keys: &[Key]) -> String {
     if let [Key::Char(':'), command @ .., Key::Enter] = keys {
         return format!(":{}", notation(command));

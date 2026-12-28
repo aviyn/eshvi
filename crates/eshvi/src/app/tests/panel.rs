@@ -132,6 +132,22 @@ fn the_panel_is_as_high_as_it_is_dragged() {
     assert_eq!((w.panel_view(), w.w().focus), (None, Focus::Editor));
 }
 
+/// egui would go to the next button with it.
+#[test]
+fn tab_is_for_the_terminals_program() {
+    let home = home(SHELL);
+    let mut w = home.open(&["a.txt"]);
+    w.key(Key::Backtick, ctrl(Modifiers::NONE));
+    w.line("cat -vet");
+    w.typed("a");
+    w.key(Key::Tab, Modifiers::NONE);
+    w.typed("b");
+    w.key(Key::Tab, Modifiers::SHIFT);
+    w.typed("c");
+    w.key(Key::Enter, Modifiers::NONE);
+    w.until("it got them", |w| says(w).contains("a^Ib^[[Zc$"));
+}
+
 #[test]
 fn a_file_named_in_a_terminal_opens_there() {
     let home = home(SHELL);

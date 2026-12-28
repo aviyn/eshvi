@@ -48,7 +48,7 @@ pub use cells::{places, Cells, Place, Shows};
 pub use commands::{built_in, new_name, About, Takes};
 pub use following::{goes_on, FOLLOWING, OBJECTS};
 pub use lists::{Marked, Undoable};
-pub use options::{Indent, Look, Options};
+pub use options::{Indent, Look, Options, Setting};
 pub use registers::{Clipboard, Private};
 pub use scripts::{Bound, Call, Kind, Scripts};
 pub use search::Style;

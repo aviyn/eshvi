@@ -1,7 +1,7 @@
 //! One app with several windows, each on a folder or on some files: the event loop that they
 //! share (`run`), what they know of each other (`open_windows`), later starts that hand their
 //! window to the app that runs (`join`), the windows of the last time (`last_windows`), and
-//! whose menus are the app's (`menus`).
+//! whose menus are the app's (`menus`). And whose settings a folder has (`whose`).
 
 pub mod join;
 pub mod last_windows;
@@ -9,6 +9,7 @@ pub mod last_windows;
 pub mod menus;
 pub mod open_windows;
 mod run;
+pub mod whose;
 #[cfg(test)]
 mod testing;
 

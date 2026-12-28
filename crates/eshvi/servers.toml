@@ -1,0 +1,28 @@
+# The language servers that Eshvi knows. Those whose programs there are get used; config.toml can
+# say more about each, or something else, by the same names.
+
+[rust_analyzer]
+cmd = ["rust-analyzer"]
+filetypes = ["rust"]
+# (A workspace has one Cargo.lock, and many a Cargo.toml.)
+root_markers = ["Cargo.lock", "Cargo.toml", ".git"]
+
+[clangd]
+cmd = ["clangd"]
+filetypes = ["c", "cpp"]
+root_markers = ["compile_commands.json", "compile_flags.txt", ".clangd", ".git"]
+
+[pylsp]
+cmd = ["pylsp"]
+filetypes = ["python"]
+root_markers = ["pyproject.toml", "setup.py", "requirements.txt", ".git"]
+
+[lua_ls]
+cmd = ["lua-language-server"]
+filetypes = ["lua"]
+root_markers = [".luarc.json", ".luarc.jsonc", ".git"]
+
+[slang_server]
+cmd = ["slang-server"]
+filetypes = ["systemverilog"]
+root_markers = [".slang", ".git"]

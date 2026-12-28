@@ -24,7 +24,7 @@ use ed_proto::{Command, Event, Layout};
 use ed_syntax::Languages;
 
 pub use clipboard::System;
-pub use ed_core::{places, Cells, Clipboard, Place, Private, Shows};
+pub use ed_core::{places, Cells, Clipboard, Options, Place, Private, Setting, Shows};
 pub use ed_lsp::program;
 
 /// What an engine starts with.

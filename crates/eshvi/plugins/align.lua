@@ -3,7 +3,7 @@
 -- gA and a motion does the same for "=": gAip, or gA for what is selected.
 --
 -- It comes with Eshvi, which has it also without this file; a file of this name in the folder
--- plugins beside init.lua is used instead. plugin.disable("align") in init.lua leaves it out.
+-- plugins beside init.lua is used instead. [plugins] disabled in config.toml leaves it out.
 
 -- Where `sign` is in `line`, if it is there. "=" isn't "==" or "<=".
 local function place(line, sign)

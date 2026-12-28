@@ -65,7 +65,7 @@ pub enum Action {
 }
 
 /// How the children of a node are ordered.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Sort {
     /// As the source gave them: their place in the file.

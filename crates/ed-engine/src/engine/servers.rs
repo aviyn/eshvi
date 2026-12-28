@@ -28,7 +28,7 @@ type AllProblems = Vec<(PathBuf, Vec<Diagnostic>)>;
 /// The language servers, what they were asked, and what of theirs is shown.
 pub struct Help {
     pub servers: Servers,
-    /// As `init.lua` has them.
+    /// As the settings have them.
     list: Vec<Server>,
     waiting: Vec<Waiting>,
     pub menu: Option<Menu>,

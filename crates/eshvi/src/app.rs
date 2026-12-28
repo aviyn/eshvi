@@ -14,6 +14,7 @@ mod markdown;
 mod next_keys;
 mod notice;
 mod outline;
+mod pace;
 mod panels;
 mod pickers;
 mod session;
@@ -29,7 +30,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ed_engine::{Cells, Clipboard, Engine, Start, System};
-use ed_proto::{Command, Do, Event, FileId, Frame, Keymap, List, Mode, Pane, Panel, Pos, Tab, Unsaved, ViewFrame, ViewId};
+use ed_proto::{Command, Do, Event, FileId, Frame, List, Mode, Pane, Panel, Pos, Tab, Unsaved, ViewFrame, ViewId};
 use ed_syntax::Languages;
 use egui::{Rect, Vec2};
 use host::open_windows::Task;
@@ -54,6 +55,7 @@ use ui::style::{self, Chrome};
 use ui::title_bar::LayoutToggle;
 
 use crate::config::Config;
+use crate::settings::{Files, Settings};
 use crate::folders::Folders;
 use crate::menu::{Act, Chosen, ItemState, MenuBar};
 use crate::preview::Previews;
@@ -126,6 +128,9 @@ pub struct Window {
     recent: windows::Recent,
 
     config: Config,
+    /// What the files say, as it was last read. (`config` is what is in use.)
+    settings: Settings,
+    files: Files,
     theme: Arc<Theme>,
     fonts: GridFonts,
     /// Installed, and usable once egui has loaded them.
@@ -157,6 +162,7 @@ pub struct Window {
     scroll_clock: Option<Instant>,
     /// When the mouse last scrolled.
     scrolled: Option<Instant>,
+    pace: pace::Pace,
     blink: Blink,
     scrollbars: Scrollbars,
 
@@ -247,7 +253,9 @@ fn repaint(ctx: &egui::Context) -> impl Fn() + Clone + Send + Sync + 'static {
 
 impl Window {
     pub fn new(ctx: &egui::Context, folders: Folders, mut opening: Opening, clipboard: Box<dyn Clipboard>, seat: Seat) -> Self {
-        let (config, wrong) = Config::load(&folders.config_toml());
+        let files = Files::read(&folders);
+        let read = Settings::of(&files);
+        let config = read.settings.config.clone();
         // (Another window can have that one.)
         if opening.folder.is_none() && opening.files.is_empty() && seat.alone() && config.session.auto {
             opening.folder = session::recent(&folders).next();
@@ -267,8 +275,7 @@ impl Window {
             languages: languages.clone(),
             wake: Box::new(repaint(ctx)),
         });
-        let setup = Setup::new(folders.init_lua(), folders.home().to_owned(), languages.clone(), repaint(ctx));
-        setup.run();
+        let setup = Setup::new(folders.settings().to_owned(), folders.home().to_owned(), languages.clone(), repaint(ctx));
         preview::install(ctx);
         preview::web_images::set_enabled(config.preview.web_images);
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -307,8 +314,9 @@ impl Window {
             sizes: HashMap::new(),
             scroll_clock: None,
             scrolled: None,
-            blink: Blink::new(config.cursor_blink),
-            scrollbars: Scrollbars::new(config.scrollbar),
+            pace: pace::Pace::default(),
+            blink: Blink::new(config.editor.cursor_blink),
+            scrollbars: Scrollbars::new(config.editor.scrollbar),
             drag: None,
             clicks: input::Clicks::default(),
             wheel: None,
@@ -354,6 +362,8 @@ impl Window {
             folder: None,
             theme: Arc::new(theme),
             config,
+            settings: Settings::default(),
+            files,
             folders,
         };
         window.keys.alt_is_meta = window.config.alt_is_meta;
@@ -361,7 +371,8 @@ impl Window {
         window.size_panels();
         window.set_outline();
         window.offer_agents(ctx);
-        [wrong, no_theme, note].into_iter().flatten().for_each(|w| window.complain(&w));
+        read.wrong.into_iter().chain(no_theme).chain(note).for_each(|w| window.complain(&w));
+        window.use_settings(read.settings, true);
         if let Some(folder) = opening.folder {
             window.show_folder(ctx, folder);
         }
@@ -418,13 +429,52 @@ impl Window {
         self.size_panels();
     }
 
-    /// Read `config.toml` and the theme again, and take over what is different.
-    fn read_config(&mut self, ctx: &egui::Context) {
-        let (config, wrong) = Config::load(&self.folders.config_toml());
-        if let Some(wrong) = wrong {
-            // (What there was stays.)
-            return self.complain(&wrong);
+    /// Read the settings and the theme again, and take over what is different, or with `all` also
+    /// what isn't.
+    fn read_settings(&mut self, ctx: &egui::Context, all: bool) {
+        let files = Files::read(&self.folders);
+        if files != self.files || all {
+            let read = Settings::of(&files);
+            self.files = files;
+            read.wrong.iter().for_each(|w| self.complain(w));
+            // (What there was stays, while half of it is written.)
+            if !read.broken {
+                self.use_settings(read.settings, all);
+            } else if all {
+                self.load_plugins();
+            }
+            if all {
+                self.editor.push_message("echo", if read.broken { "The plugins were read again. The settings are as before, until config.toml is right" } else { "The settings and plugins were read again" });
+            }
         }
+        self.read_config(ctx, self.settings.config.clone());
+    }
+
+    /// What the engine and the languages have to do with. (Only what is different: `:set` is for
+    /// as long as nothing else is said.)
+    fn use_settings(&mut self, new: Settings, all: bool) {
+        let old = std::mem::replace(&mut self.settings, new);
+        let new = &self.settings;
+        let set: Vec<String> = new.set.iter().filter(|arg| all || !old.set.contains(arg)).cloned().collect();
+        if all || !set.is_empty() || old.keymaps != new.keymaps {
+            self.send(Command::Configure { set, keymaps: new.keymaps.clone() });
+        }
+        if all || (&old.disabled, &old.init) != (&new.disabled, &new.init) {
+            self.load_plugins();
+        }
+        if all || old.servers != new.servers {
+            self.send(Command::Servers(design::with_svtrace(new.servers.clone())));
+        }
+        if all || (&old.languages, &old.grammars, old.auto_install) != (&new.languages, &new.grammars, new.auto_install) {
+            self.setup.use_settings(new);
+        }
+    }
+
+    fn load_plugins(&self) {
+        self.send(Command::Plugins { disabled: self.settings.disabled.clone(), init: self.settings.init.clone() });
+    }
+
+    fn read_config(&mut self, ctx: &egui::Context, config: Config) {
         let (theme, wrong) = load_theme(&self.folders, &config);
         match wrong {
             Some(wrong) => self.complain(&wrong),
@@ -439,8 +489,8 @@ impl Window {
         }
         let old = std::mem::replace(&mut self.config, config);
         self.keys.alt_is_meta = self.config.alt_is_meta;
-        self.blink.enabled = self.config.cursor_blink;
-        self.scrollbars.mode = self.config.scrollbar;
+        self.blink.enabled = self.config.editor.cursor_blink;
+        self.scrollbars.mode = self.config.editor.scrollbar;
         if old.diff != self.config.diff {
             self.diff_layout = self.config.diff.layout;
         }
@@ -474,11 +524,6 @@ impl Window {
         }
         for news in self.setup.hear() {
             match news {
-                News::Init { set, keymaps, servers, disabled } => {
-                    self.configure(set, keymaps);
-                    self.send(Command::Plugins { disabled });
-                    self.send(Command::Servers(design::with_svtrace(servers)));
-                }
                 News::Languages => {
                     self.send(Command::LanguagesChanged);
                     self.diff_colors = None;
@@ -507,10 +552,6 @@ impl Window {
         self.follow_session(ctx);
         self.follow_design(ctx);
         self.follow_history(ctx);
-    }
-
-    fn configure(&self, set: Vec<String>, keymaps: Vec<Keymap>) {
-        self.send(Command::Configure { set, keymaps });
     }
 
     fn event(&mut self, ctx: &egui::Context, event: Event) {
@@ -578,11 +619,7 @@ impl Window {
             Event::ServerSaid { method, params, .. } => self.design.said(&method, &params),
             Event::Leave(side) => self.leave_text(side),
             Event::ProblemList(files) => self.set_problems(&files),
-            Event::ConfigReload => {
-                self.editor.push_message("echo", "The settings and plugins were read again");
-                self.setup.run();
-                self.read_config(ctx);
-            }
+            Event::ConfigReload => self.read_settings(ctx, true),
             Event::MacroExists { from, to } => self.ask(dialogs::Question::Macro { from, to }),
             Event::Pick(picker) => self.pick(ctx, picker),
             Event::PickerItems { id, items } => self.found(id, items),
@@ -619,10 +656,10 @@ impl Window {
     /// another window.)
     fn setting_saved(&mut self, ctx: &egui::Context, path: &Path) -> bool {
         let is = |p: PathBuf| p == path || p.canonicalize().is_ok_and(|p| path.canonicalize().is_ok_and(|q| p == q));
-        if is(self.folders.init_lua()) || path.starts_with(self.folders.plugins()) {
-            self.setup.run();
-        } else if is(self.folders.config_toml()) || path.starts_with(self.folders.themes()) {
-            self.read_config(ctx);
+        if path.starts_with(self.folders.plugins()) {
+            self.load_plugins();
+        } else if is(self.folders.init_lua()) || is(self.folders.config_toml()) || path.starts_with(self.folders.themes()) {
+            self.read_settings(ctx, false);
         } else if let Ok(query) = path.strip_prefix(self.folders.languages()) {
             // (`<name>/highlights.scm`)
             let name = query.parent().and_then(Path::to_str).filter(|n| !n.is_empty());

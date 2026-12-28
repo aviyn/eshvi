@@ -1,7 +1,7 @@
 //! Grid rendering. `GridRenderer` hides the text backend so the egui
 //! painter implementation can later be swapped for cosmic-text + glyphon.
 
-use std::collections::HashMap;
+use std::collections::hash_map::{Entry, HashMap};
 use std::sync::Arc;
 
 use egui::text::{CCursor, LayoutJob, TextFormat};
@@ -385,6 +385,10 @@ pub trait GridRenderer {
     /// another line while the text moves.
     fn begin_scroll(&mut self, scrolled: grid::Scrolled);
 
+    /// How a row of the last frame looks if it scrolls out now. Call before `begin_scroll`: the
+    /// line that the cursor was in isn't the cursor's while it glides away.
+    fn leave_as(&mut self, ctx: &egui::Context, editor: &Editor, grid: u64, row: usize, cells: &[Cell]);
+
     /// Stop any glide of a grid: it's shown where it is.
     fn end_scroll(&mut self, grid: u64);
 
@@ -477,11 +481,53 @@ impl RowLayout {
     }
 }
 
+/// Text in one look, within a row.
+#[derive(PartialEq, Eq, Hash)]
+struct Run {
+    text: String,
+    fg: Color32,
+    bold: bool,
+    italic: bool,
+}
+
+/// The runs laid out lately: a row that changes has most of them still, and
+/// asking egui for each again took the most time of a scroll with relative
+/// line numbers.
+#[derive(Default)]
+struct Runs {
+    new: HashMap<Run, Pieces>,
+    /// Those of a while ago: one that isn't asked for goes with them.
+    old: HashMap<Run, Pieces>,
+}
+
+/// A run's galleys, and where each is from its start.
+type Pieces = Vec<(f32, Arc<Galley>)>;
+
+/// So many runs are new ones, until they are old (several screens have them).
+const MANY_RUNS: usize = 4000;
+
+impl Runs {
+    fn get(&mut self, run: Run, layout: impl FnOnce(&Run) -> Pieces) -> &Pieces {
+        if self.new.len() >= MANY_RUNS && !self.new.contains_key(&run) {
+            self.old = std::mem::take(&mut self.new);
+        }
+        let old = &mut self.old;
+        match self.new.entry(run) {
+            Entry::Occupied(there) => there.into_mut(),
+            Entry::Vacant(free) => {
+                let pieces = old.remove(free.key()).unwrap_or_else(|| layout(free.key()));
+                free.insert(pieces)
+            }
+        }
+    }
+}
+
 pub struct EguiGridRenderer {
     fonts: GridFonts,
     linespace: f32,
     metrics: CellMetrics,
     rows: HashMap<u64, Vec<Option<RowLayout>>>,
+    runs: Runs,
     /// Bars keyed by (grid, row, col_start, col_end).
     status_rows: HashMap<(u64, usize, usize, usize), BarLayout>,
     /// The bars painted since the last `begin_frame`: the others are dropped
@@ -501,15 +547,14 @@ pub struct EguiGridRenderer {
 }
 
 /// A scroll being animated: rows `top..bot` are drawn `offset` rows from
-/// where they are (easing to 0); rows that scrolled out of the region are
-/// drawn from `old`, the layouts from before the latest scroll of `shift`
-/// rows.
+/// where they are (easing to 0); rows that scrolled out of the region, and
+/// are still to be seen while it glides, are drawn from `gone`: where they
+/// would be now, and how they looked.
 struct ScrollAnim {
     top: usize,
     bot: usize,
     offset: f32,
-    shift: i64,
-    old: Vec<Option<RowLayout>>,
+    gone: Vec<(i64, RowLayout)>,
 }
 
 /// How fast scrolling eases: the offset's time constant in seconds (≈95%
@@ -525,6 +570,7 @@ impl EguiGridRenderer {
             linespace: 0.0,
             metrics,
             rows: HashMap::new(),
+            runs: Runs::default(),
             status_rows: HashMap::new(),
             status_seen: Default::default(),
             hl_generation: u64::MAX,
@@ -547,6 +593,7 @@ impl EguiGridRenderer {
 
     fn invalidate_all(&mut self) {
         self.rows.clear();
+        self.runs = Runs::default();
         self.status_rows.clear();
     }
 
@@ -606,19 +653,19 @@ impl EguiGridRenderer {
         }
     }
 
-    fn layout_row(&self, ctx: &egui::Context, editor: &Editor, cells: &[Cell], version: u64, floor: Option<&ContrastFloor>) -> RowLayout {
+    fn layout_row(&mut self, ctx: &egui::Context, editor: &Editor, cells: &[Cell], version: u64, floor: Option<&ContrastFloor>) -> RowLayout {
         let cw = self.metrics.width;
         let defaults = &editor.default_colors;
         let default_bg = rgb(defaults.bg);
 
         let mut backgrounds: Vec<(f32, f32, Color32)> = Vec::new();
         let mut decos: Vec<Deco> = Vec::new();
-        let mut jobs: Vec<(f32, LayoutJob)> = Vec::new();
+        let mut found: Vec<(f32, Run)> = Vec::new();
         let mut tiles: Vec<(usize, Tile)> = Vec::new();
 
         // Current text run: (start col, hl id, text).
         let mut run: Option<(usize, u64, String)> = None;
-        let flush_run = |run: &mut Option<(usize, u64, String)>, jobs: &mut Vec<(f32, LayoutJob)>| {
+        let flush_run = |run: &mut Option<(usize, u64, String)>, found: &mut Vec<(f32, Run)>| {
             if let Some((col, hl_id, text)) = run.take() {
                 if text.trim().is_empty() {
                     return;
@@ -630,16 +677,23 @@ impl EguiGridRenderer {
                     let bg = blended(rgb(colors.bg), attr.blend);
                     fg = floor.apply(fg, if bg == default_bg { None } else { Some(bg) });
                 }
-                let fmt = self.text_format(fg, attr.bold, attr.italic);
-                jobs.push((col as f32 * cw, LayoutJob::single_section(text, fmt)));
+                found.push((col as f32 * cw, Run { text, fg, bold: attr.bold, italic: attr.italic }));
             }
         };
 
         let mut col = 0;
+        // (Most cells look like the one before them.)
+        let look = |hl_id: u64| {
+            let attr = editor.hl_attr(hl_id);
+            (hl_id, attr, attr.colors(defaults))
+        };
+        let mut last = look(0);
         while col < cells.len() {
             let cell = &cells[col];
-            let attr = editor.hl_attr(cell.hl_id);
-            let colors = attr.colors(defaults);
+            if last.0 != cell.hl_id {
+                last = look(cell.hl_id);
+            }
+            let (_, attr, colors) = last;
             let width = if cells.get(col + 1).is_some_and(|c| c.text.is_empty()) { 2 } else { 1 };
             let x0 = col as f32 * cw;
             let x1 = (col + width) as f32 * cw;
@@ -656,28 +710,28 @@ impl EguiGridRenderer {
             let left = tiles.last().filter(|(c, _)| c + 1 == col).map(|&(_, t)| t);
             if let Some(tile) = images::tile(&cell.text, attr.foreground.unwrap_or(0), attr.special.unwrap_or(0), left) {
                 tiles.push((col, tile));
-                flush_run(&mut run, &mut jobs);
+                flush_run(&mut run, &mut found);
                 col += width;
                 continue;
             }
 
             if cell.text == "▎" {
                 decos.push(Deco { kind: DecoKind::Bar, x0, x1: x0 + cw / 4.0, color: rgb(colors.fg) });
-                flush_run(&mut run, &mut jobs);
+                flush_run(&mut run, &mut found);
                 col += width;
                 continue;
             }
 
             if let Some(open) = CHEVRONS.iter().position(|c| cell.text == *c) {
                 decos.push(Deco { kind: DecoKind::Chevron(open == 1), x0, x1, color: rgb(colors.fg) });
-                flush_run(&mut run, &mut jobs);
+                flush_run(&mut run, &mut found);
                 col += width;
                 continue;
             }
 
             if cell.text == GUIDE {
                 decos.push(Deco { kind: DecoKind::Guide, x0, x1, color: rgb(colors.fg) });
-                flush_run(&mut run, &mut jobs);
+                flush_run(&mut run, &mut found);
                 col += width;
                 continue;
             }
@@ -713,35 +767,34 @@ impl EguiGridRenderer {
             match &mut run {
                 Some((_, hl, text)) if simple && *hl == cell.hl_id && text.is_ascii() => text.push_str(&cell.text),
                 _ => {
-                    flush_run(&mut run, &mut jobs);
+                    flush_run(&mut run, &mut found);
                     run = Some((col, cell.hl_id, text_glyph(&cell.text).to_owned()));
                     if !simple {
-                        flush_run(&mut run, &mut jobs);
+                        flush_run(&mut run, &mut found);
                     }
                 }
             }
             col += width;
         }
-        flush_run(&mut run, &mut jobs);
+        flush_run(&mut run, &mut found);
 
-        let runs = ctx.fonts_mut(|f| {
-            let mut runs = Vec::with_capacity(jobs.len());
-            for (x, job) in jobs {
-                let galley = f.layout_job(job.clone());
+        let mut known = std::mem::take(&mut self.runs);
+        let mut runs = Vec::with_capacity(found.len());
+        for (x, run) in found {
+            let pieces = known.get(run, |run| ctx.fonts_mut(|f| {
+                let format = self.text_format(run.fg, run.bold, run.italic);
+                let galley = f.layout_job(LayoutJob::single_section(run.text.clone(), format.clone()));
                 if on_cells(&galley, cw) {
-                    runs.push((Vec2::new(x, 0.0), galley));
-                    continue;
+                    return vec![(0.0, galley)];
                 }
                 // Shaping moved characters off their cells (a ligature with
                 // its own width): one character per cell instead.
-                let format = job.sections.first().map(|s| s.format.clone()).unwrap_or_default();
-                for (i, ch) in job.text.chars().enumerate() {
-                    let one = LayoutJob::single_section(ch.to_string(), format.clone());
-                    runs.push((Vec2::new(x + i as f32 * cw, 0.0), f.layout_job(one)));
-                }
-            }
-            runs
-        });
+                let one = |ch: char| LayoutJob::single_section(ch.to_string(), format.clone());
+                run.text.chars().enumerate().map(|(i, ch)| (i as f32 * cw, f.layout_job(one(ch)))).collect()
+            }));
+            runs.extend(pieces.iter().map(|(from, galley)| (Vec2::new(x + from, 0.0), galley.clone())));
+        }
+        self.runs = known;
         RowLayout { version, backgrounds, runs, decos, col_x: None, masked: false, floor: floor.map(|f| f.base), tiles }
     }
 
@@ -1111,10 +1164,31 @@ impl GridRenderer for EguiGridRenderer {
             self.scrolls.remove(&s.grid);
             return;
         }
-        let offset = self.scrolls.get(&s.grid).filter(|a| (a.top, a.bot) == (s.top, s.bot)).map_or(0.0, |a| a.offset);
-        let old = self.rows.get(&s.grid).cloned().unwrap_or_default();
+        let before = self.scrolls.remove(&s.grid).filter(|a| (a.top, a.bot) == (s.top, s.bot));
+        let (offset, mut gone) = before.map_or((0.0, Vec::new()), |a| (a.offset, a.gone));
         let offset = (offset + s.rows as f32).clamp(-(height as f32), height as f32);
-        self.scrolls.insert(s.grid, ScrollAnim { top: s.top, bot: s.bot, offset, shift: s.rows, old });
+        let (top, bot) = (s.top as i64, s.bot as i64);
+        // Those of earlier scrolls too: while one follows the other, the
+        // offset is more than the latest.
+        gone.iter_mut().for_each(|(row, _)| *row -= s.rows);
+        let last = self.rows.get(&s.grid).into_iter().flatten().zip(0..).filter(|(_, row)| (top..bot).contains(row));
+        gone.extend(last.filter(|(_, row)| !(top..bot).contains(&(row - s.rows))).filter_map(|(l, row)| Some((row - s.rows, l.clone()?))));
+        gone.retain(|(row, _)| {
+            let at = *row as f32 + offset;
+            !(top..bot).contains(row) && at > top as f32 - 1.0 && at < bot as f32
+        });
+        self.scrolls.insert(s.grid, ScrollAnim { top: s.top, bot: s.bot, offset, gone });
+    }
+
+    fn leave_as(&mut self, ctx: &egui::Context, editor: &Editor, grid: u64, row: usize, cells: &[Cell]) {
+        if self.rows.get(&grid).and_then(|rows| rows.get(row)).is_none_or(Option::is_none) {
+            return;
+        }
+        // (Not the version of what is on the grid: that is laid out anew if it stays.)
+        let layout = self.layout_row(ctx, editor, cells, u64::MAX, None);
+        if let Some(row) = self.rows.get_mut(&grid).and_then(|rows| rows.get_mut(row)) {
+            *row = Some(layout);
+        }
     }
 
     fn end_scroll(&mut self, grid: u64) {
@@ -1288,15 +1362,22 @@ impl EguiGridRenderer {
 
         let ctx = painter.ctx().clone();
         let masked = border.is_some();
+        let fits = |l: &RowLayout, version: u64| {
+            l.version == version
+                && l.col_x.is_some() == style.proportional
+                && l.masked == masked
+                && l.floor == floor.as_ref().map(|f| f.base)
+        };
+        // Rows that were scrolled are laid out already, in another place.
+        // (Not those with a border's characters hidden: that is by the place.)
+        let moved: Vec<(usize, RowLayout)> = (0..grid.height())
+            .filter(|&row| !masked && cache[row].as_ref().is_none_or(|l| !fits(l, grid.row_version(row))))
+            .filter_map(|row| Some((row, cache.iter().flatten().find(|l| fits(l, grid.row_version(row)))?.clone())))
+            .collect();
+        moved.into_iter().for_each(|(row, layout)| cache[row] = Some(layout));
         for (row, slot) in cache.iter_mut().enumerate() {
             let version = grid.row_version(row);
-            let stale = slot.as_ref().is_none_or(|l| {
-                l.version != version
-                    || l.col_x.is_some() != style.proportional
-                    || l.masked != masked
-                    || l.floor != floor.as_ref().map(|f| f.base)
-            });
-            if stale {
+            if slot.as_ref().is_none_or(|l| !fits(l, version)) {
                 let cells: std::borrow::Cow<[Cell]> = match border {
                     Some(b) => b.mask_row(grid, row).into(),
                     None => grid.row(row).into(),
@@ -1315,7 +1396,7 @@ impl EguiGridRenderer {
         let skip_bg = |c: Color32| input_field || Some(c) == base_bg;
         // Scrolling: the region's rows glide from where they were, each
         // with its backgrounds (the cursorline too), clipped to the region;
-        // what scrolled into it is drawn from before (`old`).
+        // what scrolled out of it is drawn as it was (`gone`).
         let anim = self.scrolls.get(&grid_id);
         let paint_full = |p: &Painter, layout: &RowLayout, y: f32| {
             let last = layout.backgrounds.last().filter(|(_, x1, _)| (x1 - size.x).abs() < 0.5);
@@ -1346,13 +1427,8 @@ impl EguiGridRenderer {
                     paint_full(p, layout, top_left.y);
                 }
             }
-            // Old rows whose lines aren't on a row now: those that scrolled
-            // out.
-            for k in a.top..a.bot {
-                let now = k as i64 - a.shift;
-                let shown = now >= a.top as i64 && now < a.bot as i64;
-                let Some(layout) = a.old.get(k).and_then(Option::as_ref).filter(|_| !shown) else { continue };
-                let top_left = origin + Vec2::new(0.0, (now as f32 + a.offset) * m.height);
+            for (now, layout) in &a.gone {
+                let top_left = origin + Vec2::new(0.0, (*now as f32 + a.offset) * m.height);
                 for p in &clips {
                     self.paint_row(p, layout, top_left, &|c| Some(c) == base_bg, palette.as_ref());
                     paint_full(p, layout, top_left.y);
@@ -1554,6 +1630,29 @@ mod tests {
         });
         out.textures_delta.clear();
         assert_eq!(result, (true, false));
+    }
+
+    #[test]
+    fn runs_are_laid_out_once_while_they_are_asked_for() {
+        let mut runs = super::Runs::default();
+        let mut laid_out = 0;
+        let mut get = |runs: &mut super::Runs, text: String| {
+            runs.get(super::Run { text, fg: egui::Color32::WHITE, bold: false, italic: false }, |_| {
+                laid_out += 1;
+                Vec::new()
+            });
+            laid_out
+        };
+        get(&mut runs, "fn".into());
+        assert_eq!(get(&mut runs, "fn".into()), 1);
+        // One that is in use stays, and others don't add up.
+        let many = super::MANY_RUNS * 5;
+        for i in 0..many {
+            get(&mut runs, i.to_string());
+            get(&mut runs, "fn".into());
+        }
+        assert_eq!(get(&mut runs, "fn".into()), many + 1);
+        assert!(runs.new.len() + runs.old.len() <= 2 * super::MANY_RUNS);
     }
 
     #[test]

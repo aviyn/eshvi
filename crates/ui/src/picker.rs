@@ -391,7 +391,7 @@ pub struct BoxLayout {
 }
 
 /// Where the preview goes (`[picker] preview`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PreviewPlacement {
     /// Beside the list if it gets `PREVIEW_COLUMNS` there, else under it.

@@ -114,6 +114,12 @@ impl Win {
         }
     }
 
+    /// Read the settings that another program changed.
+    fn reload(&mut self) {
+        let ctx = self.h.ctx.clone();
+        self.h.state_mut().as_mut().unwrap().read_settings(&ctx, false);
+    }
+
     /// Let the engine answer whatever it was sent.
     fn settle(&mut self) {
         for _ in 0..12 {
@@ -456,6 +462,59 @@ fn the_wheel_and_the_bar_scroll() {
     let end = w.placed()[0].text.right_bottom() - Vec2::new(5.0, 2.0);
     w.click(end);
     w.until("the last line", |w| w.active().unwrap().lines.last().unwrap().number == 299);
+}
+
+/// While the wheel turns, frames have rows that aren't on the grid any more.
+#[test]
+fn the_wheel_leaves_no_holes_and_never_two_lines_of_the_cursor() {
+    let text: String = (1..=2000).map(|n| format!("line {n}\n")).collect();
+    let home = Home::new(&[("work/a.txt", &text)]);
+    let mut w = home.open(&["a.txt"]);
+    // (Another split stands still meanwhile.)
+    w.command("vs");
+    w.typed(":set cursorline scrolloff=3");
+    w.key(Key::Enter, Modifiers::NONE);
+    w.typed("1000Gzt");
+    w.until("the line shows", |w| w.active().unwrap().top_line > 900 && w.scroll_clock.is_none());
+    let area = w.placed()[0].text;
+    let height = w.w().renderer.metrics().height;
+    let (behind, current) = (rgb(w.w().theme.cursor_line()), rgb(w.w().theme.ui("line_number.current").fg.unwrap()));
+    w.to(area.center());
+    for (notches, wait) in [(-0.3, 25), (0.3, 25), (-1.0, 8), (1.0, 8)] {
+        let (mut rows, mut without) = (0, 0);
+        for _ in 0..40 {
+            w.event(Ev::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, notches), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Modifiers::NONE });
+            let top = w.w().active().unwrap().top_line;
+            w.h.step();
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            rows = rows.max(w.w().active().unwrap().top_line.abs_diff(top));
+            let (mut lines, mut numbers, mut backgrounds) = (Vec::new(), Vec::new(), Vec::new());
+            for shape in w.h.output().shapes.iter() {
+                match &shape.shape {
+                    egui::Shape::Text(t) if area.contains(t.pos + Vec2::new(1.0, 0.0)) || t.pos.y < area.min.y && t.pos.y > area.min.y - height => {
+                        if t.galley.text().trim_start().starts_with("line ") {
+                            lines.push(t.pos.y);
+                        } else if t.galley.job.sections.iter().any(|s| s.format.color == current) {
+                            numbers.push(t.galley.text().to_owned());
+                        }
+                    }
+                    egui::Shape::Rect(r) if r.fill == behind && r.rect.intersects(area) => backgrounds.push(r.rect.min.y),
+                    _ => {}
+                }
+            }
+            backgrounds.dedup();
+            without += usize::from(numbers.is_empty() && backgrounds.is_empty());
+            assert!(numbers.len() <= 1 && backgrounds.len() <= 1, "numbers {numbers:?}, lines at {backgrounds:?}");
+            lines.sort_by(f32::total_cmp);
+            assert!(lines[0] < area.min.y + height && *lines.last().unwrap() > area.max.y - 2.0 * height, "{} to {} of {area}", lines[0], lines.last().unwrap());
+            assert!(lines.windows(2).all(|l| l[1] - l[0] < 1.5 * height), "{lines:?}");
+        }
+        // The cursor can't be followed while it is fast.
+        if wait == 8 {
+            assert!(rows > 1 && without > 20, "{rows} {without}");
+        }
+        w.until("it stands still, and the cursor is there", |w| w.scroll_clock.is_none() && !w.shown.values().any(|s| s.lit.fast));
+    }
 }
 
 #[test]
@@ -804,16 +863,79 @@ fn settings_are_followed_when_they_are_saved() {
     w.until("the theme is another", |w| w.theme.background != night);
     // A mistake is said, and nothing changes.
     let day = w.w().theme.background;
-    w.typed("ggIx");
+    w.typed("ggI= ");
     w.key(Key::Escape, Modifiers::NONE);
     w.act(Act::Save);
-    assert!(w.message().contains("config.toml") && w.w().theme.background == day, "{}", w.message());
-    // And init.lua.
+    assert!(w.message().starts_with("config.toml:1: ") && w.w().theme.background == day, "{}", w.message());
+    // One that isn't known, or isn't right, is the only one that doesn't count.
+    w.typed("ggdGitheme = \"night\"\nfonts = 1\n[editor]\nwrap = 1\nnumber = false\n[keys.normal]\nQ = \":vs\"");
+    w.key(Key::Escape, Modifiers::NONE);
+    w.act(Act::Save);
+    let said = |w: &Window, text: &str| w.editor.messages.iter().any(|m| m.text() == text);
+    w.until("the others count", |w| w.theme.background == night && !w.active().unwrap().number);
+    assert!(said(w.w(), "config.toml:2: fonts: there is no such setting") && said(w.w(), "config.toml:4: editor.wrap: it is true or false"));
+    // And init.lua, which comes after it.
     w.typed(":e ~/x");
     w.key(Key::Escape, Modifiers::NONE);
-    home.write(".config/eshvi/init.lua", "treesitter.auto_install = false nonsense()");
-    w.h.state_mut().as_mut().unwrap().setup.run();
-    w.until("it is wrong", |w| w.editor.messages.iter().any(|m| m.text().starts_with("init.lua:1:")));
+    home.write(".config/eshvi/init.lua", "treesitter.auto_install = false\nconfig.theme = 'day' nonsense()");
+    w.reload();
+    w.until("it is wrong", |w| w.editor.messages.iter().any(|m| m.text().starts_with("init.lua:2:")));
+    assert!(w.w().theme.background == day, "what came before the mistake counts");
+}
+
+/// What was set in the meantime stays, unless the files say something else about that.
+#[test]
+fn only_what_is_different_in_the_settings_is_taken_over() {
+    let home = Home::new(&[("work/a.rs", "fn a() {}\n"), (".config/eshvi/config.toml", "[languages.rust]\nindent = 2\n"), (".config/eshvi/init.lua", "treesitter.auto_install = false\nset.tabstop = 4\nset.shiftwidth = 4")]);
+    let mut w = home.open(&["a.rs"]);
+    let look = |w: &Win| w.w().active().map(|v| (v.wrap, v.relative_number, v.number, v.tab)).unwrap();
+    w.command("set nowrap relativenumber");
+    assert_eq!(look(&w), (false, true, true, 2));
+    home.write(".config/eshvi/config.toml", "[languages.rust]\nindent = 2\n[keys.normal]\nQ = \":vs\"");
+    w.reload();
+    w.typed("Q");
+    w.until("the key is known", |w| w.splits.placed.len() == 2);
+    assert_eq!(look(&w), (false, true, true, 2));
+    home.write(".config/eshvi/config.toml", "[languages.rust]\nindent = 2\n[editor]\nautopairs = false");
+    w.reload();
+    w.settle();
+    assert_eq!(look(&w), (false, true, true, 2));
+    // All of it, when that is asked for. (The language's indent is still its own.)
+    w.command("ConfigReload");
+    assert_eq!(look(&w), (true, false, true, 2));
+}
+
+#[test]
+fn a_chosen_theme_stays() {
+    // While there is a mistake in the file, too.
+    let home = Home::new(&[("work/a.txt", "one\n"), (".config/eshvi/config.toml", "theme = \"night\"\nfont = = 1\n")]);
+    let mut w = home.open(&["a.txt"]);
+    let choose = |w: &mut Win| {
+        w.h.state_mut().as_mut().unwrap().choose_theme("day");
+        let day = w.w().theme.background;
+        w.reload();
+        assert_eq!((w.w().theme.background, w.w().config.theme.as_str()), (day, "day"));
+    };
+    choose(&mut w);
+    assert!(home.read(".config/eshvi/config.toml").starts_with("theme = \"day\""));
+    // Where init.lua has another it is said that this one is for now.
+    let home = Home::new(&[("work/a.txt", "one\n"), (".config/eshvi/init.lua", "treesitter.auto_install = false\nconfig.theme = 'night'")]);
+    let mut w = home.open(&["a.txt"]);
+    choose(&mut w);
+    assert!(w.message().starts_with("init.lua sets the theme night"), "{}", w.message());
+}
+
+#[test]
+fn plugins_are_read_again_also_with_a_mistake_in_the_settings() {
+    let home = Home::new(&[("work/a.txt", "one\n"), (".config/eshvi/plugins/mine.lua", "command('Mine', function(ed) ed.message('old') end)")]);
+    let mut w = home.open(&["a.txt"]);
+    home.write(".config/eshvi/plugins/mine.lua", "command('Mine', function(ed) ed.message('new') end)");
+    home.write(".config/eshvi/config.toml", "font = = 1");
+    w.command("ConfigReload");
+    let said: Vec<String> = w.w().editor.messages.iter().map(|m| m.text()).collect();
+    assert!(said.len() == 2 && said[0].starts_with("config.toml:1: ") && said[1] == "The plugins were read again. The settings are as before, until config.toml is right", "{said:?}");
+    w.command("Mine");
+    assert_eq!(w.message(), "new");
 }
 
 /// A folder with a grammar: the published one for JSON.
@@ -850,7 +972,7 @@ fn a_language_that_only_init_lua_knows_is_colored() {
     w.until("the numbers have another name", |w| called(w, "123", "constant.mine"));
     // And without it in init.lua the file is plain.
     home.write(".config/eshvi/init.lua", "");
-    w.h.state_mut().as_mut().unwrap().setup.run();
+    w.reload();
     w.until("it is plain", |w| w.active().unwrap().lines[0].spans.is_empty());
 }
 
@@ -899,7 +1021,7 @@ fn pictures() {
     w.key(Key::Escape, Modifiers::NONE);
     w.typed(":set cursorline");
     w.key(Key::Enter, Modifiers::NONE);
-    w.h.state_mut().as_mut().unwrap().config.split_bar = true;
+    w.h.state_mut().as_mut().unwrap().config.editor.split_bar = true;
     quiet(&mut w);
     w.h.snapshot("split_bar_right");
     w.key(Key::W, Modifiers::CTRL);
@@ -912,7 +1034,7 @@ fn pictures() {
     w.settle();
     w.typed(":set nocursorline");
     w.key(Key::Enter, Modifiers::NONE);
-    w.h.state_mut().as_mut().unwrap().config.split_bar = false;
+    w.h.state_mut().as_mut().unwrap().config.editor.split_bar = false;
     w.key(Key::Escape, Modifiers::NONE);
     w.typed("/items");
     w.settle();

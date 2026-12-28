@@ -114,7 +114,7 @@ fn without_a_server_it_is_said_why() {
     let folder = Folder::new();
     let mut app = with(&folder, "word\n", vec![]);
     app.keys("K");
-    assert_eq!(app.said(), "There is no language server for fake (lsp.server in init.lua adds one)");
+    assert_eq!(app.said(), "There is no language server for fake ([servers] in config.toml adds one)");
     app.keys(":LspLog<CR>:LspRestart<CR>:Rename<CR>");
     assert_eq!(app.said(), "No language server was started yet\nThere is no language server to restart for this file\nIt needs the new name (:Rename name)");
     app.send(Command::Servers(vec![Server { cmd: vec!["no-such-server".into()], ..server("none", &[]) }]));

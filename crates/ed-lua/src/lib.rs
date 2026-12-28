@@ -1,41 +1,52 @@
 //! Eshvi's Lua: `init.lua` (here), and the files of plugins and macros (`script.rs`), which work
 //! on the text by `ed` (`ed.rs`). None of it knows the engine: that is behind the trait `Ed`.
+//! What `init.lua` can say is what `config.toml` can, by the same names (`config.rs`), and with
+//! conditions and functions.
 //!
 //! Lua code gets no files, programs, network or clock. `init.lua` may name languages and
 //! servers, which the app then installs or starts; it can't do either itself. All it can ask of
 //! the world outside is whether there is a program (`executable`).
 
 use std::cell::RefCell;
-use std::path::Path;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use mlua::{Lua, Value};
 use serde_json::Value as Json;
 
+/// A table of settings.
+pub type Fields = serde_json::Map<String, Json>;
+
+mod config;
 mod ed;
 mod sandbox;
 mod script;
 
+pub use config::{language, server};
 pub use ed::Ed;
 pub use script::{run_code, source, summary, Adds, Macro, Plugin, Run};
 
 use sandbox::{wrong, Sandbox};
 
 /// How long `init.lua` may take.
-const TIME: Duration = Duration::from_secs(2);
+const TIME: Duration = Duration::from_secs(1);
 
 /// What `init.lua` asks for.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Init {
     /// `treesitter.install`: the languages to have colors for, in order, each once.
     pub grammars: Vec<String>,
-    /// `treesitter.auto_install = false`: no others, whatever is opened.
-    pub only_listed: bool,
+    /// `treesitter.auto_install`: whether others are installed when a file needs them.
+    pub auto_install: Option<bool>,
+    /// What it changed in the table `config`: only that, by its names.
+    pub config: Fields,
     /// `set.shiftwidth = 4`: an argument of `:set` each (`shiftwidth=4`), in order.
     pub set: Vec<String>,
-    /// `keymap("n", "<Space>ff", ":PickFiles")`: modes, keys, and what they stand for.
+    /// `keymap("n", "<Space>ff", ":PickFiles")`: modes, keys, what they stand for, and what that
+    /// does. With neither of the last two the keys are nothing any more.
     pub keymaps: Vec<[String; 4]>,
+    /// Some of them run functions (`Plugin::of_init`).
+    pub functions: bool,
     /// `language.add`, in order.
     pub languages: Vec<Language>,
     /// `lsp.server`, in order.
@@ -96,28 +107,31 @@ pub enum Place {
     Path(String),
 }
 
-/// Run `init.lua`, or `without` when there is no such file. An error (its line, and what is
-/// wrong) leaves what was asked for before it. `is_program` says whether there is a program of a
+/// Run `init.lua`, with the settings there are as its table `config`. Errors (the line, and what is
+/// wrong) leave what was asked for before them. `is_program` says whether there is a program of a
 /// name.
-pub fn init(path: &Path, without: &str, is_program: fn(&str) -> bool) -> (Init, Option<String>) {
-    match std::fs::read(path) {
-        Ok(code) => run(&code, TIME, is_program),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => run(without.as_bytes(), TIME, is_program),
-        Err(e) => (Init::default(), Some(format!("init.lua can't be read: {e}"))),
-    }
+pub fn init(code: &[u8], config: &Json, is_program: fn(&str) -> bool) -> (Init, Vec<String>) {
+    run(code, config, TIME, is_program)
 }
 
-fn run(code: &[u8], time: Duration, is_program: fn(&str) -> bool) -> (Init, Option<String>) {
+fn run(code: &[u8], config: &Json, time: Duration, is_program: fn(&str) -> bool) -> (Init, Vec<String>) {
     let init = Rc::new(RefCell::new(Init::default()));
-    let result = Sandbox::new("init.lua").map_err(|e| e.to_string()).and_then(|sandbox| {
-        let run = |lua: &Lua| evaluate(lua, sandbox.load(code), is_program, &init);
+    let mut wrong = Vec::new();
+    let result = Sandbox::new(INIT).map_err(|e| e.to_string()).and_then(|sandbox| {
+        let run = |lua: &Lua| evaluate(lua, sandbox.load(code), is_program, &init, config, &mut wrong, None);
         sandbox.run(Instant::now() + time, run).map_err(|stopped| stopped.text)
     });
-    (init.take(), result.err())
+    wrong.splice(..0, result.err());
+    (init.take(), wrong)
 }
 
-fn evaluate(lua: &Lua, code: mlua::Result<mlua::Function>, is_program: fn(&str) -> bool, init: &Rc<RefCell<Init>>) -> mlua::Result<()> {
+pub(crate) const INIT: &str = "init.lua";
+
+/// Run the code of `init.lua`. `made` is where the functions of its keymaps go, if they are wanted.
+fn evaluate(lua: &Lua, code: mlua::Result<mlua::Function>, is_program: fn(&str) -> bool, init: &Rc<RefCell<Init>>, config: &Json, wrongs: &mut Vec<String>, made: Option<script::Made>) -> mlua::Result<()> {
     let globals = lua.globals();
+    let table = config::table(lua, config)?;
+    globals.set("config", &table)?;
     let treesitter = lua.create_table()?;
     let asked = init.clone();
     treesitter.set("install", lua.create_function(move |lua, names: Value| {
@@ -141,6 +155,8 @@ fn evaluate(lua: &Lua, code: mlua::Result<mlua::Function>, is_program: fn(&str) 
             Value::Boolean(true) => name,
             Value::Boolean(false) => format!("no{name}"),
             Value::Integer(n) => format!("{name}={n}"),
+            // (6 / 2 is 3.0.)
+            Value::Number(n) if n.fract() == 0.0 => format!("{name}={n}"),
             Value::String(_) => {
                 let word = value.as_string().and_then(|s| s.to_str().ok()?.to_owned().into()).filter(|w: &String| w.chars().all(|c| c.is_ascii_alphanumeric() || c == ','));
                 format!("{name}={}", word.ok_or_else(|| wrong(lua, &format!("set.{name} takes a number, true or false, or a word")))?)
@@ -156,26 +172,34 @@ fn evaluate(lua: &Lua, code: mlua::Result<mlua::Function>, is_program: fn(&str) 
     let asked = init.clone();
     globals.set("keymap", lua.create_function(move |lua, (modes, keys, to, options): (Value, Value, Value, Value)| {
         let desc = desc(&options).map_err(|what| wrong(lua, &format!("keymap: {what}")))?;
+        if let (Some(modes), Some(keys), Some(function)) = (crate::modes(&modes), text(&keys), to.as_function()) {
+            // (Otherwise what the keys stand for without it would come first.)
+            asked.borrow_mut().keymaps.push([modes.clone(), keys.clone(), String::new(), String::new()]);
+            asked.borrow_mut().functions = true;
+            return made.iter().try_for_each(|made| script::add_keymap(lua, made, &modes, &keys, &desc, function));
+        }
         // (Nothing, with a desc, is a name for what begins with these keys.)
-        let to = text(&to).or_else(|| (!desc.is_empty() && to.as_string().is_some_and(|t| t.as_bytes().is_empty())).then(String::new));
+        let named = !desc.is_empty() && to.as_string().is_some_and(|t| t.as_bytes().is_empty());
+        let nothing = desc.is_empty() && matches!(to, Value::Boolean(false));
+        let to = text(&to).or_else(|| (named || nothing).then(String::new));
         let (Some(modes), Some(keys), Some(to)) = (crate::modes(&modes), text(&keys), to) else {
-            return Err(wrong(lua, "keymap takes the modes (n, i, v), the keys, and what they do, as in keymap(\"n\", \"<Space>ff\", \":PickFiles\")"));
+            return Err(wrong(lua, "keymap takes the modes (n, i, v), the keys, and what they do: other keys, a command, a function, or false for nothing, as in keymap(\"n\", \"<Space>ff\", \":PickFiles\")"));
         };
         asked.borrow_mut().keymaps.push([modes, keys, to, desc]);
         Ok(())
     })?)?;
-    let language = lua.create_table()?;
+    let languages = lua.create_table()?;
     let asked = init.clone();
-    language.set("add", lua.create_function(move |lua, (name, says): (Value, Value)| {
-        let new = added(&name, &says).map_err(|what| wrong(lua, &format!("language.add: {what}")))?;
+    languages.set("add", lua.create_function(move |lua, (name, says): (Value, Value)| {
+        let new = config::given(&name, &says, language).map_err(|what| wrong(lua, &format!("language.add: {what}")))?;
         asked.borrow_mut().languages.push(new);
         Ok(())
     })?)?;
-    globals.set("language", language)?;
+    globals.set("language", languages)?;
     let lsp = lua.create_table()?;
     let asked = init.clone();
     lsp.set("server", lua.create_function(move |lua, (name, says): (Value, Value)| {
-        let new = server(&name, &says).map_err(|what| wrong(lua, &format!("lsp.server: {what}")))?;
+        let new = config::given(&name, &says, server).map_err(|what| wrong(lua, &format!("lsp.server: {what}")))?;
         asked.borrow_mut().servers.push(new);
         Ok(())
     })?)?;
@@ -196,110 +220,14 @@ fn evaluate(lua: &Lua, code: mlua::Result<mlua::Function>, is_program: fn(&str) 
     // (What was set before an error counts.)
     match treesitter.raw_get("auto_install")? {
         Value::Nil => {}
-        Value::Boolean(all) => init.borrow_mut().only_listed = !all,
-        _ => return result.and(Err(mlua::Error::runtime("init.lua: treesitter.auto_install is true or false"))),
+        Value::Boolean(all) => init.borrow_mut().auto_install = Some(all),
+        _ => wrongs.push("init.lua: treesitter.auto_install is true or false".into()),
     }
+    if globals.raw_get::<Value>("config")? != Value::Table(table.clone()) {
+        wrongs.push("init.lua: config is changed by its parts, as in config.theme = \"day\"".into());
+    }
+    init.borrow_mut().config = config::changes(&table, config, wrongs);
     result
-}
-
-/// What `language.add` was given, or what is wrong with it.
-fn added(name: &Value, says: &Value) -> Result<Language, String> {
-    let name = text(name).filter(|n| n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')).ok_or("a language's name has small letters, digits and _, as in language.add(\"mylang\", { extensions = { \"ml1\" } })")?;
-    let mut new = Language { name, ..Language::default() };
-    for (key, value) in fields(says).ok_or("after the name comes a table, such as { extensions = { \"ml1\" }, comment = \"#\" }")? {
-        match key.as_str() {
-            "extensions" => new.extensions = strings(&value).ok_or("extensions is a list, such as { \"ml1\" }")?,
-            "comment" => new.comment = Some(text(&value).ok_or("comment is what a comment starts with, such as \"#\"")?),
-            "indent" => {
-                new.indent = Some(match &value {
-                    Value::Integer(n @ 1..=16) => Indent::Spaces(*n as u32),
-                    v if text(v).as_deref() == Some("tab") => Indent::Tab,
-                    _ => return Err("indent is a number of spaces from 1 to 16, or \"tab\"".into()),
-                });
-            }
-            "aliases" => {
-                let wrong = "aliases says what the grammar's names are here, such as { conditional = \"keyword\" }";
-                let all: Option<Vec<_>> = fields(&value).ok_or(wrong)?.into_iter().map(|(theirs, ours)| Some((theirs.to_ascii_lowercase(), text(&ours)?))).collect();
-                new.aliases = all.ok_or(wrong)?;
-            }
-            "grammar" => new.grammar = Some(grammar(&value)?),
-            _ => return Err(format!("there is no {key} (but extensions, comment, indent, aliases and grammar)")),
-        }
-    }
-    Ok(new)
-}
-
-fn grammar(value: &Value) -> Result<Grammar, String> {
-    let wrong = "grammar is { url = \"https://…\", revision = \"4f2a9c1\" } or { path = \"~/…\" }, and can have a dir";
-    let (mut url, mut revision, mut path, mut dir) = (None, None, None, String::new());
-    for (key, value) in fields(value).ok_or(wrong)? {
-        let value = text(&value).ok_or(wrong)?;
-        match key.as_str() {
-            "url" => url = Some(value),
-            "revision" => revision = Some(value),
-            "path" => path = Some(value),
-            "dir" => dir = value,
-            _ => return Err(wrong.into()),
-        }
-    }
-    let place = match (url, revision, path) {
-        (Some(url), Some(revision), None) => Place::Git { url, revision },
-        (Some(_), None, None) => return Err("a grammar with a url needs its revision, such as \"4f2a9c1\": the commit to take".into()),
-        (None, None, Some(path)) => Place::Path(path),
-        _ => return Err(wrong.into()),
-    };
-    Ok(Grammar { place, dir })
-}
-
-/// What `lsp.server` was given, or what is wrong with it.
-fn server(name: &Value, says: &Value) -> Result<Server, String> {
-    // (Its log is a file of this name.)
-    let name = text(name).filter(|n| !n.starts_with('.') && n.chars().all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c)));
-    let name = name.ok_or("a server's name has letters, digits, _, - and ., as in lsp.server(\"clangd\", { cmd = { \"clangd\" }, filetypes = { \"c\" } })")?;
-    let mut new = Server { name, ..Server::default() };
-    for (key, value) in fields(says).ok_or("after the name comes a table, such as { cmd = { \"clangd\" }, filetypes = { \"c\" } }")? {
-        match key.as_str() {
-            "cmd" => new.cmd = strings(&value).ok_or("cmd is a list of the program and its arguments, such as { \"clangd\", \"--log=error\" }")?,
-            "filetypes" => new.filetypes = strings(&value).ok_or("filetypes is a list of languages, such as { \"c\", \"cpp\" }")?,
-            "root_markers" => new.root_markers = strings(&value).ok_or("root_markers is a list of files that a project's folder has, such as { \"Cargo.toml\", \".git\" }")?,
-            "needs_root" => new.needs_root = value.as_boolean().ok_or("needs_root is true or false")?,
-            "settings" => new.settings = Some(json(&value, 0).map_err(|e| format!("settings {e}"))?),
-            "init_options" => new.init_options = Some(json(&value, 0).map_err(|e| format!("init_options {e}"))?),
-            "env" => {
-                let wrong = "env is a table of names and texts, such as { RUST_LOG = \"error\" }";
-                new.env = fields(&value).ok_or(wrong)?.into_iter().map(|(k, v)| Some((k, v.as_string()?.to_str().ok()?.to_owned()))).collect::<Option<_>>().ok_or(wrong)?;
-            }
-            _ => return Err(format!("there is no {key} (but cmd, filetypes, root_markers, needs_root, settings, init_options and env)")),
-        }
-    }
-    if new.cmd.first().is_none_or(|c| c.is_empty()) {
-        return Err("it needs a cmd: the program to run, such as { \"clangd\" }".into());
-    }
-    if new.filetypes.is_empty() {
-        return Err("it needs filetypes: the languages it is for, such as { \"c\", \"cpp\" }".into());
-    }
-    Ok(new)
-}
-
-/// A value in JSON. (An empty table is an empty list, as it is in Neovim.)
-fn json(value: &Value, depth: usize) -> Result<Json, String> {
-    if depth > 50 {
-        return Err("has too many tables in each other".into());
-    }
-    match value {
-        Value::Boolean(b) => Ok((*b).into()),
-        Value::Integer(n) => Ok((*n).into()),
-        Value::Number(n) => serde_json::Number::from_f64(*n).map(Json::Number).ok_or_else(|| "has a number that isn't one".into()),
-        Value::String(s) => s.to_str().map(|s| s.to_owned().into()).map_err(|_| "has text that isn't UTF-8".into()),
-        Value::Table(t) if t.pairs::<Value, Value>().count() == t.raw_len() => {
-            t.sequence_values::<Value>().map(|v| json(&v.map_err(|e| e.to_string())?, depth + 1)).collect::<Result<_, _>>().map(Json::Array)
-        }
-        Value::Table(_) => {
-            let all = fields(value).ok_or("has a table that is neither a list nor all names")?;
-            all.into_iter().map(|(k, v)| Ok((k, json(&v, depth + 1)?))).collect::<Result<_, String>>().map(Json::Object)
-        }
-        other => Err(format!("has a {}, which a server can't be sent", other.type_name())),
-    }
 }
 
 /// Text, if there is any.
@@ -354,6 +282,11 @@ mod tests {
         false
     }
 
+    fn run(code: &[u8], time: Duration, is_program: fn(&str) -> bool) -> (Init, Option<String>) {
+        let (init, wrong) = super::run(code, &Json::Null, time, is_program);
+        (init, wrong.into_iter().next())
+    }
+
     fn ran(code: &str) -> (Vec<String>, Option<String>) {
         let (init, error) = run(code.as_bytes(), Duration::from_millis(300), none);
         (init.grammars, error)
@@ -370,12 +303,12 @@ mod tests {
 
     #[test]
     fn options_and_keys() {
-        let (init, error) = run(b"set.shiftwidth = 4\nset.relativenumber = true\nset.wrap = false\nset.clipboard = 'unnamed'\nkeymap('n', '<Space>ff', ':PickFiles')\nkeymap({ 'n', 'v' }, 'H', '^', { desc = 'To the text' })\nkeymap('n', '<Space>v', '', { desc = 'Verilog' })", TIME, none);
+        let (init, error) = run(b"set.shiftwidth = 4\nset.relativenumber = true\nset.wrap = false\nset.clipboard = 'unnamed'\nkeymap('n', '<Space>ff', ':PickFiles')\nkeymap({ 'n', 'v' }, 'H', '^', { desc = 'To the text' })\nkeymap('n', '<Space>v', '', { desc = 'Verilog' })\nkeymap('n', '<C-h>', false)\nkeymap('n', 'X', function() end)", TIME, none);
         assert_eq!(error, None);
         assert_eq!(init.set, ["shiftwidth=4", "relativenumber", "nowrap", "clipboard=unnamed"]);
-        let keymaps = [["n", "<Space>ff", ":PickFiles", ""], ["nv", "H", "^", "To the text"], ["n", "<Space>v", "", "Verilog"]].map(|m| m.map(String::from));
-        assert_eq!(init.keymaps, keymaps);
-        for bad in ["set.clipboard = 'a b'", "set.wrap = nil", "set.shiftwidth = 1.5", "set['a b'] = 1", "local w = set.wrap", "keymap('z', 'a', 'b')", "keymap('n', 'a')", "keymap('n', '', 'b')", "keymap('n', 'a', function() end)", "keymap('n', 'a', '')", "keymap('n', 'a', 'b', 'c')", "keymap('n', 'a', 'b', { desc = 1 })", "keymap('n', 'a', 'b', { silent = true })"] {
+        let keymaps = [["n", "<Space>ff", ":PickFiles", ""], ["nv", "H", "^", "To the text"], ["n", "<Space>v", "", "Verilog"], ["n", "<C-h>", "", ""], ["n", "X", "", ""]].map(|m| m.map(String::from));
+        assert_eq!((init.keymaps, init.functions), (keymaps.to_vec(), true));
+        for bad in ["set.clipboard = 'a b'", "set.wrap = nil", "set.shiftwidth = 1.5", "set['a b'] = 1", "local w = set.wrap", "keymap('z', 'a', 'b')", "keymap('n', 'a')", "keymap('n', '', 'b')", "keymap('n', 'a', true)", "keymap('n', 'a', false, { desc = 'x' })", "keymap('n', '', function() end)", "keymap('n', 'a', '')", "keymap('n', 'a', 'b', 'c')", "keymap('n', 'a', 'b', { desc = 1 })", "keymap('n', 'a', 'b', { silent = true })"] {
             let (init, error) = run(format!("\n{bad}").as_bytes(), TIME, none);
             assert!(init == Init::default() && error.as_deref().is_some_and(|e| e.starts_with("init.lua:2: ")), "{bad}: {error:?}");
         }
@@ -484,10 +417,11 @@ mod tests {
     #[test]
     fn grammars_of_opened_files_can_be_left_out() {
         let ran = |code: &str| run(code.as_bytes(), TIME, none);
-        assert!(!ran("").0.only_listed && !ran("treesitter.auto_install = true").0.only_listed);
-        assert!(ran("treesitter.auto_install = false").0.only_listed);
+        for (code, says) in [("", None), ("treesitter.auto_install = true", Some(true)), ("treesitter.auto_install = false", Some(false))] {
+            assert_eq!(ran(code).0.auto_install, says);
+        }
         let (init, error) = ran("treesitter.auto_install = false\nnonsense()");
-        assert!(init.only_listed && error.unwrap().starts_with("init.lua:2: "));
+        assert!(init.auto_install == Some(false) && error.unwrap().starts_with("init.lua:2: "));
         assert_eq!(ran("treesitter.auto_install = 1").1.unwrap(), "init.lua: treesitter.auto_install is true or false");
     }
 
@@ -519,10 +453,25 @@ mod tests {
     }
 
     #[test]
-    fn there_need_be_no_file() {
-        let gone = Path::new("/no/such/init.lua");
-        assert_eq!(init(gone, "", none), (Init::default(), None));
-        assert_eq!(init(gone, "treesitter.install 'go'", none).0.grammars, ["go"], "what is said without one");
-        assert!(init(&std::env::temp_dir(), "", none).1.unwrap().contains("can't be read"));
+    fn settings_are_read_and_changed_by_their_names() {
+        let there = serde_json::json!({ "theme": "night", "explorer": { "width": 240.0, "visible": true }, "font": null, "servers": { "clangd": { "cmd": ["clangd"] } }, "keys": { "normal": {} }, "plugins": { "disabled": [] } });
+        let ran = |code: &str| super::run(code.as_bytes(), &there, TIME, none);
+        let changed = |code: &str| {
+            let (init, wrong) = ran(code);
+            assert_eq!(wrong, [""; 0], "{code}");
+            Json::Object(init.config)
+        };
+        assert_eq!(changed("config.explorer.width = 240 config.theme = 'night'"), serde_json::json!({}), "that is what they were");
+        assert_eq!(changed("if config.explorer.width == 240 and config.font == nil then config.font = 'Menlo:h12' end"), serde_json::json!({ "font": "Menlo:h12" }));
+        // A table says something of what it names, and nothing of the rest.
+        assert_eq!(changed("config.explorer = { visible = false }"), serde_json::json!({ "explorer": { "visible": false } }));
+        assert_eq!(changed("config.servers.clangd.settings = { a = { 1, 2 } }"), serde_json::json!({ "servers": { "clangd": { "settings": { "a": [1, 2] } } } }));
+        assert_eq!(changed("config.keys.normal['<C-h>'] = false config.plugins.disabled = { 'sort' }"), serde_json::json!({ "keys": { "normal": { "<C-h>": false } }, "plugins": { "disabled": ["sort"] } }));
+        // What is wrong doesn't keep the rest from counting.
+        let (init, wrong) = ran("config.theme = function() end\nconfig.explorer.width = 200\nnonsense()");
+        assert_eq!(Json::Object(init.config), serde_json::json!({ "explorer": { "width": 200 } }));
+        assert_eq!(wrong, ["init.lua:3: attempt to call a nil value (global 'nonsense')", "init.lua: config.theme has a function, which is no setting"]);
+        assert_eq!(ran("config = { theme = 'day' }").1, ["init.lua: config is changed by its parts, as in config.theme = \"day\""]);
+        assert!(ran("config.config = config").1[0].contains("too many tables"));
     }
 }

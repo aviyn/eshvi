@@ -40,8 +40,13 @@ impl Window {
         let finds = |id| self.focused_terminal().is_some_and(|v| v.find_id() == id);
         let keeps = |id| id == explorer_view::edit_field_id() || id == picker::field_id() || git.contains(&id) || super::diff::has_field(id) || id == bottom_panel::filter_id() || finds(id);
         ctx.memory_mut(|m| match m.focused() {
-            Some(id) if !keeps(id) => m.surrender_focus(id),
-            _ => {}
+            Some(id) if keeps(id) => {}
+            other => {
+                other.into_iter().for_each(|id| m.surrender_focus(id));
+                // (Or a button that is drawn before the terminal gets the focus with Tab, and the
+                // terminal, which sees that another has it, doesn't get the key.)
+                m.move_focus(egui::FocusDirection::None);
+            }
         });
     }
 
@@ -60,7 +65,7 @@ impl Window {
         if focused && !self.focused {
             // (Others may have changed what is open here, while the user was there.)
             self.send(Command::CheckFiles);
-            self.read_config(ctx);
+            self.read_settings(ctx, false);
         }
         self.focused = focused;
     }
@@ -75,6 +80,9 @@ impl Window {
         self.keys.begin();
         // (What egui's fields and the terminals, which look for themselves, aren't to see.)
         let mut taken = Vec::new();
+        if events.iter().any(|e| matches!(e, Event::Key { pressed: true, .. } | Event::Text(_))) {
+            self.pace.stop();
+        }
         for event in events {
             // (The box with a list takes it.)
             if ui::messages::is_copy(&event) && self.copies_message(ctx) {

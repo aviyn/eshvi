@@ -90,8 +90,7 @@ fn places_and_what_was_typed() {
     w.typed("10Gma20GmB\"cyygg");
     w.opens(" sm");
     w.until("the preview is there", |w| row(w) == "'a");
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    w.settle();
+    super::servers::quiet(&mut w);
     w.h.snapshot("marks");
     w.chooses("'B", "'B");
     let line = |w: &Window| w.active().unwrap().cursors[0].pos.line;

@@ -2,7 +2,7 @@
 -- gcc for this line, gcip for a paragraph, gc for what is selected.
 --
 -- It comes with Eshvi, which has it also without this file; a file of this name in the folder
--- plugins beside init.lua is used instead. plugin.disable("comment") in init.lua leaves it out.
+-- plugins beside init.lua is used instead. [plugins] disabled in config.toml leaves it out.
 
 operator("gc", function(ed, range)
   local sign = ed.comment()

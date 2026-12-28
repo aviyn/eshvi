@@ -17,6 +17,7 @@ use super::help::query_id;
 use super::history::Commit;
 use super::Window;
 use crate::menu::{Act, Item, MENUS, QUIT, SETTINGS};
+use crate::settings::Files;
 use crate::theme::{self, Theme};
 
 /// How many of the files that were open before are offered with the others.
@@ -406,7 +407,7 @@ impl Window {
     }
 
     /// Use the theme of this name from now on.
-    fn choose_theme(&mut self, name: &str) {
+    pub(super) fn choose_theme(&mut self, name: &str) {
         match Theme::load(&self.folders.themes(), name) {
             Ok(theme) => self.put_on(Arc::new(theme)),
             Err(why) => return self.complain(&why),
@@ -414,9 +415,19 @@ impl Window {
         if self.config.theme == name {
             return;
         }
+        // (So that it stays when the settings are looked at again.)
         self.config.theme = name.to_owned();
+        self.settings.config.theme = name.to_owned();
+        let files = Files::read(&self.folders);
+        if let Some(theme) = files.theme_instead(name) {
+            return self.complain(&format!("init.lua sets the theme {theme}, so {name} is for now only"));
+        }
         if let Err(why) = self.folders.make_settings().and_then(|()| crate::config::keep_theme(&self.folders.config_toml(), name)) {
             self.complain(&format!("config.toml can't be written, so the theme is for now only: {why}"));
+        }
+        // (What else is new in them is still to be read.)
+        if files == self.files {
+            self.files = Files::read(&self.folders);
         }
         self.seat.tell_others(&Task::Saved(self.folders.config_toml()));
         // (It can be open.)

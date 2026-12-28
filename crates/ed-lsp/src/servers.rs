@@ -645,7 +645,7 @@ impl Servers {
         let clients: Vec<&Client> = self.of(file).into_iter().map(|at| &self.clients[at]).collect();
         let Some(first) = clients.first() else {
             return match self.docs.get(&file) {
-                Some(doc) => format!("There is no language server for {} (lsp.server in init.lua adds one)", doc.language),
+                Some(doc) => format!("There is no language server for {} ([servers] in config.toml adds one)", doc.language),
                 None => "There is no language server for this file".into(),
             };
         };

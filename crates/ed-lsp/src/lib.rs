@@ -1,5 +1,5 @@
 //! Language servers: starting them, telling them what is typed, asking them things, and reading
-//! what they say (`Servers`). Which ones there are is `init.lua`'s to say; nothing of any one
+//! what they say (`Servers`). Which ones there are is for the settings to say; nothing of any one
 //! server is known here.
 //!
 //! All positions that go in and come out are Eshvi's (`Pos`), in the text as it is now: what a
@@ -20,7 +20,7 @@ pub use process::program;
 pub use read::{Action, Change, Item, Location};
 pub use servers::{Answer, Asker, News, Question, Servers};
 
-/// `lsp.server` in `init.lua`.
+/// One of `[servers]` in `config.toml`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Config {
     pub name: String,

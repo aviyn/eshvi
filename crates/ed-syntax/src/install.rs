@@ -1,7 +1,7 @@
 //! Making languages ready. A grammar is compiled once and kept in a folder of its
 //! name: `version`, `symbol`, `parser-<version>-<processor>.<dylib|so>` and its queries. It is
 //! made again only when that is gone, is for another processor, or can't be read any more, or
-//! when `init.lua` says another place for it.
+//! when the settings say another place for it.
 //!
 //! One that couldn't be made leaves `<name>.failed`, and isn't tried again until it is asked
 //! for with `again`, or the app lists another version of it.
@@ -63,7 +63,7 @@ impl Languages {
                         todo.push((name, given));
                     }
                 }
-                Some(None) => report(given, failed("init.lua adds it without a grammar")),
+                Some(None) => report(given, failed("the settings add it without a grammar")),
                 None => report(given, failed("Eshvi has no grammar of this name")),
             }
         }
@@ -109,7 +109,7 @@ impl Languages {
         }
     }
 
-    /// Remove an installed language. (One that `init.lua` lists is installed again at the next
+    /// Remove an installed language. (One that the settings list is installed again at the next
     /// start.) The error is why it can't be.
     pub fn uninstall(&self, given: &str) -> Result<(), String> {
         let name = self.name(given).unwrap_or_default();
@@ -137,7 +137,7 @@ impl Languages {
         // (Two may want it at once: Markdown's second grammar can be in the user's list too.)
         let making = self.making(name);
         let _making = making.lock().unwrap_or_else(PoisonError::into_inner);
-        // (While it waited, `init.lua` may have changed its mind.)
+        // (While it waited, the settings may say something else by now.)
         let Some(origin) = self.origin(name).filter(|o| !matches!(o, Origin::Builtin(_))) else { return Ok(()) };
         if !new && self.loaded().contains_key(name) {
             return Ok(());

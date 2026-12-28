@@ -81,8 +81,9 @@ impl Lua {
     // Plugins.
 
     /// Load the plugins, but for `disabled`, in the order of their files' names.
-    /// The keys they have, and what was wrong.
-    pub fn load(&self, disabled: &[String], time: Duration) -> (Vec<Bound>, Vec<String>) {
+    /// The keys they have, and what was wrong. `init` is `init.lua` with the settings, whose
+    /// keymaps run functions as a plugin's do.
+    pub fn load(&self, disabled: &[String], init: Option<&(String, serde_json::Value)>, time: Duration) -> (Vec<Bound>, Vec<String>) {
         let (mut bound, mut wrong) = (Vec::new(), Vec::new());
         let mut loaded = Loaded::default();
         // The app's have their code here, the user's their path.
@@ -98,7 +99,7 @@ impl Lua {
         let known: Vec<&str> = files.keys().map(|name| name.trim_end_matches(".lua")).collect();
         // (Misspelled, it would go on being there.)
         let gone = disabled.iter().filter(|d| !known.contains(&d.as_str()));
-        wrong.extend(gone.map(|d| format!("init.lua: there is no plugin {d} to disable")));
+        wrong.extend(gone.map(|d| format!("There is no plugin {d} to disable")));
         for (name, code) in files {
             if disabled.iter().any(|d| *d == name.trim_end_matches(".lua")) {
                 continue;
@@ -114,6 +115,13 @@ impl Lua {
                 Ok(plugin) => self.add(Rc::new(plugin), &mut loaded, &mut bound, &mut wrong),
                 Err(why) => wrong.push(why),
             }
+        }
+        // (Of two for the same keys the last one counts.)
+        let init = init.map(|(code, config)| Plugin::of_init(code.as_bytes(), config, |name| ed_lsp::program(name).is_some(), Instant::now() + time));
+        match init {
+            Some(Ok(plugin)) => self.add(Rc::new(plugin), &mut loaded, &mut bound, &mut wrong),
+            Some(Err(why)) => wrong.push(why),
+            None => {}
         }
         self.loaded.replace(loaded);
         (bound, wrong)

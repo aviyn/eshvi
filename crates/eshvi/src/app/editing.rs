@@ -92,7 +92,12 @@ impl Window {
         let cell = Vec2::new(m.width, m.height);
         let header = (self.strip_height() * 0.7).round();
         self.splits = splits::place(frame, self.room, header, cell);
-        self.fill(cell);
+        let fast = self.pace.fast(Instant::now());
+        self.fill(&ctx, cell, fast);
+        if self.pace.fast(Instant::now()).is_some() || fast.is_some() {
+            // (The cursor comes back by itself.)
+            ctx.request_repaint();
+        }
 
         // (Made in this order: of two in the same place, the later one has the mouse.)
         let mut over = None;
@@ -145,6 +150,7 @@ impl Window {
             let style = LayerStyle { edge: Some((width, rgb(self.theme.gutter()))), full: Some((placed.edge, rgb(self.theme.cursor_line()))), ..LayerStyle::default() };
             self.renderer.paint_grid(&clip, &self.editor, grid_of(placed.view), placed.text.min, style);
             let cursor = self.shown.get(&placed.view).is_some_and(|s| s.shown.cursor.is_some());
+            let active = active.filter(|a| *a != placed.view || fast != Some(placed.view));
             if active == Some(placed.view) && cursor && self.editor.cmdline.is_empty() && (blink_on || !typing_here) {
                 self.renderer.paint_cursor(&clip, &self.editor, placed.text.min, typing_here);
             }
@@ -166,7 +172,7 @@ impl Window {
     }
 
     /// Put the text on the grids, and tell the engine how much room each split has.
-    fn fill(&mut self, cell: Vec2) {
+    fn fill(&mut self, ctx: &egui::Context, cell: Vec2, fast: Option<ViewId>) {
         let Some(frame) = &self.frame else { return };
         let there = |view: &ViewId| frame.views.iter().any(|v| v.view == *view);
         if self.stale {
@@ -184,19 +190,32 @@ impl Window {
                 self.engine.send(Command::ViewSize { view: view.view, rows: room.0, columns: room.1 });
             }
             let before = self.shown.get(&view.view);
-            let lit = self.lit(frame, view);
+            let lit = Lit { fast: fast == Some(view.view), ..self.lit(frame, view) };
             if !self.stale && before.is_some_and(|b| b.size == size && b.lit == lit) {
                 continue;
             }
             let grid = grid_of(view.view);
-            let shown = text::fill(&mut self.editor, &mut self.inks, &self.theme, view, &lit, grid, size.0, size.1);
-            if let Some(before) = before.filter(|b| b.file == view.file && b.size == size && b.shown.columns == shown.columns) {
+            let before = before.filter(|b| b.file == view.file && b.size == size);
+            let shown = text::fill(&mut self.editor, &mut self.inks, &self.theme, view, &lit, grid, size.0, size.1, before.map(|b| &b.shown));
+            if let Some(before) = before.filter(|b| b.shown.columns == shown.columns) {
                 let rows = text::moved(&before.shown, &shown);
                 // The keyboard pushing the cursor along at the edge: it stays in its row, so the
                 // text steps. A glide at the keys' rate would shake that line.
                 let pushed = rows.abs() <= 2 && before.shown.cursor.map(|c| c.0) == shown.cursor.map(|c| c.0);
                 let by_mouse = self.scrolled.is_some_and(|t| t.elapsed() < Duration::from_millis(250));
-                if rows != 0 && self.config.smooth_scroll && (by_mouse || !pushed) {
+                if by_mouse {
+                    // (With no line that is still there, as many as the lines are apart.)
+                    let line = |shown: &text::Shown| shown.rows.first().map_or(0, |r| r.0);
+                    let far = if rows == 0 { line(&before.shown).abs_diff(line(&shown)) as f32 } else { rows.abs() as f32 };
+                    // (The other splits stand still, and say nothing of this one's pace.)
+                    if far > 0.0 {
+                        self.pace.moved(view.view, far, Instant::now());
+                    }
+                }
+                if rows != 0 && self.config.editor.smooth_scroll && (by_mouse || !pushed) {
+                    for (row, cells) in &before.shown.plain {
+                        self.renderer.leave_as(ctx, &self.editor, grid, *row, cells);
+                    }
                     self.renderer.begin_scroll(Scrolled { grid, top: 0, bot: size.1, rows });
                     glides = true;
                 } else if rows != 0 {
@@ -227,7 +246,7 @@ impl Window {
         let mut scopes: Vec<Scope> = [pointed, cursor].into_iter().flatten().filter_map(|line| text::scope_at(view, line)).collect();
         scopes.dedup();
         let typing = frame.active == view.view && matches!(frame.mode, Mode::Insert | Mode::Replace);
-        Lit { arrows: self.on_gutter == Some(view.view), scopes, typing }
+        Lit { arrows: self.on_gutter == Some(view.view), scopes, typing, fast: false }
     }
 
     // The mouse.
@@ -535,7 +554,7 @@ impl Window {
             true => (chrome.fg, chrome.text(false)),
             false => (chrome.faint(), chrome.faint()),
         };
-        if active && !alone && self.config.split_bar {
+        if active && !alone && self.config.editor.split_bar {
             let bar = if typing_here { chrome.accent } else { chrome.dim(chrome.accent) };
             painter.rect_filled(wide.with_max_y(wide.min.y + 2.0), 0.0, bar);
         }

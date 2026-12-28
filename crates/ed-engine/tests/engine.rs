@@ -210,7 +210,7 @@ fn what_can_follow_the_keys_typed() {
     folder.file("a", "one two\n(three)\n");
     let mut app = App::new(&folder);
     app.open(Path::new("a"));
-    app.send(Command::Plugins { disabled: vec![] });
+    app.send(Command::Plugins { disabled: vec![], init: None });
     let map = |keys: &str, to: &str| Keymap { modes: "n".into(), keys: keys.into(), to: to.into(), ..Keymap::default() };
     app.engine.send(Command::Configure { set: vec![], keymaps: vec![map("<Space>fx", "ddp"), map("<Space>x", ":wa"), map("gd", "x"), map("dz", "x"), Keymap { desc: "Twice".into(), ..map("<Space>vd", "yyp") }, Keymap { desc: "Verilog".into(), ..map("<Space>v", "") }] });
     let last = |a: &App| a.news.iter().rev().find_map(|e| if let Event::NextKeys(next) = e { Some(next.clone()) } else { None }).flatten();
@@ -485,6 +485,10 @@ fn the_line_and_the_bracket_at_the_cursor() {
     assert_eq!((marked(&app), app.view().cursor_line), (vec![], false));
     app.keys(":set cursorline<CR>l");
     assert_eq!((marked(&app), app.view().cursor_line), (vec![(0, 1, 2), (1, 3, 4)], true));
+    app.keys("v");
+    assert!(!app.view().cursor_line, "not while something is selected");
+    app.keys("<Esc>");
+    assert!(app.view().cursor_line);
     app.send(Command::Configure { set: vec!["nomatchparen".into(), "nocursorline".into()], keymaps: vec![] });
     assert_eq!((marked(&app), app.view().cursor_line), (vec![], false));
 }

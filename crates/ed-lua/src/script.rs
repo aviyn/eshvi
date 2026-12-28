@@ -7,10 +7,11 @@ use std::time::Instant;
 
 use ed_proto::{keys, Covered, Key, Lines, Pos, Step, Stopped};
 use mlua::{Function, Lua, Value};
+use serde_json::Value as Json;
 
 use crate::ed::{Desk, Ed};
 use crate::sandbox::{wrong, Sandbox};
-use crate::{desc, fields, strings, text};
+use crate::{desc, evaluate, fields, strings, text, INIT};
 
 /// A file in `plugins`, and what it adds. Everything is known by its place in its list.
 pub struct Plugin {
@@ -38,7 +39,7 @@ pub struct Adds {
 
 /// The functions for those.
 #[derive(Default)]
-struct Functions {
+pub struct Functions {
     commands: Vec<Function>,
     operators: Vec<Function>,
     objects: Vec<Function>,
@@ -60,7 +61,7 @@ pub enum Run<'a> {
 impl Plugin {
     /// Run a plugin's file. One with an error adds nothing.
     pub fn load(name: &str, code: &[u8], until: Instant) -> Result<Plugin, String> {
-        let made: Rc<RefCell<Option<(Adds, Functions)>>> = Rc::new(RefCell::new(Some(Default::default())));
+        let made: Made = Rc::new(RefCell::new(Some(Default::default())));
         let sandbox = Sandbox::new(name).map_err(|e| format!("{name}: {e}"))?;
         let loaded = sandbox.run(until, |lua| {
             register(lua, &made)?;
@@ -70,6 +71,16 @@ impl Plugin {
         let (adds, functions) = made.take().expect("it was there");
         loaded.map_err(|stopped| stopped.text)?;
         Ok(Plugin { name: name.to_owned(), adds, sandbox, functions })
+    }
+
+    /// `init.lua` again, for the functions that its keymaps run. (What else it says, and what is
+    /// wrong with it, is known from the first time: `init`.)
+    pub fn of_init(code: &[u8], config: &Json, is_program: fn(&str) -> bool, until: Instant) -> Result<Plugin, String> {
+        let made: Made = Rc::new(RefCell::new(Some(Default::default())));
+        let sandbox = Sandbox::new(INIT).map_err(|e| format!("{INIT}: {e}"))?;
+        let _ = sandbox.run(until, |lua| evaluate(lua, sandbox.load(code), is_program, &Rc::default(), config, &mut Vec::new(), Some(made.clone())));
+        let (adds, functions) = made.take().expect("it was there");
+        Ok(Plugin { name: INIT.to_owned(), adds, sandbox, functions })
     }
 
     /// The range is that of a text object.
@@ -103,17 +114,28 @@ impl Plugin {
     }
 }
 
-fn register(lua: &Lua, made: &Rc<RefCell<Option<(Adds, Functions)>>>) -> mlua::Result<()> {
-    /// Add something, while the file runs.
-    fn add(lua: &Lua, made: &RefCell<Option<(Adds, Functions)>>, f: impl FnOnce(&mut Adds, &mut Functions)) -> mlua::Result<()> {
-        match &mut *made.borrow_mut() {
-            Some((adds, functions)) => {
-                f(adds, functions);
-                Ok(())
-            }
-            None => Err(wrong(lua, "a plugin adds things when it is loaded, not later")),
+/// What a file adds while it runs, and nothing after that.
+pub type Made = Rc<RefCell<Option<(Adds, Functions)>>>;
+
+fn add(lua: &Lua, made: &Made, f: impl FnOnce(&mut Adds, &mut Functions)) -> mlua::Result<()> {
+    match &mut *made.borrow_mut() {
+        Some((adds, functions)) => {
+            f(adds, functions);
+            Ok(())
         }
+        None => Err(wrong(lua, "a plugin adds things when it is loaded, not later")),
     }
+}
+
+/// Keys that run a function.
+pub fn add_keymap(lua: &Lua, made: &Made, modes: &str, keys: &str, what: &str, function: &Function) -> mlua::Result<()> {
+    add(lua, made, |adds, functions| {
+        adds.keymaps.push((modes.replace('x', "v"), keys.to_owned(), what.to_owned()));
+        functions.keymaps.push(function.clone());
+    })
+}
+
+fn register(lua: &Lua, made: &Made) -> mlua::Result<()> {
     let globals = lua.globals();
     let to = made.clone();
     globals.set("command", lua.create_function(move |lua, (name, options, function): (Value, Value, Value)| {
@@ -169,12 +191,9 @@ fn register(lua: &Lua, made: &Rc<RefCell<Option<(Adds, Functions)>>>) -> mlua::R
         let what = desc(&options).map_err(|what| wrong(lua, &format!("keymap: {what}")))?;
         let modes = crate::modes(&modes);
         let (Some(modes), Some(keys), Some(function)) = (modes, text(&keys), function.as_function()) else {
-            return Err(wrong(lua, "a plugin's keymap takes the modes (n, i, v), the keys, and a function (init.lua's are for keys that stand for others)"));
+            return Err(wrong(lua, "a plugin's keymap takes the modes (n, i, v), the keys, and a function (init.lua's can be for other keys and commands too)"));
         };
-        add(lua, &to, |adds, functions| {
-            adds.keymaps.push((modes.replace('x', "v"), keys, what));
-            functions.keymaps.push(function.clone());
-        })
+        add_keymap(lua, &to, &modes, &keys, &what, function)
     })?)?;
     let to = made.clone();
     globals.set("before_save", lua.create_function(move |lua, function: Value| {

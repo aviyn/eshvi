@@ -112,7 +112,7 @@ impl App {
     /// Everything sent so far is done: a `:` command that says something is through.
     pub fn settle(&mut self) {
         self.engine.send(Command::Configure { set: vec!["there".into()], keymaps: vec![] });
-        let mark = Event::Message { error: true, text: "init.lua: There is no option there".into() };
+        let mark = Event::Message { error: true, text: "There is no option there".into() };
         self.until("settled", |a| a.news.contains(&mark) || a.news.contains(&Event::Exited));
         self.news.retain(|e| *e != mark);
     }

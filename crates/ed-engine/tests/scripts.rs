@@ -22,7 +22,7 @@ fn with_plugins(plugins: &[(&str, &str)]) -> Folder {
 fn on(folder: &Folder, name: &str, text: &str) -> App {
     let path = folder.file(name, text);
     let mut app = App::new(folder);
-    app.send(Command::Plugins { disabled: vec![] });
+    app.send(Command::Plugins { disabled: vec![], init: None });
     app.open(&path);
     app
 }
@@ -380,14 +380,41 @@ fn which_plugins_there_are() {
     // Read again.
     std::fs::remove_file(folder.0.join("plugins/broken.lua")).unwrap();
     std::fs::remove_file(folder.0.join("plugins/sort.lua")).unwrap();
-    app.send(Command::Plugins { disabled: vec!["names".into(), "comment".into(), "algin".into()] });
-    assert_eq!(app.said(), "init.lua: there is no plugin algin to disable");
+    app.send(Command::Plugins { disabled: vec!["names".into(), "comment".into(), "algin".into()], init: None });
+    assert_eq!(app.said(), "There is no plugin algin to disable");
     app.keys("ugc:Fine<CR>");
     assert_eq!((app.text().as_str(), app.said().contains("There is no command :Fine")), ("b\na", true));
     app.keys("<Esc>:SortLines<CR>");
     assert_eq!(app.text(), "a\nb");
     app.keys(":ConfigReload<CR>");
     assert!(app.news.contains(&Event::ConfigReload));
+}
+
+#[test]
+fn keys_of_init_lua_run_functions() {
+    let folder = with_plugins(&[("mine.lua", "keymap('n', 'X', function(ed) ed.set_line(1, 'of a plugin') end)")]);
+    let mut app = on(&folder, "a.txt", "one\ntwo\n");
+    let init = "local n = config.editor.shiftwidth
+        keymap('n', 'X', function(ed, count) ed.set_line(1, n .. ' ' .. (count or 'none')) end)
+        keymap('n', '<Space>ff', function(ed) ed.message('files') end, { desc = 'My files' })
+        keymap('n', '<Space>x', function(ed) nonsense() end)
+        if executable('no-such-program') then set.wrap = false end
+        language.add('x', {}) lsp.server('x', { cmd = 'x', filetypes = 'x' }) plugin.disable('mine') treesitter.install('go')
+        config.theme = 'day'
+        wrong()
+        keymap('n', 'Y', function(ed) ed.message('no') end)";
+    app.send(Command::Plugins { disabled: vec![], init: Some((init.into(), serde_json::json!({ "editor": { "shiftwidth": 3 } }))) });
+    assert_eq!(app.said(), "", "what is wrong was said before");
+    app.keys("2X");
+    assert_eq!(app.text(), "3 2\ntwo", "it comes before a plugin's");
+    // (Its keys are nothing else any more, as the window has it from the first run.)
+    app.engine.send(Command::Configure { set: vec![], keymaps: vec![Keymap { modes: "n".into(), keys: "<Space>ff".into(), ..Keymap::default() }] });
+    app.keys("<Space>ff");
+    assert_eq!(app.said(), "files");
+    app.keys("<Space>x");
+    assert_eq!(app.said(), "init.lua:4: attempt to call a nil value (global 'nonsense')");
+    app.keys("Y");
+    assert_ne!(app.said(), "no");
 }
 
 #[test]

@@ -210,7 +210,7 @@ impl State {
         }
         all.sort_by_key(|n| order(&n.key));
         let next = |n: Next| {
-            // (What `init.lua` calls them comes first.)
+            // (What the settings call them comes first.)
             let named = || self.keymaps.name(*mode, &[&typed[..], std::slice::from_ref(&n.key)].concat()).map(str::to_owned);
             let group = || GROUPS.iter().find(|(k, _)| keys(k).strip_prefix(&typed[..]) == Some(std::slice::from_ref(&n.key))).map(|(_, what)| (*what).to_owned());
             let what = n.what.clone().filter(|_| n.more == 0).or_else(named).or(n.what.clone()).or_else(group).unwrap_or_else(|| format!("{} more", n.more));

@@ -453,9 +453,9 @@ impl State {
             // (The servers' languages can have other names now.)
             Command::LanguagesChanged => self.set_servers(None),
             Command::Servers(servers) => self.set_servers(Some(servers)),
-            Command::Plugins { disabled } => {
+            Command::Plugins { disabled, init } => {
                 let time = Duration::from_millis(self.core.options().plugintimeout.into());
-                let (bound, wrong) = self.lua.load(&disabled, time);
+                let (bound, wrong) = self.lua.load(&disabled, init.as_ref(), time);
                 self.core.bind(bound);
                 wrong.into_iter().for_each(|w| self.complain(w));
             }
@@ -469,7 +469,7 @@ impl State {
                 let indent = self.core.options().indent;
                 for arg in set {
                     if let Err(error) = self.core.configure(&arg) {
-                        self.complain(format!("init.lua: {error}"));
+                        self.complain(error);
                     }
                 }
                 // (That was for every file, but a language has its own.)

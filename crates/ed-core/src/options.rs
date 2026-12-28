@@ -131,6 +131,25 @@ const NAMES: &[(&str, &str)] = &[
     ("plugintimeout", "pto"),
 ];
 
+/// What an option is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Setting {
+    Flag(bool),
+    Number(u32),
+    Word(String),
+}
+
+impl Setting {
+    /// The argument of `:set` that makes the option `name` this.
+    pub fn arg(&self, name: &str) -> String {
+        match self {
+            Setting::Flag(on) => format!("{}{name}", if *on { "" } else { "no" }),
+            Setting::Number(n) => format!("{name}={n}"),
+            Setting::Word(word) => format!("{name}={word}"),
+        }
+    }
+}
+
 enum Value<'a> {
     Flag(&'a mut bool),
     Number(&'a mut u32),
@@ -150,6 +169,16 @@ impl Options {
             (false, _, true) => Side::Down,
             (false, _, false) => Side::Up,
         }
+    }
+
+    /// All of them, by their long names.
+    pub fn all(mut self) -> Vec<(&'static str, Setting)> {
+        let mut setting = |name| match self.value(name) {
+            Value::Flag(on) => Setting::Flag(*on),
+            Value::Number(n) => Setting::Number(*n),
+            Value::Clipboard(on) => Setting::Word(if *on { CLIPBOARDS[0] } else { "" }.into()),
+        };
+        NAMES.iter().map(|(name, _)| (*name, setting(name))).collect()
     }
 
     fn value(&mut self, name: &str) -> Value<'_> {
@@ -219,6 +248,24 @@ impl Options {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_of_them_can_be_set_to_what_they_are() {
+        let mut other = Options::default();
+        for (name, setting) in Options::default().all() {
+            let different = match setting {
+                Setting::Flag(on) => Setting::Flag(!on),
+                Setting::Number(n) => Setting::Number(n + 1),
+                Setting::Word(_) => Setting::Word("unnamed".into()),
+            };
+            assert_eq!(other.set(&different.arg(name)), Ok(None), "{name}");
+        }
+        assert!(other.all().iter().zip(Options::default().all()).all(|(a, b)| *a != b));
+        for (name, setting) in Options::default().all() {
+            assert_eq!(other.set(&setting.arg(name)), Ok(None), "{name}");
+        }
+        assert_eq!(other, Options::default());
+    }
 
     #[test]
     fn set() {

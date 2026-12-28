@@ -1,8 +1,8 @@
-//! Keys that stand for others (`keymap` in `init.lua`).
+//! Keys that stand for others (`[keys]` in `config.toml`, and `keymap` in `init.lua`).
 
 use ed_proto::{keys, Key, Keymap, Mode};
 
-/// Those that are there unless `init.lua` has others for the same keys.
+/// Those that are there unless the settings have others for the same keys.
 const OWN: [(&str, &str, &str); 35] = [
     ("n", "<Space><Space>", ":PickFiles"),
     ("n", "<Space>,", ":PickOpen"),
@@ -70,10 +70,20 @@ impl Keymaps {
     pub fn set(&mut self, maps: Vec<Keymap>) {
         self.typed.clear();
         let own = OWN.map(|(modes, keys, to)| Keymap { modes: modes.into(), keys: keys.into(), to: to.into(), ..Keymap::default() });
-        let (names, maps): (Vec<Keymap>, Vec<Keymap>) = maps.into_iter().partition(|m| m.to.is_empty());
+        let (names, maps): (Vec<Keymap>, Vec<Keymap>) = maps.into_iter().partition(|m| m.to.is_empty() && !m.desc.is_empty());
         self.names = names.into_iter().map(|m| (m.modes, keys(&m.keys), m.desc)).collect();
+        self.maps.clear();
         // (Of two for the same keys, the last one counts.)
-        self.maps = own.into_iter().chain(maps).map(|m| Map { modes: m.modes, keys: keys(&m.keys), to: target(&m.to), desc: m.desc }).collect();
+        for map in own.into_iter().chain(maps) {
+            let keys = keys(&map.keys);
+            if map.to.is_empty() {
+                let off = map.modes.replace('x', "v");
+                self.maps.iter_mut().filter(|m| m.keys == keys).for_each(|m| m.modes.retain(|c| !off.contains(if c == 'x' { 'v' } else { c })));
+                self.maps.retain(|m| !m.modes.is_empty());
+            } else {
+                self.maps.push(Map { modes: map.modes, keys, to: target(&map.to), desc: map.desc });
+            }
+        }
     }
 
     /// The name that the keys after these have.
@@ -201,6 +211,17 @@ mod tests {
         assert_eq!(typed(&mut m, "<Space>ff", Mode::Line), keys(" ff"));
         m.set(vec![Keymap { modes: "n".into(), keys: "<A-j>".into(), to: "ddp".into(), ..Keymap::default() }]);
         assert_eq!(typed(&mut m, "<M-j>", Mode::Normal), keys("ddp"));
+    }
+
+    #[test]
+    fn keys_can_be_what_they_were() {
+        let mut m = Keymaps::default();
+        let off = |modes: &str, keys: &str| Keymap { modes: modes.into(), keys: keys.into(), ..Keymap::default() };
+        m.set(vec![off("n", "<C-h>"), off("n", "<Space>ca"), off("n", "gone")]);
+        assert_eq!(typed(&mut m, "<C-h><C-l>", Mode::Normal), keys("<C-h><C-w>l"));
+        assert_eq!(typed(&mut m, "<Space>ca", Mode::Visual), keys(":CodeActions<CR>"), "that is another mode");
+        assert_eq!(m.name('n', &keys("gone")), None);
+        assert!(!m.all().any(|(modes, k, ..)| modes.contains('n') && k == keys("<Space>ca")));
     }
 
     #[test]

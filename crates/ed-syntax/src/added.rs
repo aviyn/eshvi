@@ -1,4 +1,4 @@
-//! Languages that the user adds, or says something else about: `language.add` in `init.lua`.
+//! Languages that the user adds, or says something else about: `[languages]` in `config.toml`.
 
 use std::path::PathBuf;
 

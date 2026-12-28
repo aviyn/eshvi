@@ -66,7 +66,7 @@ impl Grammar {
     /// From a compiled library. It stays loaded for as long as the app runs.
     pub fn load(library: &Path, symbol: &str, highlights: &str, injections: &str, aliases: &[(String, String)]) -> Result<Self> {
         // SAFETY: a grammar is native code, and nothing can check it: only what the app's list
-        // names (with its checksum), or the user's `init.lua`, gets compiled into this folder.
+        // names (with its checksum), or the user's settings, gets compiled into this folder.
         let language = unsafe {
             let library = libloading::Library::new(library).with_context(|| format!("{} can't be loaded", library.display()))?;
             let function = *library.get::<unsafe extern "C" fn() -> *const ()>(symbol.as_bytes()).with_context(|| format!("it has no {symbol}"))?;

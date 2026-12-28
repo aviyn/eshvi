@@ -3,8 +3,8 @@
 //! (`note`), and `eshvi-n --move-old-folders` moves them (`main`).
 //!
 //! That the `eshvi` folders exist says nothing (the new app has the same ones): what tells is
-//! Neovim's folder in one of them, or settings with no `init.lua` beside them. Only what is known
-//! to be Eshvi-n's is moved, so anything else stays where it is.
+//! Neovim's folder in one of them, or settings with nothing of the new app's (`host::whose`). Only
+//! what is known to be Eshvi-n's is moved, so anything else stays where it is.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -58,7 +58,7 @@ impl Bases {
     /// Whether the `eshvi` folders are the ones Eshvi-n had.
     fn old_ones(&self) -> bool {
         let config = self.config.join(OLD);
-        [&self.config, &self.data, &self.state].iter().any(|b| there(&b.join(OLD).join("nvim"))) || (there(&config.join("config.toml")) && !there(&config.join("init.lua")))
+        [&self.config, &self.data, &self.state].iter().any(|b| there(&b.join(OLD).join("nvim"))) || host::whose::is_eshvi_ns(&config)
     }
 
     /// Eshvi-n's own settings, when there are some.

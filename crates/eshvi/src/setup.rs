@@ -1,19 +1,16 @@
-//! What goes on beside the window: `init.lua` is run, and languages are installed. That can
-//! take a while, so it is done on threads, and the window hears of it.
+//! What goes on beside the window: languages are installed. That can take a while, so it is done
+//! on threads, and the window hears of it.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 
-use ed_proto::{Keymap, Server};
 use ed_syntax::{Added, Indent, Languages, Place, Source, State};
 
-use crate::config::NEW_INIT;
+use crate::settings::Settings;
 
 #[derive(Debug, PartialEq)]
 pub enum News {
-    /// What `init.lua` sets.
-    Init { set: Vec<String>, keymaps: Vec<Keymap>, servers: Vec<Server>, disabled: Vec<String> },
     /// Files can be in other languages now, or have other colors.
     Languages,
     /// Something is wrong, and what.
@@ -24,15 +21,16 @@ pub enum News {
 
 enum Heard {
     News(News),
-    /// A language somebody asked for by a command (`asked`), or that `init.lua` lists.
+    /// A language somebody asked for by a command (`asked`), or that the settings list.
     Language { name: String, state: State, asked: bool },
-    /// `init.lua` was run. It wants these grammars, and with `others` also those of the files
-    /// that are opened.
-    Ran { grammars: Vec<String>, others: bool },
+    /// The settings' languages are known. They want these grammars, and with `others` also those of
+    /// the files that are opened.
+    Known { grammars: Vec<String>, others: bool },
 }
 
 pub struct Setup {
-    init: PathBuf,
+    /// Where paths in the settings start.
+    folder: PathBuf,
     home: PathBuf,
     languages: Arc<Languages>,
     say: mpsc::Sender<Heard>,
@@ -40,21 +38,24 @@ pub struct Setup {
     changed: Arc<dyn Fn() + Send + Sync>,
     /// The languages under way and how far each is, in the order first heard of.
     busy: Vec<(String, State)>,
-    /// Whether opened files get their grammars; not before `init.lua` was run.
+    /// Whether opened files get their grammars; not before the settings' are known.
     others: bool,
     /// The languages that were asked for already.
     wanted: HashSet<String>,
+    /// How many settings there were so far, and which of them the languages are by. (Two saves in
+    /// a row are on two threads, and the second can be faster.)
+    settings: (u64, Arc<Mutex<u64>>),
     /// Threads that are still at it.
     #[cfg(test)]
     working: Arc<()>,
 }
 
 impl Setup {
-    /// `home` is what `~` is; `changed` is called when there is news.
-    pub fn new(init: PathBuf, home: PathBuf, languages: Arc<Languages>, changed: impl Fn() + Send + Sync + 'static) -> Self {
+    /// `folder` is that of the settings, and `home` is what `~` is; `changed` is called when there is news.
+    pub fn new(folder: PathBuf, home: PathBuf, languages: Arc<Languages>, changed: impl Fn() + Send + Sync + 'static) -> Self {
         let (say, heard) = mpsc::channel();
         Self {
-            init,
+            folder,
             home,
             languages,
             say,
@@ -63,6 +64,7 @@ impl Setup {
             busy: Vec::new(),
             others: false,
             wanted: HashSet::new(),
+            settings: Default::default(),
             #[cfg(test)]
             working: Arc::new(()),
         }
@@ -84,21 +86,24 @@ impl Setup {
         });
     }
 
-    /// Run `init.lua` (or the one there would be), and make the languages it lists or adds ready.
-    pub fn run(&self) {
-        let (path, home) = (self.init.clone(), self.home.clone());
+    /// Make the languages ready that the settings list or add.
+    pub fn use_settings(&mut self, settings: &Settings) {
+        let new = settings.languages.iter().map(|l| added(l.clone(), &self.folder, &self.home)).collect::<Vec<_>>();
+        let mut names = settings.grammars.clone();
+        names.extend(new.iter().filter(|l| l.grammar.is_some()).map(|l| l.name.clone()));
+        let others = settings.auto_install;
+        self.settings.0 += 1;
+        let (this, used) = self.settings.clone();
         self.work(move |languages, say| {
-            let (init, error) = ed_lua::init(&path, NEW_INIT, |name| ed_engine::program(name).is_some());
-            if let Some(error) = error {
-                say(Heard::News(News::Wrong(error)));
+            {
+                let mut used = used.lock().unwrap_or_else(PoisonError::into_inner);
+                if *used > this {
+                    return;
+                }
+                *used = this;
+                languages.add(new);
+                say(Heard::Known { grammars: names.iter().filter_map(|n| languages.name(n)).collect(), others });
             }
-            let keymaps = init.keymaps.into_iter().map(|[modes, keys, to, desc]| Keymap { modes, keys, to, desc }).collect();
-            let mut names = init.grammars;
-            names.extend(init.languages.iter().filter(|l| l.grammar.is_some()).map(|l| l.name.clone()));
-            let folder = path.parent().unwrap_or(Path::new(""));
-            languages.add(init.languages.into_iter().map(|l| added(l, folder, &home)).collect());
-            say(Heard::Ran { grammars: names.iter().filter_map(|n| languages.name(n)).collect(), others: !init.only_listed });
-            say(Heard::News(News::Init { set: init.set, keymaps, servers: init.servers.into_iter().map(server).collect(), disabled: init.disabled }));
             say(Heard::News(News::Languages));
             languages.want(&names, false, &|name, state| say(Heard::Language { name: name.to_owned(), state, asked: false }));
         });
@@ -163,7 +168,7 @@ impl Setup {
         while let Ok(heard) = self.heard.try_recv() {
             match heard {
                 Heard::News(n) => news.push(n),
-                Heard::Ran { grammars, others } => {
+                Heard::Known { grammars, others } => {
                     self.wanted.extend(grammars);
                     self.others = others;
                 }
@@ -216,14 +221,7 @@ impl Setup {
     }
 }
 
-/// What `lsp.server` said.
-fn server(server: ed_lua::Server) -> Server {
-    let ed_lua::Server { name, cmd, filetypes, root_markers, needs_root, settings, init_options, env } = server;
-    let json = |value: Option<_>| value.map_or(String::new(), |v| format!("{v}"));
-    Server { name, cmd, filetypes, root_markers, needs_root, settings: json(settings), init_options: json(init_options), env }
-}
-
-/// What `language.add` said, with its folder found: from the home folder, or from `init.lua`'s.
+/// What the settings say of a language, with its folder found: from the home folder, or theirs.
 fn added(language: ed_lua::Language, folder: &Path, home: &Path) -> Added {
     let ed_lua::Language { name, extensions, comment, indent, aliases, grammar } = language;
     let place = |place| match place {
@@ -255,7 +253,7 @@ mod tests {
         }
 
         fn setup(&self) -> Setup {
-            Setup::new(self.0.join("init.lua"), self.0.clone(), Arc::new(Languages::new(self.0.join("grammars"), self.0.join("languages"))), || {})
+            Setup::new(self.0.clone(), self.0.clone(), Arc::new(Languages::new(self.0.join("grammars"), self.0.join("languages"))), || {})
         }
     }
 
@@ -273,26 +271,29 @@ mod tests {
     }
 
     #[test]
-    fn what_init_lua_sets_and_what_is_wrong_with_it() {
-        let dir = Folder::new("init");
+    fn listed_grammars_are_installed() {
+        let dir = Folder::new("listed");
         let mut setup = dir.setup();
-        std::fs::write(dir.0.join("init.lua"), "").unwrap();
-        setup.run();
-        assert_eq!(all(&mut setup), [News::Init { set: vec![], keymaps: vec![], servers: vec![], disabled: vec![] }, News::Languages]);
-        std::fs::write(dir.0.join("init.lua"), "if executable('sh') and not executable('no-such-program') then\nlsp.server('a', { cmd = 'sh', filetypes = 'rust', settings = { b = 1 } }) end set.shiftwidth = 2\nkeymap('n', 'Q', ':q', { desc = 'Close it' })\ntreesitter.install { 'rust', 'klingon' } plugin.disable('sort')\nnonsense()").unwrap();
-        setup.run();
-        let servers = vec![Server { name: "a".into(), cmd: vec!["sh".into()], filetypes: vec!["rust".into()], settings: "{\"b\":1}".into(), ..Server::default() }];
-        let keymaps = vec![Keymap { modes: "n".into(), keys: "Q".into(), to: ":q".into(), desc: "Close it".into() }];
-        assert_eq!(
-            all(&mut setup),
-            [
-                News::Wrong("init.lua:5: attempt to call a nil value (global 'nonsense')".into()),
-                News::Init { set: vec!["shiftwidth=2".into()], keymaps, servers, disabled: vec!["sort".into()] },
-                News::Languages,
-                News::Wrong("klingon has no colors: Eshvi has no grammar of this name".into()),
-            ]
-        );
+        setup.use_settings(&Settings { grammars: vec!["rust".into(), "klingon".into()], ..Settings::default() });
+        assert_eq!(all(&mut setup), [News::Languages, News::Wrong("klingon has no colors: Eshvi has no grammar of this name".into())]);
         assert!(!dir.0.join("grammars").exists(), "nothing was installed");
+    }
+
+    #[test]
+    fn the_last_settings_count() {
+        let dir = Folder::new("last");
+        let mut setup = dir.setup();
+        let with = |name: &str| Settings { languages: vec![ed_lua::Language { name: name.into(), extensions: vec!["x".into()], ..Default::default() }], ..Settings::default() };
+        // The threads of both start, and which of them goes first is anyone's guess.
+        for _ in 0..50 {
+            let used = setup.settings.1.clone();
+            let wait = used.lock().unwrap();
+            setup.use_settings(&with("one"));
+            setup.use_settings(&with("two"));
+            drop(wait);
+            all(&mut setup);
+            assert_eq!(setup.languages.name("x").as_deref(), Some("two"));
+        }
     }
 
     #[test]
@@ -300,23 +301,22 @@ mod tests {
         let dir = Folder::new("opened");
         // (There is nothing at that place, so it can't be installed.)
         let list = "[[language]]\nname = \"notes\"\ncrate = \"notes\"\nversion = \"1.0.0\"\nsha256 = \"0\"\n";
-        let setup = |init: &str| {
-            std::fs::write(dir.0.join("init.lua"), init).unwrap();
+        let setup = || {
             let from = format!("file://{}", dir.0.join("from").display());
             let languages = Languages::with_list(dir.0.join("grammars"), dir.0.join("languages"), list, &from);
-            Setup::new(dir.0.join("init.lua"), dir.0.clone(), Arc::new(languages), || {})
+            Setup::new(dir.0.clone(), dir.0.clone(), Arc::new(languages), || {})
         };
         let tried = |setup: &mut Setup| {
             setup.opened(["rust", "notes", "notes", "mine"].into_iter());
             all(setup).into_iter().filter(|n| matches!(n, News::Wrong(why) if why.starts_with("notes has no colors: "))).count()
         };
-        let mut only_listed = setup("treesitter.auto_install = false");
-        only_listed.run();
+        let mut only_listed = setup();
+        only_listed.use_settings(&Settings::default());
         all(&mut only_listed);
         assert_eq!(tried(&mut only_listed), 0);
-        let mut s = setup("");
-        assert_eq!(tried(&mut s), 0, "init.lua may still say no");
-        s.run();
+        let mut s = setup();
+        assert_eq!(tried(&mut s), 0, "the settings may still say no");
+        s.use_settings(&Settings { auto_install: true, ..Settings::default() });
         all(&mut s);
         assert_eq!((tried(&mut s), tried(&mut s)), (1, 0), "once");
     }

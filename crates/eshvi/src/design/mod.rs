@@ -260,7 +260,7 @@ impl Design {
 
     fn needs_slang(&mut self, name: &str) -> bool {
         if !self.runs(SLANG) {
-            self.complain("This needs slang-server, which isn't running (lsp.server in init.lua adds it)");
+            self.complain("This needs slang-server, which isn't running ([servers] in config.toml adds it)");
         } else if !self.has(SLANG, name) {
             self.complain(format!("This slang-server has no {name}: a newer one is needed"));
         }

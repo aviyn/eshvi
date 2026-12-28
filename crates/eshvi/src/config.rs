@@ -1,10 +1,11 @@
-//! `config.toml`: fonts, the theme and the panels. (Editing, keys and languages are
-//! `init.lua`'s.) The names are those of Eshvi-n's settings where they mean the same.
+//! What `config.toml` says of the window: fonts, the theme and the panels. (`settings.rs` reads
+//! it, with the options, keys, languages and servers.) The names are those of Eshvi-n's settings
+//! where they mean the same.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use ui::diff_view::Layout;
 use ui::fonts::FontSpec;
 use ui::picker::PreviewPlacement;
@@ -13,7 +14,7 @@ use ui::tree_view::Sort;
 
 use crate::theme;
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// A file in `themes`, or one of Eshvi's own.
@@ -23,11 +24,7 @@ pub struct Config {
     /// That of tabs, panels and popups.
     pub ui_font: Option<String>,
     pub alt_is_meta: bool,
-    pub cursor_blink: bool,
-    pub smooth_scroll: bool,
-    pub scrollbar: scrollbar::Mode,
-    /// A line on top of the active split, where there are several.
-    pub split_bar: bool,
+    pub editor: Editor,
     pub session: Session,
     pub explorer: Explorer,
     pub outline: Outline,
@@ -45,10 +42,7 @@ impl Default for Config {
             font: None,
             ui_font: None,
             alt_is_meta: true,
-            cursor_blink: true,
-            smooth_scroll: true,
-            scrollbar: scrollbar::Mode::Auto,
-            split_bar: false,
+            editor: Editor::default(),
             session: Session::default(),
             explorer: Explorer::default(),
             outline: Outline::default(),
@@ -61,7 +55,32 @@ impl Default for Config {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+/// What the window has to do with the text. (The other names in `[editor]` are the options of
+/// `:set`, which are the engine's.)
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Editor {
+    pub cursor_blink: bool,
+    pub smooth_scroll: bool,
+    pub scrollbar: scrollbar::Mode,
+    /// A line on top of the active split, where there are several.
+    pub split_bar: bool,
+}
+
+impl Default for Editor {
+    fn default() -> Self {
+        Self { cursor_blink: true, smooth_scroll: true, scrollbar: scrollbar::Mode::Auto, split_bar: false }
+    }
+}
+
+impl Editor {
+    /// Whether this is one of them.
+    pub fn has(name: &str) -> bool {
+        ["cursor_blink", "smooth_scroll", "scrollbar", "split_bar"].contains(&name)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Session {
     /// A folder opens as it was left, with its files, splits and panels.
@@ -74,7 +93,7 @@ impl Default for Session {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Explorer {
     /// Whether it shows when a window opens on a folder.
@@ -92,7 +111,7 @@ impl Default for Explorer {
 }
 
 /// The names of the active file, below the explorer.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Outline {
     pub enabled: bool,
@@ -108,7 +127,7 @@ impl Default for Outline {
 }
 
 /// The preview of Markdown.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Preview {
     /// The text's if there is none.
@@ -123,14 +142,14 @@ impl Default for Preview {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Picker {
     pub preview: PreviewPlacement,
 }
 
 /// The view of what was changed.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Diff {
     pub layout: Layout,
@@ -145,7 +164,7 @@ impl Default for Diff {
 }
 
 /// The terminals, and the panel that they are in.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Terminal {
     /// The panel's, in rows of text, until it is dragged.
@@ -188,7 +207,7 @@ impl Default for Terminal {
 }
 
 /// The panel with Claude Code or another coding agent.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Agent {
     /// Whether there is one.
@@ -212,8 +231,13 @@ impl Default for Agent {
 }
 
 /// What a new `config.toml` says.
-pub const NEW: &str = r##"# Eshvi's looks. What is commented out is what there is without it.
-# (How it edits, its keys and languages are in init.lua beside this file.)
+pub const NEW: &str = r##"# Eshvi's settings. What is commented out is the default, or an example.
+#
+# For conditions and functions there can be a file init.lua beside this one.
+# It has the same settings by the same names, and comes after this file:
+#
+#   if executable("fish") then config.terminal.shell = "fish" end
+#   keymap("n", "<Space>x", function(ed) ed.message("Hello") end)
 
 # "night", "day", or a file of your own: themes/mine.toml here is "mine".
 # theme = "night"
@@ -222,10 +246,43 @@ pub const NEW: &str = r##"# Eshvi's looks. What is commented out is what there i
 # ui_font = "Inter:h13"
 
 # alt_is_meta = true
+
+[editor]
+# number = true
+# relativenumber = false
+# cursorline = false            # a background for the line you are in
+# wrap = true
+# scrolloff = 0                 # rows kept above and below the cursor
+# tabstop = 8                   # these three: for languages that say nothing of it
+# shiftwidth = 8
+# expandtab = false
+# ignorecase = false
+# smartcase = false
+# hlsearch = true
+# matchparen = true
+# autopairs = true              # typing a bracket puts the closing one too
+# jumplabels = true             # s and S jump by letters
+# keyhints = true               # what can be typed next, shown after a pause
+# inlayhints = true             # what language servers say between the words
+# splitright = false
+# splitbelow = false
+# clipboard = ""                # "unnamed": yank to the system's clipboard
+# plugintimeout = 1000          # milliseconds
 # cursor_blink = true
 # smooth_scroll = true
 # scrollbar = "auto"            # or "always", "never"
 # split_bar = false             # a line on top of the split you are in
+
+[keys.normal]                   # and [keys.visual], [keys.insert]
+# "<Space>d" = { keys = "yyp", desc = "Double the line" }  # desc: what the key hints say
+# "<Space>v" = { desc = "Design" }                         # a name for the keys that begin so
+# "<Space>vh" = ":Hierarchy"
+# "<Space>vd" = ":TraceDrivers"
+# "<Space>vl" = ":TraceLoads"
+# "<C-h>" = false                                          # no longer what it is without this
+
+[plugins]                       # Lua files in the folder plugins beside this file
+# disabled = ["align"]         # Eshvi has align (:Align, gA), comment (gc), sort (:SortLines)
 
 [session]
 # auto = true                   # a folder opens as you left it: files, splits, panels
@@ -275,6 +332,34 @@ pub const NEW: &str = r##"# Eshvi's looks. What is commented out is what there i
 
 [agent.commands]                # more agents for "+" to choose from
 # codex = ["codex"]
+
+# What a language needs to have colors (its grammar) comes with Eshvi, or is downloaded and
+# compiled when you first open a file in it.
+[grammars]
+# auto_install = true           # false: only those below
+# install = ["cpp", "bash"]    # have these at once, for code in Markdown and popups too
+
+# Something else for a language, or one of your own.
+# [languages.rust]
+# indent = 2                    # or "tab"
+# [languages.mylang]
+# extensions = ["ml1"]
+# comment = "#"
+# grammar = { url = "https://github.com/me/tree-sitter-mylang", revision = "4f2a9c1" }
+
+# Language servers. Eshvi knows rust_analyzer, clangd, pylsp, lua_ls and slang_server, and uses
+# those whose programs you have. Of these say only what is to be different. One starts with the
+# first file that it is for, in the nearest folder above that has the first of its root_markers,
+# or the second if none has that, and so on. There are init_options and env too, and needs_root,
+# to start only where there is such a folder.
+# [servers.rust_analyzer.settings]
+# rust-analyzer.check.command = "clippy"
+# [servers.clangd]
+# enabled = false
+# [servers.zls]
+# cmd = ["zls"]
+# filetypes = ["zig"]
+# root_markers = ["build.zig", ".git"]
 "##;
 
 /// Make `theme` the one in the file at `path`, and leave the rest of that as it is.
@@ -283,7 +368,7 @@ pub fn keep_theme(path: &Path, theme: &str) -> std::io::Result<()> {
     std::fs::write(path, with_theme(&old, theme))
 }
 
-fn with_theme(old: &str, theme: &str) -> String {
+pub fn with_theme(old: &str, theme: &str) -> String {
     let new = format!("theme = {}", toml::Value::from(theme));
     let is = |line: &str| line.trim_start().strip_prefix("theme").is_some_and(|rest| rest.trim_start().starts_with('='));
     // (A table's own could have the same name.)
@@ -305,108 +390,7 @@ pub const PLUGINS: &[(&str, &str)] = &[
     ("sort.lua", include_str!("../plugins/sort.lua")),
 ];
 
-/// What a new `init.lua` says.
-pub const NEW_INIT: &str = r##"-- How Eshvi edits. (Its looks are in config.toml beside this file.)
-
--- set.shiftwidth = 4
--- set.number = false
--- set.relativenumber = true
--- set.inlayhints = false       -- what language servers say between the words
--- set.keyhints = false         -- what can be typed next, shown after a pause
-
--- keymap("n", "<Space>ff", ":PickFiles")
--- keymap("n", "<Space>d", "yyp", { desc = "Double the line" })   -- what the key hints say
-
--- Plugins are Lua files in the folder plugins beside this one. Three come with Eshvi: sort,
--- for :SortLines; comment, for gc and a motion; align, for :Align and for gA and a motion.
--- plugin.disable("align")
-
--- What a language needs to have colors (its grammar) comes with Eshvi, or is downloaded and
--- compiled when you first open a file in it. List those to have at once, for code in Markdown
--- and popups too; or turn that off, and only have those you list.
--- treesitter.install({ "cpp", "bash", "markdown" })
--- treesitter.auto_install = false
-
--- A language of your own, or something else for one there is.
--- language.add("mylang", {
---   extensions = { "ml1" },
---   comment = "#",
---   indent = 2,                 -- or "tab"
---   grammar = { url = "https://github.com/me/tree-sitter-mylang", revision = "4f2a9c1" },
--- })
--- language.add("rust", { indent = 2 })
-
--- Language servers. One starts with the first file that it is for, in the nearest folder
--- above that has the first of its root_markers, or the second if none has that, and so on.
--- These are used as soon as you have their programs. A server can have settings,
--- init_options and env too, and needs_root, to start only where there is such a folder.
-
-if executable("rust-analyzer") then
-  lsp.server("rust_analyzer", {
-    cmd = { "rust-analyzer" },
-    filetypes = { "rust" },
-    -- (A workspace has one Cargo.lock, and many a Cargo.toml.)
-    root_markers = { "Cargo.lock", "Cargo.toml", ".git" },
-    -- settings = { ["rust-analyzer"] = { check = { command = "clippy" } } },
-  })
-end
-
-if executable("clangd") then
-  lsp.server("clangd", {
-    cmd = { "clangd" },
-    filetypes = { "c", "cpp" },
-    root_markers = { "compile_commands.json", "compile_flags.txt", ".clangd", ".git" },
-  })
-end
-
-if executable("pylsp") then
-  lsp.server("pylsp", {
-    cmd = { "pylsp" },
-    filetypes = { "python" },
-    root_markers = { "pyproject.toml", "setup.py", "requirements.txt", ".git" },
-  })
-end
-
-if executable("lua-language-server") then
-  lsp.server("lua_ls", {
-    cmd = { "lua-language-server" },
-    filetypes = { "lua" },
-    root_markers = { ".luarc.json", ".luarc.jsonc", ".git" },
-  })
-end
-
-if executable("slang-server") then
-  lsp.server("slang_server", {
-    cmd = { "slang-server" },
-    filetypes = { "systemverilog" },
-    root_markers = { ".slang", ".git" },
-  })
-end
-
--- A design in SystemVerilog needs none of that: it is read if the project has a folder .slang,
--- whose server.json names the list of its files as "build". :Hierarchy shows it, and
--- :TraceDrivers and :TraceLoads follow the signal at the cursor.
--- keymap("n", "<Space>v", "", { desc = "Design" })    -- a name for the keys that begin so
--- keymap("n", "<Space>vh", ":Hierarchy")
--- keymap("n", "<Space>vd", ":TraceDrivers")
--- keymap("n", "<Space>vl", ":TraceLoads")
--- keymap("n", "<Space>vu", ":DesignUp")
-"##;
-
 impl Config {
-    /// The settings in the file; without one, those there are without it. An error comes with
-    /// those too.
-    pub fn load(path: &Path) -> (Config, Option<String>) {
-        match std::fs::read_to_string(path) {
-            Ok(text) => match toml::from_str(&text) {
-                Ok(config) => (config, None),
-                Err(e) => (Config::default(), Some(format!("{} has an error, so none of it is used. {}", path.display(), e.to_string().trim_end()))),
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Config::default(), None),
-            Err(e) => (Config::default(), Some(format!("{} can't be read: {e}", path.display()))),
-        }
-    }
-
     pub fn font(&self) -> FontSpec {
         self.font.as_deref().and_then(|f| FontSpec::parse_guifont(f, SIZE)).unwrap_or_else(|| FontSpec::default_with_size(SIZE))
     }
@@ -432,48 +416,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_new_file_says_what_there_is_without_it() {
-        assert_eq!(toml::from_str::<Config>(NEW).unwrap(), Config::default());
-        // Also with the lines in use, but for the fonts, which have no name of their own then.
-        let used: String = NEW.lines().map(|l| l.strip_prefix("# ").filter(|l| l.contains(" = ") && !l.contains("font =") && !l.contains("font_size") && !l.contains("shell =") && !l.contains("codex")).unwrap_or(l)).collect::<Vec<_>>().join("\n");
-        assert!(used.contains("\nwidth = 240\n"));
-        assert_eq!(toml::from_str::<Config>(&used).unwrap(), Config::default());
-    }
-
-    #[test]
-    fn a_new_init_lua_has_servers_for_the_programs_there_are() {
-        let nowhere = Path::new("/no/such/init.lua");
-        let names = |init: &ed_lua::Init| init.servers.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
-        let (all, error) = ed_lua::init(nowhere, NEW_INIT, |_| true);
-        assert_eq!((names(&all).join(" ").as_str(), error), ("rust_analyzer clangd pylsp lua_ls slang_server", None));
-        let (none, error) = ed_lua::init(nowhere, NEW_INIT, |_| false);
-        assert_eq!((none, error), (ed_lua::Init::default(), None));
-        // Also with the lines in use.
-        let used: Vec<&str> = NEW_INIT.lines().map(|l| l.strip_prefix("-- ").filter(|l| l.contains(['(', '{', '=']) || l.starts_with([' ', '}'])).unwrap_or(l)).filter(|l| !l.starts_with(|c: char| c.is_uppercase())).collect();
-        let (init, error) = ed_lua::init(nowhere, &used.join("\n"), |_| false);
-        assert_eq!((error, init.set.len(), init.keymaps.len(), init.languages.len()), (None, 5, 7, 2));
-        assert_eq!(init.disabled, ["align"]);
-    }
-
-    #[test]
     fn a_theme_is_kept() {
         assert_eq!(with_theme(NEW, "day"), NEW.replace("# theme = \"night\"", "theme = \"day\""));
         assert_eq!(with_theme("font = 1\n  theme='x'  # mine\n[a]\ntheme = 1", "day"), "font = 1\ntheme = \"day\"  # mine\n[a]\ntheme = 1");
         assert_eq!(with_theme("[a]\ntheme = 1\n", "day"), "theme = \"day\"\n[a]\ntheme = 1\n");
-    }
-
-    #[test]
-    fn an_error_is_said_and_nothing_of_the_file_used() {
-        let dir = std::env::temp_dir().join(format!("eshvi-config-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.toml");
-        assert_eq!(Config::load(&path), (Config::default(), None));
-        std::fs::write(&path, "theme = \"day\"\nfont = \"Menlo:h12\"\n[explorer]\nvisible = false").unwrap();
-        let (config, none) = Config::load(&path);
-        assert_eq!((config.theme.as_str(), config.explorer.visible, config.font().size, none), ("day", false, 12.0, None));
-        std::fs::write(&path, "theme = \"day\"\nfnt = 1").unwrap();
-        let (config, error) = Config::load(&path);
-        assert!(config == Config::default() && error.is_some_and(|e| e.contains("config.toml") && e.contains("fnt")));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 }
