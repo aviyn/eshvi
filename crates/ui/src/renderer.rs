@@ -78,6 +78,9 @@ pub struct LayerStyle {
     /// A background for the layer's left edge, this wide (points), down to the end of what is
     /// drawn in, below the last row too: what is beside a file's text.
     pub edge: Option<(f32, Color32)>,
+    /// A row whose last cell has this background has it up to this x: that of a whole line, where
+    /// there is more room than for whole cells.
+    pub full: Option<(f32, Color32)>,
 }
 
 impl LayerStyle {
@@ -89,6 +92,7 @@ impl LayerStyle {
         rule_extend: (0.0, 0.0),
         under: None,
         edge: None,
+        full: None,
     };
 }
 
@@ -1261,7 +1265,8 @@ impl EguiGridRenderer {
             painter.rect_filled(Rect::from_min_max(frame_rect.min, end), 0.0, color);
         }
         let outer = painter;
-        let painter = painter.with_clip_rect(frame_rect.intersect(painter.clip_rect()));
+        let within = style.full.map_or(frame_rect, |(x, _)| frame_rect.with_max_x(x.max(frame_rect.max.x)));
+        let painter = painter.with_clip_rect(within.intersect(painter.clip_rect()));
         let painter = &painter;
         if input_field {
             let pad = (m.height * 0.3).round();
@@ -1312,6 +1317,14 @@ impl EguiGridRenderer {
         // with its backgrounds (the cursorline too), clipped to the region;
         // what scrolled into it is drawn from before (`old`).
         let anim = self.scrolls.get(&grid_id);
+        let paint_full = |p: &Painter, layout: &RowLayout, y: f32| {
+            let last = layout.backgrounds.last().filter(|(_, x1, _)| (x1 - size.x).abs() < 0.5);
+            if let (Some((_, _, color)), Some((x, full))) = (last, style.full) {
+                if *color == full && x > layer_rect.max.x {
+                    p.rect_filled(Rect::from_x_y_ranges(layer_rect.max.x..=x, y..=y + m.height), 0.0, full);
+                }
+            }
+        };
         let gliding = |row: usize| anim.is_some_and(|a| (a.top..a.bot).contains(&row));
         for (row, slot) in cache.iter().enumerate() {
             if labels.iter().any(|(r, _)| *r == row) || input_field && row == 1 || gliding(row) {
@@ -1319,16 +1332,18 @@ impl EguiGridRenderer {
             }
             let top_left = origin + Vec2::new(0.0, row as f32 * m.height) + shift;
             self.paint_row(painter, slot.as_ref().unwrap(), top_left, &skip_bg, palette.as_ref());
+            paint_full(painter, slot.as_ref().unwrap(), top_left.y);
         }
         if let Some(a) = anim {
             let y = |row: usize| origin.y + row as f32 * m.height;
-            let r = Rect::from_x_y_ranges(layer_rect.x_range(), y(a.top)..=y(a.bot));
+            let r = Rect::from_x_y_ranges(within.x_range(), y(a.top)..=y(a.bot));
             let clips = [painter.with_clip_rect(r.intersect(painter.clip_rect()))];
             for row in (a.top..a.bot).filter(|&r| gliding(r)) {
                 let Some(layout) = cache.get(row).and_then(Option::as_ref) else { continue };
                 let top_left = origin + Vec2::new(0.0, (row as f32 + a.offset) * m.height) + shift;
                 for p in &clips {
                     self.paint_row(p, layout, top_left, &skip_bg, palette.as_ref());
+                    paint_full(p, layout, top_left.y);
                 }
             }
             // Old rows whose lines aren't on a row now: those that scrolled
@@ -1340,6 +1355,7 @@ impl EguiGridRenderer {
                 let top_left = origin + Vec2::new(0.0, (now as f32 + a.offset) * m.height);
                 for p in &clips {
                     self.paint_row(p, layout, top_left, &|c| Some(c) == base_bg, palette.as_ref());
+                    paint_full(p, layout, top_left.y);
                 }
             }
         }

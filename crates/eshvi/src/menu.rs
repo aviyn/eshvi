@@ -1,5 +1,7 @@
 //! What the menus do, with their shortcuts, and the menu bar (macOS).
 
+use std::path::PathBuf;
+
 use Item::{Line, Of};
 
 /// Something a menu or a shortcut asks for.
@@ -8,7 +10,11 @@ pub enum Act {
     New,
     Open,
     OpenFolder,
+    /// The folders that were open last, to choose from.
+    RecentFolders,
     AddFolder,
+    NewWindow,
+    CloseWindow,
     Save,
     SaveAs,
     SaveAll,
@@ -46,8 +52,16 @@ pub enum Act {
     ZoomIn,
     ZoomOut,
     ActualSize,
+    Commands,
+    Themes,
     GoToFile,
+    RecentFiles,
+    Marks,
+    FileHistory,
+    LineHistory,
     Definition,
+    TypeDefinition,
+    Declaration,
     References,
     Symbols,
     ProjectSymbols,
@@ -56,6 +70,8 @@ pub enum Act {
     PreviousProblem,
     CodeActions,
     InlayHints,
+    /// What can be typed next.
+    NextKeys,
     NextChange,
     PreviousChange,
     StageChange,
@@ -96,6 +112,14 @@ pub enum Item {
     Line,
 }
 
+/// What was chosen in the menu bar.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Chosen {
+    Act(Act),
+    /// A folder in Open Recent.
+    Folder(PathBuf),
+}
+
 /// The menus, as in Eshvi-n where they do the same. (The app's own menu, with Settings and
 /// Quit, is apart.)
 pub const MENUS: [(&str, &[Item]); 6] = [
@@ -105,13 +129,16 @@ pub const MENUS: [(&str, &[Item]); 6] = [
             Of("New File", "⌘N", Act::New),
             Of("Open…", "⌘O", Act::Open),
             Of("Open Folder…", "", Act::OpenFolder),
+            Of("Open Recent Folder…", "", Act::RecentFolders),
             Of("Add Folder…", "", Act::AddFolder),
+            Of("New Window…", "⇧⌘N", Act::NewWindow),
             Line,
             Of("Save", "⌘S", Act::Save),
             Of("Save As…", "⇧⌘S", Act::SaveAs),
             Of("Save All", "⌥⌘S", Act::SaveAll),
             Line,
             Of("Close Editor", "⌘W", Act::Close),
+            Of("Close Window", "⇧⌘W", Act::CloseWindow),
         ],
     ),
     (
@@ -143,6 +170,9 @@ pub const MENUS: [(&str, &[Item]); 6] = [
     (
         "View",
         &[
+            Of("Commands…", "⇧⌘P", Act::Commands),
+            Of("Keys", "⇧⌘K", Act::NextKeys),
+            Line,
             Of("Side Bar", "⌘B", Act::SideBar),
             Of("Explorer", "⇧⌘E", Act::Explorer),
             Of("Source Control", "⌃⇧G", Act::SourceControl),
@@ -167,6 +197,7 @@ pub const MENUS: [(&str, &[Item]); 6] = [
             Of("Fold All", "", Act::FoldAll),
             Of("Unfold All", "", Act::UnfoldAll),
             Line,
+            Of("Theme…", "", Act::Themes),
             Of("Zoom In", "⌘=", Act::ZoomIn),
             Of("Zoom Out", "⌘-", Act::ZoomOut),
             Of("Actual Size", "⌘0", Act::ActualSize),
@@ -176,7 +207,12 @@ pub const MENUS: [(&str, &[Item]); 6] = [
         "Go",
         &[
             Of("Go to File…", "⌘P", Act::GoToFile),
+            Of("Go to Recent File…", "", Act::RecentFiles),
+            Of("Go to Mark…", "", Act::Marks),
+            Line,
             Of("Go to Definition", "F12", Act::Definition),
+            Of("Go to Type Definition", "", Act::TypeDefinition),
+            Of("Go to Declaration", "", Act::Declaration),
             Of("Go to References", "⇧F12", Act::References),
             Of("Go to Symbol in File…", "⇧⌘O", Act::Symbols),
             Of("Go to Symbol in Project…", "", Act::ProjectSymbols),
@@ -187,6 +223,8 @@ pub const MENUS: [(&str, &[Item]); 6] = [
             Line,
             Of("Next Change", "⌥F5", Act::NextChange),
             Of("Previous Change", "⇧⌥F5", Act::PreviousChange),
+            Of("History of the File…", "", Act::FileHistory),
+            Of("History of the Line…", "", Act::LineHistory),
             Line,
             Of("Next Tab", "⇧⌘]", Act::NextTab),
             Of("Previous Tab", "⇧⌘[", Act::PreviousTab),
@@ -259,11 +297,13 @@ pub struct MenuBar;
 
 #[cfg(not(target_os = "macos"))]
 impl MenuBar {
-    pub fn new(_ctx: &egui::Context) -> Self {
+    pub fn new(_ctx: &egui::Context, _window: host::open_windows::No) -> Self {
         Self
     }
+    pub fn keep_installed(&mut self) {}
+    pub fn set_recent(&mut self, _recent: Vec<(String, PathBuf)>) {}
     pub fn update(&mut self, _state: &dyn Fn(Act) -> ItemState) {}
-    pub fn poll(&mut self) -> Vec<Act> {
+    pub fn poll(&mut self) -> Vec<Chosen> {
         Vec::new()
     }
 }
@@ -271,50 +311,74 @@ impl MenuBar {
 #[cfg(target_os = "macos")]
 mod native {
     use std::collections::HashMap;
-    use std::sync::mpsc;
+    use std::path::PathBuf;
 
-    use muda::{AboutMetadata, CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+    use host::menus::Route;
+    use muda::{AboutMetadata, CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
     use ui::shortcut::{accelerator, parse_shortcut};
 
-    use super::{is_toggle, Act, Item, ItemState, MENUS, QUIT, SETTINGS};
+    use super::{is_toggle, Act, Chosen, Item, ItemState, MENUS, QUIT, SETTINGS};
 
     enum Shown {
         Plain(MenuItem),
         Check(CheckMenuItem),
     }
 
+    /// A window's menus. They are the app's while it is in front.
     pub struct MenuBar {
-        /// Kept for as long as it is the app's.
-        _menu: Menu,
-        chosen: mpsc::Receiver<MenuEvent>,
-        acts: HashMap<String, Act>,
+        route: Route,
+        chosen: HashMap<String, Chosen>,
         items: Vec<(Act, Shown, Option<ItemState>)>,
+        /// The folders that were open last, and what they are called.
+        recent: Vec<(String, PathBuf)>,
     }
 
     impl MenuBar {
-        /// Make it the app's. It wakes the window when something is chosen.
-        pub fn new(ctx: &egui::Context) -> Self {
-            let (tx, chosen) = mpsc::channel();
-            let ctx = ctx.clone();
-            MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
-                let _ = tx.send(e);
-                ctx.request_repaint();
-            }));
+        /// Those of window number `window`, which is woken when something is chosen. They are
+        /// the app's from now on.
+        pub fn new(ctx: &egui::Context, window: host::open_windows::No) -> Self {
+            let mut new = Self { route: Route::new(ctx, window), chosen: HashMap::new(), items: Vec::new(), recent: Vec::new() };
+            new.install();
+            new
+        }
+
+        /// The window is in front: make these the app's menus unless they are.
+        pub fn keep_installed(&mut self) {
+            if !self.route.is_installed() {
+                self.install();
+            }
+        }
+
+        /// What Open Recent offers.
+        pub fn set_recent(&mut self, recent: Vec<(String, PathBuf)>) {
+            if recent != self.recent {
+                self.recent = recent;
+                if self.route.is_installed() {
+                    self.install();
+                }
+            }
+        }
+
+        fn id(&mut self, name: String, chosen: Chosen) -> String {
+            let id = self.route.id(name);
+            self.chosen.insert(id.clone(), chosen);
+            id
+        }
+
+        fn plain(&mut self, name: &str, keys: &str, act: Act) -> MenuItem {
+            MenuItem::with_id(self.id(format!("{act:?}"), Chosen::Act(act)), name, true, parse_shortcut(keys).and_then(|s| accelerator(&s)))
+        }
+
+        fn install(&mut self) {
+            (self.chosen, self.items) = (HashMap::new(), Vec::new());
             let menu = Menu::new();
-            let (mut acts, mut items) = (HashMap::new(), Vec::new());
             let line = PredefinedMenuItem::separator;
-            let mut id = |act: Act| {
-                let id = format!("eshvi-{act:?}");
-                acts.insert(id.clone(), act);
-                id
-            };
-            let keys_of = |keys: &str| parse_shortcut(keys).and_then(|s| accelerator(&s));
             let about = AboutMetadata { name: Some("Eshvi".into()), version: Some(env!("CARGO_PKG_VERSION").into()), ..Default::default() };
             let app = Submenu::new("Eshvi", true);
             let _ = app.append_items(&[
                 &PredefinedMenuItem::about(Some("About Eshvi"), Some(about)),
                 &line(),
-                &MenuItem::with_id(id(SETTINGS.1), "Settings…", true, keys_of(SETTINGS.0)),
+                &self.plain("Settings…", SETTINGS.0, SETTINGS.1),
                 &line(),
                 &PredefinedMenuItem::services(None),
                 &line(),
@@ -322,7 +386,7 @@ mod native {
                 &PredefinedMenuItem::hide_others(None),
                 &PredefinedMenuItem::show_all(None),
                 &line(),
-                &MenuItem::with_id(id(QUIT.1), "Quit Eshvi", true, keys_of(QUIT.0)),
+                &self.plain("Quit Eshvi", QUIT.0, QUIT.1),
             ]);
             let _ = menu.append(&app);
             let mut window = None;
@@ -335,27 +399,40 @@ mod native {
                     match i {
                         Item::Line => drop(sub.append(&line())),
                         Item::Of(name, keys, act) if is_toggle(*act) => {
-                            let check = CheckMenuItem::with_id(id(*act), name, true, false, keys_of(keys));
+                            let id = self.id(format!("{act:?}"), Chosen::Act(*act));
+                            let check = CheckMenuItem::with_id(id, name, true, false, parse_shortcut(keys).and_then(|s| accelerator(&s)));
                             let _ = sub.append(&check);
-                            items.push((*act, Shown::Check(check), None));
+                            self.items.push((*act, Shown::Check(check), None));
                         }
+                        // (The latest are at hand.)
+                        Item::Of(.., Act::RecentFolders) => drop(sub.append(&self.recent_items())),
                         Item::Of(name, keys, act) => {
-                            let plain = MenuItem::with_id(id(*act), name, true, keys_of(keys));
+                            let plain = self.plain(name, keys, *act);
                             let _ = sub.append(&plain);
-                            items.push((*act, Shown::Plain(plain), None));
+                            self.items.push((*act, Shown::Plain(plain), None));
                         }
                     }
                 }
-                let _ = menu.append(&sub);
                 if name == "Window" {
-                    window = Some(sub);
+                    let _ = sub.append_items(&[&line(), &PredefinedMenuItem::bring_all_to_front(None)]);
+                    window = Some(sub.clone());
                 }
+                let _ = menu.append(&sub);
             }
-            menu.init_for_nsapp();
-            if let Some(window) = window {
-                window.set_as_windows_menu_for_nsapp();
+            self.route.install(menu, &window.expect("there is one"), None);
+        }
+
+        fn recent_items(&mut self) -> Submenu {
+            let sub = Submenu::new("Open Recent", true);
+            for (i, (name, folder)) in self.recent.clone().into_iter().enumerate() {
+                // (`&` marks a letter in muda.)
+                let item = MenuItem::with_id(self.id(format!("recent{i}"), Chosen::Folder(folder)), name.replace('&', "&&"), true, None);
+                let _ = sub.append(&item);
             }
-            Self { _menu: menu, chosen, acts, items }
+            let all = self.plain("More…", "", Act::RecentFolders);
+            let _ = sub.append_items(&[&PredefinedMenuItem::separator(), &all]);
+            self.items.push((Act::RecentFolders, Shown::Plain(all), None));
+            sub
         }
 
         /// Grey out and check the items as things are now.
@@ -377,11 +454,11 @@ mod native {
         }
 
         /// What was chosen since the last time.
-        pub fn poll(&mut self) -> Vec<Act> {
-            let chosen: Vec<Act> = self.chosen.try_iter().filter_map(|e| self.acts.get(&e.id.0).copied()).collect();
+        pub fn poll(&mut self) -> Vec<Chosen> {
+            let chosen: Vec<Chosen> = self.route.chosen().filter_map(|e| self.chosen.get(&e.id.0).cloned()).collect();
             // (An item with a mark turned it itself, whatever comes of it.)
             for (act, _, last) in &mut self.items {
-                if chosen.contains(act) {
+                if chosen.contains(&Chosen::Act(*act)) {
                     *last = None;
                 }
             }

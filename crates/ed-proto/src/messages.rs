@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 use serde_json::Value;
 
-use crate::{Area, Arrangement, Completion, Cursor, Diagnostic, Divider, FileId, Hint, Mode, Names, Offer, Picker, PickerItem, Popup, Pos, Problems, Progress, Running, Scope, Server, Severity, Side, Signatures, ViewId};
+use crate::{Area, Arrangement, Choices, Completion, Cursor, Diagnostic, Divider, FileId, Hint, List, Mode, Names, Offer, Picker, PickerItem, Popup, Pos, Problems, Progress, Running, Scope, Server, Severity, Side, Signatures, ViewId};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -71,6 +71,8 @@ pub enum Command {
     PickerQuery { id: u64, text: String },
     /// Do this one of what `Event::Actions` offered.
     RunAction { id: u64, index: usize },
+    /// Do or go to this one of `Event::Choose`.
+    Choose { id: u64, index: usize },
     /// Ask a language server something that Eshvi knows nothing about (`ServerAnswer` has the same
     /// number). `server` is what it calls itself. `cursor`: also say what file and place the
     /// cursor is at, in the first of `arguments` if there are any.
@@ -118,6 +120,8 @@ pub enum Do {
     FoldAll,
     UnfoldAll,
     Definition,
+    TypeDefinition,
+    Declaration,
     References,
     NextProblem,
     PreviousProblem,
@@ -136,6 +140,11 @@ pub enum Do {
     Problems,
     /// Search the files of the project, for what is selected if something is.
     Grep,
+    /// Go to a file by its name.
+    Files,
+    List(List),
+    /// Show what can be typed next, or no longer.
+    NextKeys,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,14 +177,17 @@ pub enum Place {
     Swap,
 }
 
-/// `keymap("n", "<Space>ff", ":PickFiles")`
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `keymap("n", "<Space>ff", ":PickFiles", { desc = "Files" })`
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Keymap {
     /// Vim's letters: `n`, `i`, `v`.
     pub modes: String,
     pub keys: String,
-    /// The keys it stands for, or a `:` command.
+    /// The keys it stands for, or a `:` command. With nothing here, `desc` is a name for all that
+    /// begins with `keys`.
     pub to: String,
+    /// What it does, if that was said.
+    pub desc: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -198,8 +210,14 @@ pub enum Event {
     RecoveryFound { file: FileId, name: String, time: SystemTime, changed: bool },
     /// `:TSInstall` and its like.
     Languages { what: Languages, names: Vec<String> },
-    /// `:PickFiles`
-    PickFiles,
+    /// `:PickFiles`, with the files that were open last.
+    PickFiles(Vec<PathBuf>),
+    /// `:PickRecent`, with those files.
+    PickRecent(Vec<PathBuf>),
+    /// `:PickThemes` and the others that the GUI knows all of itself.
+    List(List),
+    /// Choose one of these (`Command::Choose`).
+    Choose(Choices),
     /// `:PickGrep` and its like: the picker that searches in files.
     Grep(Grep),
     /// `:Explorer` and its like: show it, with the keyboard, or hide it if it has that.
@@ -218,6 +236,8 @@ pub enum Event {
     PickerItems { id: u64, items: Vec<PickerItem> },
     /// Choose one of these to be done (`RunAction`).
     Actions { id: u64, all: Vec<Offer> },
+    /// What can be typed next, or that nothing is waited for any more.
+    NextKeys(Option<NextKeys>),
     /// About what the cursor is on, or nothing any more.
     Popup(Option<Popup>),
     /// The call that is being typed, for the cursor of the active split.
@@ -246,6 +266,22 @@ pub enum Event {
     Progress(Vec<Progress>),
     /// The engine is through: close the window.
     Exited,
+}
+
+/// What can follow the keys typed so far.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NextKeys {
+    pub typed: String,
+    pub keys: Vec<NextKey>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NextKey {
+    /// As `Command::Keys` takes it.
+    pub key: String,
+    pub what: String,
+    /// More keys can follow this one.
+    pub more: bool,
 }
 
 /// What is around the text.
@@ -397,6 +433,8 @@ pub struct ViewFrame {
     pub wrap: bool,
     pub number: bool,
     pub relative_number: bool,
+    /// The line with the cursor has a background of its own.
+    pub cursor_line: bool,
     /// The main one first. (There is one, for now.)
     pub cursors: Vec<Cursor>,
     /// Those that are on the screen, from `top_line` on, without the ones that are hidden.
@@ -405,6 +443,9 @@ pub struct ViewFrame {
     pub scopes: Vec<Scope>,
     /// The names of the code around the cursor, such as a class and its function.
     pub within: Vec<String>,
+    /// A jump by letters is being typed (`s`): the letters to type, each on top of what is
+    /// there. The places that they go to are matches of a search.
+    pub jump: Option<Vec<(Pos, char)>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -457,5 +498,7 @@ pub const SELECTION: &str = "selection";
 pub const SEARCH_MATCH: &str = "search.match";
 /// The match that the cursor would go to, or that `:s///c` asks about.
 pub const SEARCH_CURRENT: &str = "search.current";
+/// The bracket at the cursor, and the one that goes with it.
+pub const BRACKET: &str = "bracket.match";
 /// Code that nothing uses, beside the names of `Severity::span`.
 pub const UNUSED: &str = "diagnostic.unused";

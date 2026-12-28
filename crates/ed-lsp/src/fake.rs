@@ -216,7 +216,7 @@ impl Server {
                 let mut can = json!({
                     "positionEncoding": if self.encoding == Encoding::Utf8 { "utf-8" } else { "utf-16" },
                     "textDocumentSync": { "openClose": true, "change": if set("FAKE_FULL").is_some() { 1 } else { 2 }, "save": true },
-                    "hoverProvider": true, "definitionProvider": true, "referencesProvider": true, "implementationProvider": {},
+                    "hoverProvider": true, "definitionProvider": true, "referencesProvider": true, "implementationProvider": {}, "typeDefinitionProvider": true, "declarationProvider": true,
                     "documentSymbolProvider": true, "workspaceSymbolProvider": true, "renameProvider": true, "documentFormattingProvider": true,
                     "completionProvider": { "triggerCharacters": ["."], "resolveProvider": true },
                     "codeActionProvider": { "resolveProvider": true }, "inlayHintProvider": true,
@@ -249,6 +249,8 @@ impl Server {
             },
             "textDocument/hover" => self.hover(&uri, params),
             "textDocument/definition" => self.places(&format!("def {}", self.word(params)), 4),
+            "textDocument/typeDefinition" => self.places(&format!("type {}", self.word(params)), 5),
+            "textDocument/declaration" => self.places(&format!("decl {}", self.word(params)), 5),
             "textDocument/implementation" => self.places(&format!("impl {}", self.word(params)), 5),
             "textDocument/references" => self.places(&self.word(params), 0),
             "textDocument/completion" => self.complete(&uri, params),

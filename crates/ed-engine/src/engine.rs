@@ -2,6 +2,8 @@
 //! `engine/servers.rs` has what language servers are asked and answer, and `engine/typing.rs`
 //! what they say while something is typed.
 
+mod following;
+mod lists;
 pub mod servers;
 mod typing;
 
@@ -24,6 +26,7 @@ use crate::disk::{self, Now, Stamp};
 use crate::files::{self, Did};
 use crate::frame;
 use crate::keymaps::Keymaps;
+use crate::memory::Memory;
 use crate::recovery::{Found, Store};
 use crate::scripts::Lua;
 use crate::{In, Start};
@@ -62,6 +65,23 @@ struct Kind {
     indent: Option<ed_syntax::Indent>,
 }
 
+/// Whether the GUI sends this without the user, and it isn't about the text.
+fn comes_by_itself(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::ViewSize { .. }
+            | Command::CheckFiles
+            | Command::PathRenamed { .. }
+            | Command::PathDeleted(_)
+            | Command::ListProblems(_)
+            | Command::FollowSelection(_)
+            | Command::FollowArrangement
+            | Command::FollowTexts(_)
+            | Command::AskServer { .. }
+            | Command::LanguagesChanged
+    )
+}
+
 struct State {
     core: Core,
     languages: Arc<Languages>,
@@ -73,9 +93,11 @@ struct State {
     keymaps: Keymaps,
     /// When keys that wait for more are given up.
     keys_until: Option<Instant>,
+    following: following::Following,
     /// Macros and plugins.
     lua: Rc<Lua>,
     store: Rc<RefCell<Store>>,
+    memory: Memory,
     disk: HashMap<FileId, OnDisk>,
     look_at: Instant,
     events: Vec<Event>,
@@ -90,6 +112,7 @@ struct State {
     arranged: Option<Arrangement>,
     /// The files whose texts it wants, with the version that it was told, and when.
     texts: HashMap<FileId, Option<(u64, Instant)>>,
+    offered: lists::Offered,
     ended: bool,
 }
 
@@ -109,8 +132,10 @@ pub fn run(start: Start, itself: Sender<In>, inbox: Receiver<In>, outbox: Sender
         folders: vec![start.folder],
         keymaps: Keymaps::default(),
         keys_until: None,
+        following: Default::default(),
         lua,
         store,
+        memory: Memory::new(start.files),
         disk: HashMap::new(),
         look_at: Instant::now() + LOOK,
         events: Vec::new(),
@@ -120,6 +145,7 @@ pub fn run(start: Start, itself: Sender<In>, inbox: Receiver<In>, outbox: Sender
         selected: None,
         arranged: None,
         texts: HashMap::new(),
+        offered: lists::Offered::default(),
         ended: false,
     };
     state.guarded(State::say_what_was_left);
@@ -142,7 +168,7 @@ pub fn run(start: Start, itself: Sender<In>, inbox: Receiver<In>, outbox: Sender
                         In::Command(command) => state.guarded(|s| s.command(command)),
                         In::Colors | In::Servers | In::Changes => {}
                         // The window is gone, and nobody said what to do with what isn't saved.
-                        In::Gone => return state.copy_all(),
+                        In::Gone => return state.leave(),
                     }
                     if state.ended {
                         break;
@@ -154,7 +180,7 @@ pub fn run(start: Start, itself: Sender<In>, inbox: Receiver<In>, outbox: Sender
         }
         state.guarded(State::tick);
     }
-    state.copy_all();
+    state.leave();
 }
 
 impl State {
@@ -183,7 +209,7 @@ impl State {
     fn next(&self) -> Instant {
         let copies = self.disk.values().filter_map(|d| d.changed).map(|(first, last)| (last + QUIET).min(first + STEADY));
         let texts = self.texts.iter().filter_map(|(file, told)| told.filter(|(version, _)| *version != self.core.version(*file)).map(|(_, at)| at + TEXTS));
-        copies.chain(texts).chain(self.keys_until).chain(self.next_help()).chain([self.look_at]).min().expect("one at least")
+        copies.chain(texts).chain(self.keys_until).chain(self.following.at).chain(self.next_help()).chain([self.look_at]).min().expect("one at least")
     }
 
     fn tick(&mut self) {
@@ -195,6 +221,11 @@ impl State {
             if self.core.holds_text() {
                 self.core.give_up_keys();
             }
+            self.follow_keys();
+        }
+        if self.following.at.is_some_and(|t| t <= now) {
+            self.following.at = None;
+            self.following.shows = true;
         }
         self.hear_servers();
         let due = |d: &OnDisk| d.changed.is_some_and(|(first, last)| (last + QUIET).min(first + STEADY) <= now);
@@ -220,6 +251,7 @@ impl State {
             self.events.push(Event::CommandLine(line));
         }
         self.show_help();
+        self.say_following();
         self.colors.look(&mut self.core);
         for staged in self.changes.look(&self.core) {
             match staged {
@@ -359,7 +391,12 @@ impl State {
 
     fn command(&mut self, command: Command) {
         // Whatever isn't a key comes after the keys that still wait.
-        if self.keymaps.is_waiting() && !matches!(command, Command::Keys(_) | Command::ViewSize { .. } | Command::CheckFiles) {
+        let ends = !comes_by_itself(&command) && !matches!(command, Command::Keys(_) | Command::Do(Do::NextKeys));
+        self.following.start &= !ends;
+        if self.keymaps.is_waiting() && ends {
+            if self.following.shows {
+                self.keymaps.forget();
+            }
             let keys = self.keymaps.give_up(self.core.mode());
             keys.into_iter().for_each(|k| self.type_key(k));
         }
@@ -427,6 +464,7 @@ impl State {
             Command::AskServer { id, server, method, params, cursor } => self.ask_server(id, &server, &method, params, cursor),
             Command::PickerQuery { id, text } => self.look_for_symbols(id, text),
             Command::RunAction { id, index } => self.run_action(id, index),
+            Command::Choose { id, index } => self.choose(id, index),
             Command::Configure { set, keymaps } => {
                 let indent = self.core.options().indent;
                 for arg in set {
@@ -452,11 +490,15 @@ impl State {
         if self.close_popup() && key == Key::Esc && self.core.mode() == Mode::Normal && !self.core.is_pending() {
             return;
         }
-        let mode = self.core.mode();
-        let free = !self.core.is_pending();
-        let keys = self.keymaps.key(key, mode, free);
-        keys.into_iter().for_each(|k| self.type_key(k));
-        let waits = self.keymaps.is_waiting() || self.core.holds_text();
+        let start = std::mem::take(&mut self.following.start);
+        if !self.is_no_next_key(&key) && !(start && key == Key::Esc) {
+            let mode = self.core.mode();
+            let free = !self.core.is_pending();
+            let keys = self.keymaps.key(key, mode, free);
+            keys.into_iter().for_each(|k| self.type_key(k));
+        }
+        self.follow_keys();
+        let waits = (self.keymaps.is_waiting() && !self.keys_can_wait()) || self.core.holds_text();
         self.keys_until = waits.then(|| Instant::now() + KEYS);
     }
 
@@ -549,6 +591,8 @@ impl State {
                 });
             }
             Do::Definition => self.asked(Ask::Definition, view, file, self.cursor()),
+            Do::TypeDefinition => self.asked(Ask::TypeDefinition, view, file, self.cursor()),
+            Do::Declaration => self.asked(Ask::Declaration, view, file, self.cursor()),
             Do::References => self.asked(Ask::References, view, file, self.cursor()),
             Do::Actions => {
                 if !selecting {
@@ -556,6 +600,7 @@ impl State {
                 }
                 self.core.keys("g.");
             }
+            Do::NextKeys => self.toggle_next_keys(),
             Do::Hints => {
                 self.back_to_command();
                 self.core.keys(":set inlayhints!<CR>");
@@ -576,6 +621,8 @@ impl State {
             Do::Grep if selecting => self.core.keys(":PickGrepWord<CR>"),
             Do::Grep => self.events.push(Event::Grep(Grep::Pattern(String::new()))),
             Do::Problems => self.asked(Ask::Problems, view, file, self.cursor()),
+            Do::Files => self.events.push(Event::PickFiles(self.memory.files())),
+            Do::List(what) => self.list(what),
         }
     }
 
@@ -651,14 +698,17 @@ impl State {
                     Out::Ask { what, view, file, pos } => self.asked(what, view, file, pos),
                     Out::Change { what, file, pos } => self.on_change(what, file, pos.line as usize),
                     Out::Languages { what, names } => self.events.push(Event::Languages { what, names }),
-                    Out::PickFiles => self.events.push(Event::PickFiles),
+                    Out::PickFiles => self.events.push(Event::PickFiles(self.memory.files())),
+                    Out::List(what) => self.list(what),
+                    Out::NextKeys => self.toggle_next_keys(),
                     Out::Grep(what) => self.events.push(Event::Grep(what)),
                     Out::Panel(panel) => self.events.push(Event::Panel(panel)),
                     Out::Design(what) => self.events.push(Event::Design(what)),
                     Out::Leave(side) => self.events.push(Event::Leave(side)),
                     Out::Macro(what) => self.macros(what),
                     Out::ConfigReload => self.events.push(Event::ConfigReload),
-                    Out::Closed { file } => {
+                    Out::Closed { file, path, pos } => {
+                        self.memory.note(path.map(|p| (PathBuf::from(p), Some(pos))));
                         self.store.borrow_mut().drop(file);
                         self.disk.remove(&file);
                         self.kinds.remove(&file);
@@ -676,6 +726,7 @@ impl State {
 
     /// Nothing that is unsaved is wanted any more.
     fn end(&mut self) {
+        self.note_open();
         self.core.files().into_iter().for_each(|f| self.store.borrow_mut().drop(f));
         self.ended = true;
         self.events.push(Event::Exited);
@@ -730,7 +781,17 @@ impl State {
 
     fn open(&mut self, path: &Path, split: Option<Side>, at: Option<Pos>) {
         let did = files::open(&mut self.core, &self.folders[0], path, split, at);
+        let new = match &did {
+            Ok(Some(Did::Opened { file, stamp: Some(_) })) => self.path(*file).map(|path| (*file, path)),
+            _ => None,
+        };
         self.note(did);
+        if let Some((file, path)) = new {
+            if let Some(pos) = self.memory.place(&path).filter(|_| at.is_none()) {
+                self.core.go_back_to(file, pos);
+            }
+            self.memory.note([(path, None)]);
+        }
     }
 
     /// Open what was open once, if nothing is. What is gone is left out.
@@ -875,6 +936,18 @@ impl State {
                 }
             }
         }
+    }
+
+    /// Remember what is open.
+    fn note_open(&mut self) {
+        let kept = self.core.arrangement();
+        self.memory.note(kept.files.into_iter().map(|f| (f.path, Some(f.cursor))));
+    }
+
+    /// Without `Quit`: what isn't saved is kept.
+    fn leave(&mut self) {
+        self.note_open();
+        self.copy_all();
     }
 
     // Recovery copies.

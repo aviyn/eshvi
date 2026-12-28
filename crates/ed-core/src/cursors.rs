@@ -40,8 +40,8 @@ pub(crate) struct One {
 const NORMAL: &str = "0123456789\"hjklwWbBeE^$fFtT;,%{} dcyDCxXsSYiaIAoOpPr~vVJ.g";
 const VISUAL: &str = "0123456789\"hjklwWbBeE^$fFtT;,%{} dcyDCxXsSYpPr~uUovVg";
 /// The same after `g`.
-const NORMAL_G: &str = "eEjkuU~J";
-const VISUAL_G: &str = "eEjkuU~";
+const NORMAL_G: &str = "eEjkuU~Js";
+const VISUAL_G: &str = "eEjkuU~s";
 
 /// Move a place along with an edit.
 pub(crate) fn shift(at: &mut usize, edit: &Edit) {
@@ -66,6 +66,7 @@ impl One {
         let was = self.cursor;
         shift(&mut self.cursor, edit);
         shift(&mut self.keys.insert_start, edit);
+        self.keys.edited(edit);
         if let Some(selection) = &mut self.selection {
             shift(&mut selection.anchor.0, edit);
             shift(&mut selection.cursor.0, edit);
@@ -116,6 +117,11 @@ impl Core {
         self.view().selection.map_or(self.view().cursor, |s| s.anchor.0.max(s.cursor.0))
     }
 
+    /// Whether an operator waits for a motion's first key.
+    fn awaits_motion(&self) -> bool {
+        self.keys.at_rest() && self.view().state.binding_context() == BindingContext::OperatorPending && self.view().state.target_prefix().is_none()
+    }
+
     /// `key`, if it has to do with several cursors. `None`: it is only the main one's, as ever.
     pub(crate) fn cursors_key(&mut self, key: &Key) -> Option<bool> {
         if self.is_inserting() {
@@ -136,8 +142,14 @@ impl Core {
             self.one_cursor();
             return None;
         }
+        // (`s` jumps to one place.)
+        let leaps = self.leaps(key) && (first || self.awaits_motion());
+        if self.keys.leap.is_some() || leaps {
+            self.one_cursor();
+            return None;
+        }
         if !first || (*key == Key::Esc && self.is_pending()) {
-            if of("/?nN*#") && self.view().state.binding_context() == BindingContext::OperatorPending && self.view().state.target_prefix().is_none() {
+            if of("/?nN*#") && self.awaits_motion() {
                 self.one_cursor();
                 return None;
             }

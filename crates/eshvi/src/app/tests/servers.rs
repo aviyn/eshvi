@@ -158,7 +158,8 @@ fn a_menu_completes_what_is_typed_and_a_click_does_too() {
     w.until("it is typed too", |w| w.active().unwrap().lines[3].text.as_ref() == "le.lend");
     // What the call wants.
     w.typed("(");
-    until_shown(&mut w, "le.lend(");
+    until_shown(&mut w, "lend(one, two)");
+    assert_eq!(w.w().active().unwrap().lines[3].text.as_ref(), "le.lend()");
 }
 
 #[test]

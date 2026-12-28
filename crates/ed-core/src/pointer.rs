@@ -52,7 +52,7 @@ impl Core {
         }
         self.uncover();
         self.sync();
-        self.reveal(self.active);
+        self.reveal_with(self.active, false);
     }
 
     /// What was inserted until now is a step to undo, and what follows is another.
@@ -142,12 +142,11 @@ impl Core {
         let Some(view) = self.views.get(&id) else { return };
         let Some(file) = self.get(view.file) else { return };
         let top = view.closed.first(line.min(file.text.last_line()));
-        let bottom = self.bottom(view, top);
+        let now = self.line_in(id);
+        let to = self.in_margins(view, top, now);
         let view = self.views.get_mut(&id).expect("it was there");
         (view.top, view.skip) = (top, 0);
         // (While something is typed after `/`, the cursor is where the search starts.)
-        let now = self.line_in(id);
-        let to = now.clamp(top, bottom);
         if to != now && self.line.is_none() {
             self.put_in_view(id, to, None);
         }

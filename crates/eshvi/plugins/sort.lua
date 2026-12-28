@@ -4,7 +4,7 @@
 -- It comes with Eshvi, which has it also without this file; a file of this name in the folder
 -- plugins beside init.lua is used instead. plugin.disable("sort") in init.lua leaves it out.
 
-command("SortLines", { range = "whole file" }, function(ed, args)
+command("SortLines", { range = "whole file", desc = "Sort lines; capitals and small letters are the same" }, function(ed, args)
   local lines = ed.lines(args.first, args.last)
   -- (Each with its place, as table.sort can swap lines that are the same to it.)
   local sorted = {}

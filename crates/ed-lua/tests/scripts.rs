@@ -137,14 +137,14 @@ fn on(page: &mut Page, code: &str) -> Result<Vec<String>, Stopped> {
 fn what_a_plugin_adds() {
     let f = "function() end";
     let plugin = load(&format!(
-        "command('One', {{ range = 'whole file' }}, {f}) command('Two', {f}) command('Three', {{ range = 'line' }}, {f}) command('Four', {{}}, {f})
-         operator('gc', {f}) textobject('il', {f}) keymap({{ 'n', 'x' }}, '<Space>a', {f}) keymap('i', ';d', {f}) before_save({f}) before_save({f})"
+        "command('One', {{ range = 'whole file' }}, {f}) command('Two', {f}) command('Three', {{ range = 'line', desc = 'It does' }}, {f}) command('Four', {{}}, {f})
+         operator('gc', {f}, {{ desc = 'Comment' }}) textobject('il', {f}) keymap({{ 'n', 'x' }}, '<Space>a', {f}) keymap('i', ';d', {f}, {{ desc = 'Marks' }}) before_save({f}) before_save({f})"
     ))
     .unwrap();
     let adds = plugin.adds;
-    assert_eq!(adds.commands, [("One".into(), Lines::All), ("Two".into(), Lines::None), ("Three".into(), Lines::Cursor), ("Four".into(), Lines::None)]);
-    assert_eq!((adds.operators, adds.objects, adds.saves), (vec!["gc".to_owned()], vec!["il".to_owned()], 2));
-    assert_eq!(adds.keymaps, [("nv".into(), "<Space>a".into()), ("i".into(), ";d".into())]);
+    assert_eq!(adds.commands, [("One".into(), Lines::All, "".into()), ("Two".into(), Lines::None, "".into()), ("Three".into(), Lines::Cursor, "It does".into()), ("Four".into(), Lines::None, "".into())]);
+    assert_eq!((adds.operators, adds.objects, adds.saves), (vec![("gc".to_owned(), "Comment".to_owned())], vec![("il".to_owned(), String::new())], 2));
+    assert_eq!(adds.keymaps, [("nv".into(), "<Space>a".into(), "".into()), ("i".into(), ";d".into(), "Marks".into())]);
 }
 
 #[test]

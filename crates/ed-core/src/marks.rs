@@ -95,6 +95,10 @@ impl Jumps {
         }
     }
 
+    pub fn all(&self) -> &[Place] {
+        &self.places
+    }
+
     /// The places in `file`.
     pub fn places(&mut self, file: FileId) -> impl Iterator<Item = &mut Pos> {
         self.places.iter_mut().chain(&mut self.previous).filter(move |p| p.file == file).map(|p| &mut p.pos)

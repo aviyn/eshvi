@@ -21,76 +21,96 @@ use winit::event::{DeviceEvent, DeviceId, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::WindowId;
 
-use crate::app::{Options, VimApp};
-use crate::config::Config;
-use crate::menu::{MenuBar, MenuCommand};
 use crate::join::{Asked, Door, Ticket};
-use crate::last_windows::LastWindows;
-use crate::open_windows::{No, On, Request, Seat, Shared, Task};
+use crate::last_windows::{LastWindows, Place};
+use crate::open_windows::{No, On, Seat, Shared, Task};
+use crate::Request;
 
-/// How many windows can be opened until Eshvi-n is started again. (One not yet opened is a few
+/// The app: what its windows are.
+pub trait App: 'static {
+    type Request: Request;
+    /// A request with what is read for it before there is a window (settings that say how that
+    /// looks).
+    type Ready: 'static;
+
+    /// Its name, as people read it.
+    fn name(&self) -> &'static str;
+    /// The Dock's too. (An empty one leaves the bundle's there.)
+    fn icon(&self) -> egui::IconData;
+    fn ready(&self, request: Self::Request) -> Self::Ready;
+    /// How the OS window looks. Its place, title and icon are given.
+    fn dress(&self, viewport: egui::ViewportBuilder, ready: &Self::Ready) -> egui::ViewportBuilder;
+    fn window(&self, cc: &eframe::CreationContext<'_>, ready: Self::Ready, seat: Seat<Self::Request>) -> Box<dyn eframe::App>;
+    /// The menu bar of a window that only says something: called each frame with whether that is
+    /// in front, it returns whether Quit was chosen.
+    fn menu(&self, ctx: &egui::Context, window: No) -> Box<dyn FnMut(bool) -> bool>;
+}
+
+/// How many windows can be opened until the app is started again. (One not yet opened is a few
 /// hundred bytes: no window, no graphics.)
 const SPARES: usize = 256;
 
 /// What a spare becomes.
-enum What {
-    Vim { request: Request, config: Box<Config>, config_error: Option<String> },
+enum What<A: App> {
+    Window { request: A::Request, ready: A::Ready },
     /// Says that the window of `request` is gone, and why; opens it again if asked to.
-    Trouble { request: Request, title: String, why: String },
+    Trouble { request: A::Request, title: String, why: String },
 }
 
 /// Filled in when the spare is opened, for the closures made with it.
-type Slot = Rc<RefCell<Option<What>>>;
+type Slot<A> = Rc<RefCell<Option<What<A>>>>;
 
 /// The window a spare became, as its creator says.
 type Born = Rc<RefCell<Option<(No, Option<WindowId>)>>>;
 
-struct Spare {
+struct Spare<A: App> {
     app: EframeWinitApplication<'static>,
-    slot: Slot,
+    slot: Slot<A>,
     born: Born,
 }
 
-struct Live {
+struct Live<R> {
     no: No,
     window: Option<WindowId>,
     app: EframeWinitApplication<'static>,
     /// When it wants to be woken.
     wake: ControlFlow,
-    request: Request,
+    request: R,
     /// It only says that a window is gone.
     trouble: bool,
-    /// The `eshvi-n` that asked for it and waits for it (dropped with the window, which tells it).
+    /// The start that asked for it and waits for it (dropped with the window, which tells it).
     ticket: Option<Ticket>,
 }
 
 /// Repaint requests with the window they are from.
 type Repaints = Arc<Mutex<Vec<(No, egui::ViewportId, Instant, u64)>>>;
 
-struct Host {
-    spares: Vec<Spare>,
-    live: Vec<Live>,
-    shared: Shared,
+struct Host<A: App> {
+    app: Rc<A>,
+    spares: Vec<Spare<A>>,
+    live: Vec<Live<A::Request>>,
+    shared: Shared<A::Request>,
     repaints: Repaints,
-    first: Option<Request>,
+    first: Option<A::Request>,
     /// What new windows are like that come from outside.
-    plain: Request,
-    door: Door,
+    plain: A::Request,
+    door: Door<A::Request>,
     /// Where the open windows are noted for the next start; `None`: they aren't.
     last: Option<LastWindows>,
     /// Open those of the last time instead of `first`.
     again: bool,
 }
 
-/// Run Eshvi-n, beginning with a window for `first`, until the last one closes. `door` has what is
+/// Run `app`, beginning with a window for `first`, until the last one closes. `door` has what is
 /// asked for from outside. `last` is to note the windows in, and `again`: open those of the last
 /// time instead, if there are any.
-pub fn run(first: Request, door: Door, last: Option<LastWindows>, again: bool) -> anyhow::Result<()> {
+pub fn run<A: App>(app: A, first: A::Request, door: Door<A::Request>, last: Option<LastWindows>, again: bool) -> anyhow::Result<()> {
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     panics::remember();
+    let app = Rc::new(app);
     let shared = Shared::default();
     let repaints = Repaints::default();
-    let spares: Vec<Spare> = (0..SPARES).map(|_| spare(&event_loop, &shared, &repaints)).collect();
+    let spares: Vec<Spare<A>> = (0..SPARES).map(|_| spare(&app, &event_loop, &shared, &repaints)).collect();
     shared.set_spares(spares.len());
     {
         // (Any event will do: what is asked for is looked at after each.)
@@ -102,27 +122,27 @@ pub fn run(first: Request, door: Door, last: Option<LastWindows>, again: bool) -
     }
     #[cfg(target_os = "macos")]
     listen(&shared, &door);
-    let plain = Request { pos: None, size: crate::open_windows::SIZE, fullscreen: false, ..first.clone() };
-    let mut host = Host { spares, live: Vec::new(), shared, repaints, first: Some(first), plain, door, last, again };
+    let plain = first.clone().at(Place { size: crate::open_windows::SIZE, pos: None, fullscreen: false });
+    let mut host = Host { app, spares, live: Vec::new(), shared, repaints, first: Some(first), plain, door, last, again };
     event_loop.run_app(&mut host)?;
     Ok(())
 }
 
-fn spare(event_loop: &EventLoop<UserEvent>, shared: &Shared, repaints: &Repaints) -> Spare {
-    let (slot, born) = (Slot::default(), Born::default());
-    let options = options(slot.clone());
+fn spare<A: App>(app: &Rc<A>, event_loop: &EventLoop<UserEvent>, shared: &Shared<A::Request>, repaints: &Repaints) -> Spare<A> {
+    let (slot, born) = (Slot::<A>::default(), Born::default());
+    let options = options(app.clone(), slot.clone());
+    let name = app.name();
     let creator = {
-        let (slot, born, shared, repaints) = (slot.clone(), born.clone(), shared.clone(), repaints.clone());
+        let (app, slot, born, shared, repaints) = (app.clone(), slot.clone(), born.clone(), shared.clone(), repaints.clone());
         let proxy = Mutex::new(event_loop.create_proxy());
         move |cc: &eframe::CreationContext<'_>| -> Result<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>> {
             let what = slot.take().ok_or("a window that nobody asked for")?;
             let request = match &what {
-                What::Vim { request, .. } | What::Trouble { request, .. } => request.clone(),
+                What::Window { request, .. } | What::Trouble { request, .. } => request.clone(),
             };
             let on = match &what {
                 What::Trouble { .. } => On::Nothing,
-                What::Vim { .. } if request.with_args => On::Files(&request.folder),
-                What::Vim { .. } => On::Folder(&request.folder),
+                What::Window { .. } => request.on(),
             };
             let seat = shared.add(&cc.egui_ctx, on);
             seat.placed(request.place());
@@ -136,63 +156,49 @@ fn spare(event_loop: &EventLoop<UserEvent>, shared: &Shared, repaints: &Repaints
                 let _ = proxy.lock().unwrap_or_else(|e| e.into_inner()).send_event(event);
             });
             Ok(match what {
-                What::Vim { request, config, config_error } => {
-                    crate::prepare_egui(&cc.egui_ctx);
-                    if request.fullscreen {
+                What::Window { ready, request } => {
+                    if request.place().fullscreen {
                         // (Not as it is made: it would be made as large as the screen, and go back to that.)
                         seat.fill();
                     }
-                    Box::new(VimApp::new(cc, Options { request, config: *config, config_error }, seat))
+                    app.window(cc, ready, seat)
                 }
-                What::Trouble { request, title, why } => Box::new(Trouble { menu_bar: MenuBar::new(&cc.egui_ctx, seat.no()), seat, request, title, why }),
+                What::Trouble { request, title, why } => Box::new(Trouble { menu: app.menu(&cc.egui_ctx, seat.no()), seat, request, title, why }),
             })
         }
     };
-    Spare { app: eframe::create_native("Eshvi-n", options, Box::new(creator), event_loop), slot, born }
+    Spare { app: eframe::create_native(name, options, Box::new(creator), event_loop), slot, born }
 }
 
 /// A spare's, whose window will look as what is in `slot` by then says.
-fn options(slot: Slot) -> eframe::NativeOptions {
+fn options<A: App>(app: Rc<A>, slot: Slot<A>) -> eframe::NativeOptions {
+    // (The Dock's icon: eframe takes it from here, not from the window as built below, and
+    // puts egui's own there without one.)
+    let viewport = with_icon(&*app, egui::ViewportBuilder::default());
     eframe::NativeOptions {
         window_builder: Some(Box::new(move |viewport| match &*slot.borrow() {
-            Some(what) => dress(viewport, what),
+            Some(what) => dress(&*app, viewport, what),
             None => viewport,
         })),
-        // (The Dock's icon: eframe takes it from here, not from the window as built above, and
-        // puts egui's own there without one.)
-        viewport: with_icon(egui::ViewportBuilder::default()),
+        viewport,
         ..Default::default()
     }
 }
 
-/// With Eshvi-n's icon (read once: there are many spares).
-fn with_icon(viewport: egui::ViewportBuilder) -> egui::ViewportBuilder {
-    thread_local!(static ICON: Option<Arc<egui::IconData>> = crate::icon().map(Arc::new));
-    match ICON.with(Clone::clone) {
-        Some(icon) => viewport.with_icon(icon),
-        None => viewport,
-    }
+/// With the app's icon (read once: there are many spares).
+fn with_icon(app: &impl App, viewport: egui::ViewportBuilder) -> egui::ViewportBuilder {
+    thread_local!(static ICON: std::cell::OnceCell<Arc<egui::IconData>> = const { std::cell::OnceCell::new() });
+    viewport.with_icon(ICON.with(|icon| icon.get_or_init(|| Arc::new(app.icon())).clone()))
 }
 
 /// The OS window's looks.
-fn dress(viewport: egui::ViewportBuilder, what: &What) -> egui::ViewportBuilder {
-    let mut viewport = with_icon(viewport).with_title("Eshvi-n");
-    let request = match what {
-        What::Vim { request, config, .. } => {
-            viewport = viewport.with_inner_size(request.size);
-            if config.window.titlebar().is_some() {
-                // Content extends under a transparent title bar; the app paints its
-                // own thin bar there and the traffic-light buttons stay.
-                viewport = viewport.with_fullsize_content_view(true).with_titlebar_shown(false).with_title_shown(false);
-            }
-            request
-        }
-        What::Trouble { request, .. } => {
-            viewport = viewport.with_inner_size([520.0, 240.0]);
-            request
-        }
+fn dress<A: App>(app: &A, viewport: egui::ViewportBuilder, what: &What<A>) -> egui::ViewportBuilder {
+    let viewport = with_icon(app, viewport).with_title(app.name());
+    let (viewport, request) = match what {
+        What::Window { request, ready } => (app.dress(viewport.with_inner_size(request.place().size), ready), request),
+        What::Trouble { request, .. } => (viewport.with_inner_size([520.0, 240.0]), request),
     };
-    match request.pos {
+    match request.place().pos {
         Some(pos) => viewport.with_position(pos),
         None => viewport,
     }
@@ -207,16 +213,16 @@ fn earliest(wakes: impl Iterator<Item = ControlFlow>) -> ControlFlow {
     })
 }
 
-impl Host {
+impl<A: App> Host<A> {
     /// Make a spare the window of `what`, which `ticket`'s caller waits for.
-    fn open(&mut self, event_loop: &ActiveEventLoop, what: What, ticket: Option<Ticket>) {
+    fn open(&mut self, event_loop: &ActiveEventLoop, what: What<A>, ticket: Option<Ticket>) {
         let Some(Spare { mut app, slot, born }) = self.spares.pop() else {
             log::error!("no more windows can be opened");
             return;
         };
         self.shared.set_spares(self.spares.len());
         let (request, trouble) = match &what {
-            What::Vim { request, .. } => (request.clone(), false),
+            What::Window { request, .. } => (request.clone(), false),
             What::Trouble { request, .. } => (request.clone(), true),
         };
         *slot.borrow_mut() = Some(what);
@@ -238,9 +244,9 @@ impl Host {
         }
     }
 
-    fn open_vim(&mut self, event_loop: &ActiveEventLoop, request: Request, ticket: Option<Ticket>) {
-        let (config, config_error) = crate::config::load();
-        self.open(event_loop, What::Vim { request, config: Box::new(config), config_error }, ticket);
+    fn open_window(&mut self, event_loop: &ActiveEventLoop, request: A::Request, ticket: Option<Ticket>) {
+        let ready = self.app.ready(request.clone());
+        self.open(event_loop, What::Window { request, ready }, ticket);
     }
 
     /// The windows of the last time. `false`: there are none.
@@ -255,14 +261,14 @@ impl Host {
             .collect();
         for w in &windows {
             let place = crate::last_windows::fit(w.place, &screens);
-            self.open_vim(event_loop, self.plain.clone().on_folder(w.folder.clone()).at(place), None);
+            self.open_window(event_loop, self.plain.clone().on_folder(w.folder.clone()).at(place), None);
         }
         self.shared.all_opened();
         !windows.is_empty()
     }
 
     /// Something asked for from outside the windows.
-    fn asked(&mut self, event_loop: &ActiveEventLoop, asked: Asked) {
+    fn asked(&mut self, event_loop: &ActiveEventLoop, asked: Asked<A::Request>) {
         match asked {
             Asked::Joined(message, ticket) if message.only_show => {
                 self.shared.show_front();
@@ -273,8 +279,9 @@ impl Host {
             Asked::Joined(message, mut ticket) => {
                 // (It may have given up, and opened the window itself.)
                 if ticket.opening() {
-                    let pos = message.request.pos.or_else(|| self.shared.beside_front());
-                    self.open_vim(event_loop, Request { pos, ..message.request }, Some(ticket));
+                    let place = message.request.place();
+                    let pos = place.pos.or_else(|| self.shared.beside_front());
+                    self.open_window(event_loop, message.request.at(Place { pos, ..place }), Some(ticket));
                     self.shared.show_front();
                 }
             }
@@ -284,21 +291,22 @@ impl Host {
             Asked::Paths(paths) => {
                 let (folders, files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| p.is_dir());
                 for folder in folders {
-                    let request = Request { pos: self.shared.beside_front(), ..self.plain.clone() }.on_folder(folder);
+                    let place = Place { pos: self.shared.beside_front(), ..self.plain.place() };
+                    let request = self.plain.clone().at(place).on_folder(folder);
                     if !self.shared.show_folder(&request) {
-                        self.open_vim(event_loop, request, None);
+                        self.open_window(event_loop, request, None);
                     }
                 }
                 let homeless: Vec<_> = files.into_iter().filter(|f| !self.shared.give(Task::OpenFile(f.clone()))).collect();
                 if !homeless.is_empty() {
-                    self.open_vim(event_loop, self.plain.clone().on_files(&homeless), None);
+                    self.open_window(event_loop, self.plain.clone().on_files(&homeless), None);
                 }
             }
         }
     }
 
     /// A window is gone: say so in one that takes its place (not for one that says so itself).
-    fn tell(&mut self, event_loop: &ActiveEventLoop, trouble: bool, request: Request, ticket: Option<Ticket>, title: &str, why: String) {
+    fn tell(&mut self, event_loop: &ActiveEventLoop, trouble: bool, request: A::Request, ticket: Option<Ticket>, title: &str, why: String) {
         log::error!("{title}: {why}");
         if !trouble {
             self.open(event_loop, What::Trouble { request, title: title.to_owned(), why }, ticket);
@@ -338,7 +346,7 @@ impl Host {
             let _ = panics::caught(move || drop(gone));
         }
         for request in self.shared.take_wanted() {
-            self.open_vim(event_loop, request, None);
+            self.open_window(event_loop, request, None);
         }
         // (Not before the first window.)
         if self.first.is_none() {
@@ -366,7 +374,7 @@ impl Host {
     }
 }
 
-impl ApplicationHandler<UserEvent> for Host {
+impl<A: App> ApplicationHandler<UserEvent> for Host<A> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         match self.first.take() {
             Some(request) => {
@@ -377,8 +385,8 @@ impl ApplicationHandler<UserEvent> for Host {
                     Asked::Joined(message, _) => !message.only_show,
                     Asked::NewWindow => false,
                 });
-                if request.with_args || (!opened && !self.open_last(event_loop)) {
-                    self.open_vim(event_loop, request, None);
+                if matches!(request.on(), On::Files(_)) || (!opened && !self.open_last(event_loop)) {
+                    self.open_window(event_loop, request, None);
                 }
                 for asked in asked {
                     self.asked(event_loop, asked);
@@ -450,23 +458,20 @@ impl ApplicationHandler<UserEvent> for Host {
 }
 
 /// A window that says what became of another one.
-struct Trouble {
-    menu_bar: MenuBar,
-    seat: Seat,
-    request: Request,
+struct Trouble<R: Request> {
+    menu: Box<dyn FnMut(bool) -> bool>,
+    seat: Seat<R>,
+    request: R,
     title: String,
     why: String,
 }
 
-impl eframe::App for Trouble {
+impl<R: Request> eframe::App for Trouble<R> {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if ctx.input(|i| i.viewport().focused) == Some(true) && !self.seat.is_front() {
             self.seat.focused();
         }
-        if self.seat.is_front() {
-            self.menu_bar.keep_installed();
-        }
-        let quit = self.menu_bar.poll().iter().any(|c| matches!(c, MenuCommand::Quit)) | self.seat.take_quit_wanted();
+        let quit = (self.menu)(self.seat.is_front()) | self.seat.take_quit_wanted();
         // (Nothing here is worth asking about.)
         if self.seat.turn().is_some() || (quit && !self.seat.quit_elsewhere()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -479,8 +484,10 @@ impl eframe::App for Trouble {
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             ui.heading(&self.title);
             ui.add_space(6.0);
-            ui.label(format!("Folder: {}", self.request.folder.display()));
-            ui.add_space(6.0);
+            if let On::Folder(folder) | On::Files(folder) = self.request.on() {
+                ui.label(format!("Folder: {}", folder.display()));
+                ui.add_space(6.0);
+            }
             let why = egui::RichText::new(&self.why).monospace();
             let height = (ui.available_height() - 44.0).max(40.0);
             egui::ScrollArea::vertical().max_height(height).auto_shrink(false).show(ui, |ui| {
@@ -539,14 +546,14 @@ mod panics {
             super::remember();
             assert_eq!(super::caught(|| {}), Ok(()));
             let why = super::caught(|| panic!("a panic (expected in this test)")).unwrap_err();
-            assert!(why.starts_with("a panic (expected in this test)\n") && why.contains("host.rs:"), "{why}");
+            assert!(why.starts_with("a panic (expected in this test)\n") && why.contains("run.rs:"), "{why}");
         }
     }
 }
 
 /// What macOS asks of the app is for the windows.
 #[cfg(target_os = "macos")]
-fn listen(shared: &Shared, door: &Door) {
+fn listen<R: Request>(shared: &Shared<R>, door: &Door<R>) {
     let (windows, opens, menu) = (shared.clone(), door.clone(), door.clone());
     ui::app_delegate::extend(ui::app_delegate::Answers {
         // (With something to lose the quit is cancelled, and goes on once the windows have closed.)
@@ -558,20 +565,55 @@ fn listen(shared: &Shared, door: &Door) {
             !loses
         }),
         open: Box::new(move |paths| opens.ask(Asked::Paths(paths))),
-        dock_menu: Some(Box::new(move || crate::menu::dock_menu(&menu))),
+        dock_menu: Some(Box::new(move || {
+            let door = menu.clone();
+            crate::menus::dock_menu(move || door.ask(Asked::NewWindow))
+        })),
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{request, Req};
     use std::time::Duration;
+
+    struct Test;
+
+    impl App for Test {
+        type Request = Req;
+        type Ready = ();
+        fn name(&self) -> &'static str {
+            "Test"
+        }
+        fn icon(&self) -> egui::IconData {
+            egui::IconData { rgba: vec![7; 4], width: 1, height: 1 }
+        }
+        fn ready(&self, _request: Req) {}
+        fn dress(&self, viewport: egui::ViewportBuilder, _ready: &()) -> egui::ViewportBuilder {
+            viewport.with_drag_and_drop(true)
+        }
+        fn window(&self, _cc: &eframe::CreationContext<'_>, _ready: (), _seat: Seat<Req>) -> Box<dyn eframe::App> {
+            unreachable!()
+        }
+        fn menu(&self, _ctx: &egui::Context, _window: No) -> Box<dyn FnMut(bool) -> bool> {
+            Box::new(|_| false)
+        }
+    }
 
     /// eframe puts this one in the Dock, and egui's logo if there is none.
     #[test]
     fn the_dock_gets_the_apps_icon() {
-        let icon = options(Slot::default()).viewport.icon.expect("an icon");
-        assert_eq!(*icon, crate::icon().unwrap());
+        let icon = options(Rc::new(Test), Slot::default()).viewport.icon.expect("an icon");
+        assert_eq!(*icon, Test.icon());
+    }
+
+    #[test]
+    fn a_window_opens_where_it_is_asked_for() {
+        let place = Place { size: [500.0, 400.0], pos: Some([10.0, 20.0]), fullscreen: true };
+        let window = dress(&Test, Default::default(), &What::Window { request: request("/a").at(place), ready: () });
+        assert_eq!((window.inner_size, window.position, window.fullscreen), (Some([500.0, 400.0].into()), Some([10.0, 20.0].into()), None));
+        assert_eq!((window.title.as_deref(), window.drag_and_drop), (Some("Test"), Some(true)));
     }
 
     #[test]

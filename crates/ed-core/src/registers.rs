@@ -87,6 +87,8 @@ pub struct Registers {
     /// With what was put on the clipboard here, and its shape.
     now: Own,
     clipboard: Box<dyn Clipboard>,
+    /// The unnamed one is the clipboard (`:set clipboard=unnamed`).
+    pub shared: bool,
     /// How often one was written.
     pub writes: u64,
     /// There are several cursors, which are asked one after the other (`Own`): what they have
@@ -97,7 +99,7 @@ pub struct Registers {
 impl Registers {
     pub fn new(clipboard: Box<dyn Clipboard>) -> Registers {
         let kept = Kept { deleted: None, yanked: None, letters: BTreeMap::new(), last: Name::Unnamed };
-        Registers { now: Own { kept, copied: None }, clipboard, writes: 0, apart: None }
+        Registers { now: Own { kept, copied: None }, clipboard, shared: false, writes: 0, apart: None }
     }
 
     // For several cursors.
@@ -148,6 +150,11 @@ impl Registers {
 
     pub fn get(&mut self, name: Name) -> Option<Register> {
         match name {
+            // (With nothing on it, or something that isn't text, there is still what was taken last.)
+            Name::Unnamed if self.shared && self.last() != Name::Clipboard => self.get(Name::Clipboard).or_else(|| match self.last() {
+                Name::Unnamed => self.now.of(Name::Unnamed),
+                last => self.get(last),
+            }),
             Name::Unnamed if self.last() != Name::Unnamed => self.get(self.last()),
             Name::Clipboard => {
                 let text = self.clipboard.get()?;
@@ -184,6 +191,13 @@ impl Registers {
         if name == Name::Nothing {
             return;
         }
+        let name = if self.shared && matches!(name, Name::Unnamed | Name::Yank) {
+            // (`"0` has it as well, as always.)
+            self.put(name, text.clone());
+            Name::Clipboard
+        } else {
+            name
+        };
         if name == Name::Clipboard && self.apart.is_none() {
             self.clipboard.set(text.text());
         }
@@ -216,5 +230,24 @@ mod tests {
         registers.clipboard.set("line\r\n");
         let other = registers.get(Name::Clipboard).unwrap();
         assert_eq!((other.text(), other.shape()), ("line\n", Shape::Line));
+    }
+
+    #[test]
+    fn the_unnamed_one_can_be_the_clipboard() {
+        let mut registers = Registers::new(Box::new(Private::default()));
+        let text = |r: Option<Register>| r.map(|r| r.text().to_owned());
+        let some = |t: &str| Register::from_text(t, Shape::Character);
+        registers.shared = true;
+        registers.yank(Name::Unnamed, some("yanked"));
+        assert_eq!((registers.clipboard.get(), text(registers.get(Name::Unnamed)), text(registers.get(Name::Yank))), (Some("yanked".into()), Some("yanked".into()), Some("yanked".into())));
+        registers.delete(Name::Unnamed, some("deleted"));
+        assert_eq!((registers.clipboard.get(), text(registers.get(Name::Yank))), (Some("deleted".into()), Some("yanked".into())));
+        // What others copy is put, whatever was taken last here.
+        registers.yank(Name::Letter('a'), some("a"));
+        assert_eq!(text(registers.get(Name::Unnamed)), Some("deleted".into()));
+        registers.clipboard.set("theirs");
+        assert_eq!(text(registers.get(Name::Unnamed)), Some("theirs".into()));
+        registers.shared = false;
+        assert_eq!(text(registers.get(Name::Unnamed)), Some("a".into()));
     }
 }

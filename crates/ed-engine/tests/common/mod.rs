@@ -69,6 +69,7 @@ impl App {
         let engine = Engine::start(Start {
             folder: folder.0.join("work"),
             recovery: folder.0.join("recovery"),
+            files: folder.0.join("files.json"),
             logs: folder.0.join("logs"),
             shipped: &SHIPPED,
             plugins: folder.0.join("plugins"),

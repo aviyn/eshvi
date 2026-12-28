@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::file_dialog::{FileDialog, Purpose};
+use host::open_windows::{where_to_open, Where};
+use host::Request as _;
 
 impl VimApp {
     /// The native explorer as a resizable left panel; colors follow the
@@ -516,42 +518,4 @@ pub(super) struct OpenPopup {
     pub(super) pos: Pos2,
     /// Where it is (last drawn): presses there are its.
     pub(super) rect: Option<Rect>,
-}
-
-/// Where `open_folder` opens a folder.
-#[derive(Debug, PartialEq)]
-enum Where {
-    /// This window has it.
-    Here,
-    /// Another window has it, and came forward.
-    Elsewhere,
-    /// This window has no folder of its own yet: it takes it.
-    InPlace,
-    /// A new window.
-    New,
-}
-
-fn where_to_open(here: bool, elsewhere: bool, has_main: bool) -> Where {
-    match (here, elsewhere, has_main) {
-        (true, ..) => Where::Here,
-        (_, true, _) => Where::Elsewhere,
-        (_, _, false) => Where::InPlace,
-        _ => Where::New,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_folder_opens_where_it_is_already_else_in_a_window_without_one_else_in_a_new_one() {
-        assert_eq!(where_to_open(true, false, true), Where::Here);
-        // (This window has it: no other is asked.)
-        assert_eq!(where_to_open(true, true, false), Where::Here);
-        assert_eq!(where_to_open(false, true, true), Where::Elsewhere);
-        assert_eq!(where_to_open(false, true, false), Where::Elsewhere, "another's first, also for a window with no folder");
-        assert_eq!(where_to_open(false, false, false), Where::InPlace);
-        assert_eq!(where_to_open(false, false, true), Where::New);
-    }
 }

@@ -38,7 +38,7 @@ local function align(ed, first, last, sign)
   ed.set_lines(first, last, lines)
 end
 
-command("Align", { range = "line" }, function(ed, args)
+command("Align", { range = "line", desc = "Put the same sign of each line below the others" }, function(ed, args)
   local first, last = args.first, args.last
   if first == last then
     -- (One line has nothing to be aligned with.)
@@ -50,4 +50,4 @@ end)
 
 operator("gA", function(ed, range)
   align(ed, range.first, range.last, "=")
-end)
+end, { desc = "Align at =" })

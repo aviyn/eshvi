@@ -2,7 +2,11 @@
 //! are one step each. The step being made stays open until the core waits for the next
 //! command (`Core::sync`).
 
+use std::time::Instant;
+
 use ed_proto::Pos;
+
+use crate::lists::Undoable;
 
 #[derive(Clone, Debug)]
 pub struct Change {
@@ -18,6 +22,8 @@ pub struct Step {
     pub changes: Vec<Change>,
     /// Where the cursor was.
     pub before: Pos,
+    /// When it began.
+    when: Instant,
     /// Marks whose lines it deleted.
     pub lost: Vec<(char, Pos)>,
 }
@@ -61,7 +67,7 @@ impl History {
         if !self.open {
             self.open = true;
             self.last_id += 1;
-            self.done.push(Step { id: self.last_id, changes: Vec::new(), before, lost: Vec::new() });
+            self.done.push(Step { id: self.last_id, changes: Vec::new(), before, when: Instant::now(), lost: Vec::new() });
         }
         let step = self.done.last_mut().expect("the open step");
         // (Typed text, a character at a time.)
@@ -135,6 +141,18 @@ impl History {
         self.open = false;
         self.done.push(self.undone.pop()?);
         self.done.last()
+    }
+
+    /// All steps, the last one first, also those that were undone.
+    pub fn all(&self) -> Vec<Undoable> {
+        // (`undone` has the one to redo next at its end.)
+        let undone = self.undone.iter().enumerate().map(|(i, s)| (i as isize - self.undone.len() as isize, s));
+        let done = self.done.iter().rev().enumerate().map(|(i, s)| (i as isize, s));
+        let row = |(back, step): (isize, &Step)| {
+            let first = |of: fn(&Change) -> &String| step.changes.iter().map(of).map(|t| t.trim()).find(|t| !t.is_empty()).unwrap_or_default().to_owned();
+            Undoable { back, removed: first(|c| &c.removed), inserted: first(|c| &c.inserted), when: step.when }
+        };
+        undone.chain(done).map(row).collect()
     }
 
     /// Which text this is: the same number only for the same text.

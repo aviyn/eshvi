@@ -5,118 +5,111 @@ mod config;
 mod design;
 mod folders;
 mod menu;
-mod outside;
 mod page;
 mod preview;
 mod setup;
 mod splits;
 mod text;
 mod theme;
+mod windows;
 
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: eshvi [--version] [folder] [file ...]";
+use host::join::{self, Door, Joined, Listener, Message};
+use host::last_windows::LastWindows;
 
-/// What the window opens with.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Opening {
-    /// The window's folder; `None`: it has none of its own yet.
-    pub folder: Option<PathBuf>,
-    pub files: Vec<PathBuf>,
-}
-
-impl Opening {
-    /// From the arguments, for a start in the folder `cwd`. A window that isn't started from a
-    /// terminal is in `/` (or the home folder), which isn't a folder to work in.
-    fn from_args(args: &[PathBuf], cwd: Option<PathBuf>, home: &std::path::Path) -> Result<Self, String> {
-        let base = cwd.clone().unwrap_or_else(|| home.to_owned());
-        let paths = args.iter().map(|a| base.join(a));
-        let (mut folders, files): (Vec<PathBuf>, Vec<PathBuf>) = paths.partition(|p| p.is_dir());
-        if folders.len() > 1 {
-            return Err(format!("eshvi: one folder at a time\n{USAGE}"));
-        }
-        let here = cwd.filter(|c| c.parent().is_some() && c != home);
-        let real = |p: PathBuf| p.canonicalize().unwrap_or(p);
-        Ok(Self { folder: folders.pop().or(here).map(real), files })
-    }
-}
-
-impl Opening {
-    /// With what it was opened with from the Finder.
-    fn with(mut self, paths: Vec<PathBuf>) -> Self {
-        let (folders, files): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| p.is_dir());
-        self.folder = folders.into_iter().next().or(self.folder);
-        self.files.extend(files);
-        self
-    }
-}
+use folders::Folders;
+use windows::{Eshvi, Opening, USAGE};
 
 fn main() -> anyhow::Result<()> {
-    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let mut args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     // (Claude Code's hook, whatever else is there. It says nothing, and never fails.)
     if args.first().is_some_and(|a| a == "--agent-hook") {
         ui::agent_edits::hook_main();
         return Ok(());
     }
+    // One that is on its own, and hears of no later start.
+    let mut own = false;
+    let mut for_terminals = false;
     match args.first().and_then(|a| a.to_str()) {
         Some("--version") => {
             println!("eshvi {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
+        Some("--new-instance") => own = true,
+        Some(join::APP) => for_terminals = true,
         Some(flag) if flag.starts_with('-') => {
             eprintln!("eshvi: unknown argument {flag}\n{USAGE}");
             std::process::exit(2);
         }
         _ => {}
     }
+    if own {
+        args.remove(0);
+    }
     env_logger::init();
-    // (For language servers, and the compiler of grammars.)
-    ui::login_path::adopt();
-    let folders = folders::Folders::from_env().ok_or_else(|| anyhow::anyhow!("there is no home folder: HOME is not set"))?;
+    let folders = Folders::from_env().ok_or_else(|| anyhow::anyhow!("there is no home folder: HOME is not set"))?;
+    if for_terminals {
+        return app_for_terminals(folders);
+    }
     let args: Vec<PathBuf> = args.into_iter().map(PathBuf::from).collect();
     let opening = Opening::from_args(&args, std::env::current_dir().ok(), folders.home()).unwrap_or_else(|why| {
         eprintln!("{why}");
         std::process::exit(2);
     });
-    let options = eframe::NativeOptions {
-        // (An empty icon: without one, eframe puts egui's in the Dock.)
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Eshvi")
-            .with_inner_size([1200.0, 800.0])
-            .with_icon(egui::IconData::default())
-            .with_drag_and_drop(true)
-            // (The app paints the title bar, under the system's own buttons.)
-            .with_fullsize_content_view(app::title::OURS)
-            .with_titlebar_shown(!app::title::OURS)
-            .with_title_shown(!app::title::OURS),
-        ..Default::default()
-    };
-    let event_loop = winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event().build()?;
-    let outside = outside::Outside::default();
-    outside.listen();
-    let creator = move |cc: &eframe::CreationContext| -> Result<Box<dyn eframe::App>, _> { Ok(Box::new(app::App::new(&cc.egui_ctx, folders, opening, outside))) };
-    let mut app = eframe::create_native("Eshvi", options, Box::new(creator), &event_loop);
-    Ok(event_loop.run_app(&mut app)?)
+    let named = !args.is_empty();
+    // Opened from the Finder or the Dock, not by a program (a terminal, or git for its editor).
+    let from_finder = ui::login_path::from_finder(named);
+    // (PATH is for language servers, and the compiler of grammars.)
+    if !from_finder {
+        ui::login_path::adopt();
+    }
+    let door = Door::default();
+    // (While Eshvi-n's things are in the folders, nothing is written there: `App::Notice`.)
+    own |= folders.eshvi_ns().is_some();
+    // (Kept while Eshvi runs.)
+    let _listener = if own { None } else { find_app(&folders, &opening, named, from_finder, &door) };
+    if from_finder {
+        ui::login_path::adopt();
+    }
+    let last = if own { None } else { last_windows(&folders) };
+    // The windows of the last time, for a start that says nothing of which.
+    host::run(Eshvi { folders }, opening, door, last, from_finder && !named)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn arguments_are_a_folder_and_files() {
-        let home = std::env::temp_dir().join(format!("eshvi-args-{}", std::process::id()));
-        std::fs::create_dir_all(home.join("work/src")).unwrap();
-        let home = home.canonicalize().unwrap();
-        let work = home.join("work");
-        let of = |args: &[&str], cwd: &PathBuf| Opening::from_args(&args.iter().map(PathBuf::from).collect::<Vec<_>>(), Some(cwd.clone()), &home);
-        assert_eq!(of(&[], &work), Ok(Opening { folder: Some(work.clone()), files: vec![] }));
-        assert_eq!(of(&["src", "new.rs"], &work), Ok(Opening { folder: Some(work.join("src")), files: vec![work.join("new.rs")] }));
-        assert_eq!(of(&["."], &home), Ok(Opening { folder: Some(home.clone()), files: vec![] }), "asked for by name");
-        for nowhere in [&home, &PathBuf::from("/")] {
-            assert_eq!(of(&[], nowhere), Ok(Opening::default()));
+/// Hand the window to the Eshvi that runs, and end with it; or be the one that later starts find.
+/// From a terminal it is never this one: that would end with the terminal, and `git commit`
+/// would wait for every window.
+fn find_app(folders: &Folders, opening: &Opening, named: bool, from_finder: bool, door: &Door<Opening>) -> Option<Listener> {
+    let (dir, name) = (folders.run(), join::identity(folders)?);
+    let message = Message { request: opening.clone(), only_show: from_finder && !named };
+    if from_finder {
+        match join::join(&dir, &name, &message, false, door) {
+            Joined::Done(status) => std::process::exit(status),
+            Joined::Own(listener) => listener,
         }
-        assert!(of(&["src", "."], &work).is_err());
-        std::fs::remove_dir_all(home).unwrap();
+    } else {
+        // (If it can't be had, the window is this one's.)
+        if let Some(status) = join::through_app(&dir, &name, &message, join::start_app) {
+            std::process::exit(status);
+        }
+        None
     }
+}
+
+/// `eshvi --app`, which an `eshvi` in a terminal started (with its environment) and now asks for
+/// its window.
+fn app_for_terminals(folders: Folders) -> anyhow::Result<()> {
+    let door = Door::<Opening>::default();
+    let Some(name) = join::identity(&folders) else { return Ok(()) };
+    let Some(_listener) = join::serve(&folders.run(), &name, &door) else { return Ok(()) };
+    // (Not the folder it was started in: that may be removed, or on a disk to be ejected.)
+    let _ = std::env::set_current_dir(folders.home());
+    let last = last_windows(&folders);
+    host::run(Eshvi { folders }, Opening::default(), door, last, false)
+}
+
+/// Where the open windows are noted (`[session] auto`).
+fn last_windows(folders: &Folders) -> Option<LastWindows> {
+    config::Config::load(&folders.config_toml()).0.session.auto.then(|| LastWindows::load_from(folders.windows()))
 }

@@ -229,6 +229,8 @@ pub struct ExplorerView {
     pub agent: bool,
     /// Folders can open in windows and tab pages of their own.
     pub windows: bool,
+    /// A folder can open in a tab of its own.
+    pub folder_tabs: bool,
     /// Offer "Open in Terminal" (the terminal panel exists).
     pub terminal: bool,
     /// Folders to switch the root to, in the "⋯" menu.
@@ -311,6 +313,7 @@ impl ExplorerView {
             font_size,
             agent: false,
             windows: true,
+            folder_tabs: true,
             terminal: false,
             bookmarks: Default::default(),
             bookmarks_note: None,
@@ -1070,7 +1073,7 @@ impl ExplorerView {
             if is_dir && row.is_some() && ui.button(if self.windows { "Open in New Window" } else { "Open This Folder" }).clicked() {
                 actions.push(Action::OpenFolder(path.clone()));
             }
-            if self.windows && is_dir && row.is_some() && ui.button("Open in New Tab").clicked() {
+            if self.folder_tabs && is_dir && row.is_some() && ui.button("Open in New Tab").clicked() {
                 actions.push(Action::OpenInNewTab(path.clone()));
             }
             if is_dir && self.terminal && ui.button("Open in Terminal").clicked() {
@@ -1145,7 +1148,7 @@ impl ExplorerView {
         if ui.button("Open Folder…").clicked() {
             actions.push(Action::PickFolder);
         }
-        if self.windows && ui.button("Open Folder in New Tab…").clicked() {
+        if self.folder_tabs && ui.button("Open Folder in New Tab…").clicked() {
             actions.push(Action::PickTabRoot);
         }
         // (Only a tab with a `:tcd` of its own goes up: the window's folder stays.)

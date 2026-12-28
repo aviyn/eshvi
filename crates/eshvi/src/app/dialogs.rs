@@ -19,8 +19,9 @@ pub enum Question {
     Recover { file: FileId, name: String, time: SystemTime, changed: bool },
     /// There is a macro `to`: write the one of the letter `from` over it?
     Macro { from: char, to: String },
-    /// Agents work, or programs run in terminals, as this says: quit all the same?
-    Quit(String),
+    /// Agents work, or programs run in terminals, as `ends` says: close the window, or `all`,
+    /// all the same?
+    Quit { ends: String, all: bool },
 }
 
 /// Files that are saved so that something can close.
@@ -63,41 +64,12 @@ impl Window {
         // (Asked again, by a second click on "×": it is one question.)
         match question {
             Question::Unsaved { .. } => self.questions.retain(|q| !matches!(q, Question::Unsaved { .. })),
-            Question::Quit(_) => self.questions.retain(|q| !matches!(q, Question::Quit(_))),
+            Question::Quit { .. } => self.questions.retain(|q| !matches!(q, Question::Quit { .. })),
             _ => {}
         }
         self.questions.push_back(question);
         // (It may be about the text that a message offers.)
         self.messages.on_input(&mut self.editor);
-    }
-
-    /// The window is to close: the engine says whether anything is unsaved first.
-    pub(super) fn follow_close(&mut self, ctx: &egui::Context) {
-        if ctx.input(|i| i.viewport().close_requested()) && !self.leaving {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.quit();
-        }
-    }
-
-    /// Files and folders opened from the Finder, and the Dock's Quit.
-    pub(super) fn follow_outside(&mut self, ctx: &egui::Context) {
-        let would_lose = !self.leaving && (self.tabs.iter().any(|t| t.modified) || self.typing_in_diff() || self.what_ends().is_some());
-        // (A question that is there already is answered first.)
-        if self.outside.take_quit(would_lose) && self.questions.is_empty() && self.dialog.is_none() {
-            self.quit();
-        }
-        let paths = self.outside.take_paths();
-        if paths.is_empty() {
-            return;
-        }
-        let (folders, files): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| p.is_dir());
-        if let Some(folder) = folders.into_iter().next() {
-            self.show_folder(ctx, folder);
-        }
-        if !files.is_empty() {
-            self.go_to_text();
-        }
-        files.into_iter().for_each(|path| self.send(Command::Open { path, at: None, beside: None }));
     }
 
     pub(super) fn show_question(&mut self, ctx: &egui::Context) {
@@ -131,7 +103,8 @@ impl Window {
                 (format!("Restore the unsaved text of {}?", Path::new(name).file_name().map_or(name.clone(), |n| n.to_string_lossy().into_owned())), text, "Restore", "Discard", false)
             }
             Question::Macro { from, to } => (format!("Replace the macro {to}?"), format!("The macro {from} is stored in its place."), "Replace", "Keep", false),
-            Question::Quit(text) => ("Quit Eshvi?".into(), text.clone(), "Quit", "Cancel", false),
+            Question::Quit { ends, all } if *all || self.seat.alone() => ("Quit Eshvi?".into(), ends.clone(), "Quit", "Cancel", false),
+            Question::Quit { ends, .. } => ("Close the window?".into(), ends.clone(), "Close", "Cancel", false),
         };
         let shown = dialog(ctx, egui::Id::unique("eshvi-question"), &theme, 380.0, |ui| {
             dialog_title(ui, &theme, &title);
@@ -157,7 +130,7 @@ impl Window {
             Some(answer) => answer,
             None if pressed(egui::Key::Enter) => Answer::Yes,
             // (Unsaved text isn't thrown away by a key that closes things.)
-            None if (cancel || matches!(question, Question::Macro { .. } | Question::Quit(_))) && pressed(egui::Key::Escape) => Answer::Cancel,
+            None if (cancel || matches!(question, Question::Macro { .. } | Question::Quit { .. })) && pressed(egui::Key::Escape) => Answer::Cancel,
             None => return,
         };
         let question = self.questions.pop_front().expect("it was shown");
@@ -169,9 +142,15 @@ impl Window {
         match (question, answer) {
             (Question::Recover { file, .. }, answer) => self.send(Command::Recover { file, restore: answer == Answer::Yes }),
             (Question::Macro { from, to }, Answer::Yes) => self.send(Command::SaveMacro { from, to }),
-            (Question::Macro { .. } | Question::Unsaved { .. }, Answer::Cancel) | (Question::Macro { .. }, Answer::No) => {}
-            (Question::Quit(_), Answer::Yes) => self.send(Command::Quit(Unsaved::Ask)),
-            (Question::Quit(_), _) => {}
+            (Question::Macro { .. }, _) => {}
+            // (The other windows stay too, if they were to close with it.)
+            (Question::Unsaved { closing, .. }, Answer::Cancel) => {
+                if closing.is_none() {
+                    self.seat.stop_quit();
+                }
+            }
+            (Question::Quit { all, .. }, Answer::Yes) => self.close_windows(all),
+            (Question::Quit { .. }, _) => {}
             (Question::Unsaved { closing, .. }, Answer::No) => self.send(close(closing, Unsaved::Discard)),
             (Question::Unsaved { files, closing }, Answer::Yes) => {
                 let nameless = files.iter().filter(|t| t.path.is_none()).map(|t| t.file).collect();
@@ -197,6 +176,13 @@ impl Window {
         }
     }
 
+    /// What was to be closed after saving stays, and so do the other windows if that was to quit.
+    pub(super) fn stop_saving(&mut self) {
+        if self.saving.take().is_some_and(|s| s.closing.is_none()) {
+            self.seat.stop_quit();
+        }
+    }
+
     /// A file was saved: on to the next that needs a name.
     pub(super) fn saved_one(&mut self) {
         if let Some(saving) = &mut self.saving {
@@ -217,7 +203,7 @@ impl Window {
         let file = if self.saving.is_some() { None } else { self.active_tab().and_then(|t| t.path.clone()) };
         let dir = match purpose {
             // (The folders beside it.)
-            Purpose::AddFolder => root.and_then(|r| r.parent().map(Path::to_path_buf)),
+            Purpose::AddFolder | Purpose::NewWindow => root.and_then(|r| r.parent().map(Path::to_path_buf)),
             Purpose::OpenFile | Purpose::SaveAs => file.as_ref().and_then(|f| f.parent().map(Path::to_path_buf)).or(root),
             _ => root,
         };
@@ -235,7 +221,7 @@ impl Window {
     pub(super) fn chosen(&mut self, ctx: &egui::Context, purpose: Purpose, path: Option<PathBuf>) {
         let Some(path) = path else {
             if purpose == Purpose::SaveAs {
-                self.saving = None;
+                self.stop_saving();
             }
             return;
         };
@@ -243,10 +229,7 @@ impl Window {
             Purpose::OpenFile => self.open_file(path, None),
             Purpose::SaveAs => self.send(Command::SaveAs(path)),
             Purpose::AddFolder => self.add_folder(ctx, &path),
-            _ => {
-                self.show_folder(ctx, path);
-                self.explorer.visible = true;
-            }
+            _ => self.open_folder(ctx, path),
         }
     }
 }

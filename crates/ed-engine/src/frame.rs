@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use ed_core::Core;
-use ed_proto::{Area, CommandLine, Diagnostic, Frame, Pos, Severity, Span, StyledLine, ViewFrame, ViewId, SEARCH_CURRENT, SEARCH_MATCH, SELECTION, UNUSED};
+use ed_proto::{Area, CommandLine, Diagnostic, Frame, Pos, Severity, Span, StyledLine, ViewFrame, ViewId, BRACKET, SEARCH_CURRENT, SEARCH_MATCH, SELECTION, UNUSED};
 
 use crate::changes::Changes;
 use crate::colors::Colors;
@@ -37,10 +37,18 @@ fn view_frame(core: &Core, colors: &Colors, changes: &Changes, help: &Help, view
     let mut lines: Vec<StyledLine> = shown.iter().cloned().flatten().map(line).collect();
     let all = shown.first().map_or(0, |l| l.start) as u32..shown.last().map_or(0, |l| l.end) as u32;
     mark_problems(&mut lines, help.servers.diagnostics_on(file, all));
-    for found in shown.iter().flat_map(|l| core.matches(view, l.clone())) {
+    let leap = core.leaping(view);
+    let found: Vec<_> = match &leap {
+        Some(leap) => leap.places.iter().map(|(place, _)| place.clone()).collect(),
+        None => shown.iter().flat_map(|l| core.matches(view, l.clone())).collect(),
+    };
+    for found in found {
         mark(&mut lines, found, SEARCH_MATCH);
     }
     if view == core.active() {
+        for at in core.brackets(view).into_iter().flatten() {
+            mark(&mut lines, at..Pos::new(at.line, at.byte + 1), BRACKET);
+        }
         for (line, bytes) in shown.iter().flat_map(|l| core.selected_on(l.clone())) {
             if let Some(line) = on(&mut lines, line as u32) {
                 line.spans.push(Span { start: bytes.start as u32, end: bytes.end as u32, name: SELECTION.into() });
@@ -66,9 +74,11 @@ fn view_frame(core: &Core, colors: &Colors, changes: &Changes, help: &Help, view
         wrap: look.wrap,
         number: look.number,
         relative_number: look.relativenumber,
+        cursor_line: look.cursorline,
         within: core.cursors(view).first().map_or(vec![], |c| help.within(file, c.pos)),
         cursors: core.cursors(view),
         scopes: core.scopes(view),
+        jump: leap.map(|l| l.places.into_iter().filter_map(|(place, letter)| Some((place.end, letter?))).collect()),
         lines,
     })
 }

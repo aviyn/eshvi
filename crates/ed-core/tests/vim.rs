@@ -35,6 +35,9 @@ fn make(case: &str) -> String {
     let (text, keys) = case.split_once('|').unwrap();
     let mut core = Core::new();
     let file = core.open("/a", &(text.replace("\\n", "\n").replace("\\t", "\t") + "\n"), None, None);
+    // (Vim has neither.)
+    core.configure("noautopairs").unwrap();
+    core.configure("nojumplabels").unwrap();
     core.keys("i<Esc>\"ayy\"byyyy");
     core.keys(keys);
     // (As `feedkeys` does at the end.)

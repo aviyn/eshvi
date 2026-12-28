@@ -1,4 +1,4 @@
-//! Which windows were open, for the next start from the Dock: `windows.json` beside the bookmarks.
+//! Which windows were open, for the next start from the Dock: a file of the app's (`windows.json`).
 //! Written as they open, close and move, so a crash loses nothing, and not when they close one by
 //! one to quit (`Shared::layout`). An empty list isn't written: the last window closed, or only
 //! one for some files was open, and the next start has what was there before.
@@ -44,12 +44,7 @@ pub struct LastWindows {
 }
 
 impl LastWindows {
-    /// `None`: no folder for it.
-    pub fn load() -> Option<Self> {
-        Some(Self::load_from(crate::bookmarks::path()?.with_file_name("windows.json")))
-    }
-
-    fn load_from(file: PathBuf) -> Self {
+    pub fn load_from(file: PathBuf) -> Self {
         let read = std::fs::read_to_string(&file).map_err(|e| (e.kind() != std::io::ErrorKind::NotFound).then(|| e.to_string()));
         let stored = read.and_then(|text| serde_json::from_str::<Stored>(&text).map_err(|e| Some(e.to_string())));
         let saved = stored.unwrap_or_else(|e| {
@@ -92,7 +87,7 @@ impl LastWindows {
                 std::fs::create_dir_all(dir)?;
             }
             let text = serde_json::to_string_pretty(&Stored { windows }).map_err(std::io::Error::other)?;
-            crate::state_file::write_atomic(&self.file, &text)
+            ui::state_file::write_atomic(&self.file, &text)
         };
         if let Err(e) = write(windows.clone()) {
             log::warn!("the open windows were not saved to {}: {e}", self.file.display());
@@ -125,7 +120,7 @@ pub fn fit(place: Place, screens: &[[f32; 4]]) -> Place {
 }
 
 /// Whether a window on `folder` is one to come back: not `/` or the home folder, where the Dock
-/// starts Eshvi-n and which have no session (`session.lua`).
+/// starts the app and which have no session.
 pub fn has_session(folder: &Path) -> bool {
     !ui::login_path::is_home_or_root(folder)
 }

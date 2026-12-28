@@ -3,13 +3,35 @@
 use ed_proto::{keys, Key, Keymap, Mode};
 
 /// Those that are there unless `init.lua` has others for the same keys.
-const OWN: [(&str, &str, &str); 13] = [
+const OWN: [(&str, &str, &str); 35] = [
+    ("n", "<Space><Space>", ":PickFiles"),
+    ("n", "<Space>,", ":PickOpen"),
+    ("n", "<Space>/", ":PickGrep"),
+    ("n", "<Space>:", ":PickCommandHistory"),
+    ("n", "<Space>?", ":Keys"),
+    ("n", "<Space>ff", ":PickFiles"),
+    ("n", "<Space>fb", ":PickOpen"),
+    ("n", "<Space>fg", ":PickGitFiles"),
+    ("n", "<Space>fr", ":PickRecent"),
+    ("n", "<Space>fp", ":PickFolders"),
+    ("n", "<Space>gf", ":PickFileHistory"),
+    ("n", "<Space>gL", ":PickLineHistory"),
     ("n", "<Space>ss", ":PickSymbols"),
     ("n", "<Space>sS", ":PickProjectSymbols"),
     ("n", "<Space>sd", ":PickProblems"),
     ("n", "<Space>sg", ":PickGrep"),
     ("nv", "<Space>sw", ":PickGrepWord"),
     ("n", "<Space>sB", ":PickGrepOpen"),
+    ("n", "<Space>sb", ":PickLines"),
+    ("n", "<Space>s\"", ":PickRegisters"),
+    ("n", "<Space>s/", ":PickSearchHistory"),
+    ("n", "<Space>sC", ":PickCommands"),
+    ("n", "<Space>sj", ":PickJumps"),
+    ("n", "<Space>sk", ":PickKeymaps"),
+    ("n", "<Space>sm", ":PickMarks"),
+    ("n", "<Space>sR", ":PickAgain"),
+    ("n", "<Space>su", ":PickUndo"),
+    ("n", "<Space>uC", ":PickThemes"),
     ("nv", "<Space>ca", ":CodeActions"),
     ("n", "<Space>hs", ":StageChange"),
     ("n", "<Space>hr", ":UndoChange"),
@@ -22,6 +44,8 @@ const OWN: [(&str, &str, &str); 13] = [
 
 pub struct Keymaps {
     maps: Vec<Map>,
+    /// What the keys that go on after some are called: the modes, those, and the name.
+    names: Vec<(String, Vec<Key>, String)>,
     /// Keys that could still become one.
     typed: Vec<Key>,
 }
@@ -30,11 +54,13 @@ struct Map {
     modes: String,
     keys: Vec<Key>,
     to: Vec<Key>,
+    /// What it does, or nothing.
+    desc: String,
 }
 
 impl Default for Keymaps {
     fn default() -> Keymaps {
-        let mut maps = Keymaps { maps: Vec::new(), typed: Vec::new() };
+        let mut maps = Keymaps { maps: Vec::new(), names: Vec::new(), typed: Vec::new() };
         maps.set(Vec::new());
         maps
     }
@@ -43,13 +69,46 @@ impl Default for Keymaps {
 impl Keymaps {
     pub fn set(&mut self, maps: Vec<Keymap>) {
         self.typed.clear();
-        let own = OWN.map(|(modes, keys, to)| Keymap { modes: modes.into(), keys: keys.into(), to: to.into() });
+        let own = OWN.map(|(modes, keys, to)| Keymap { modes: modes.into(), keys: keys.into(), to: to.into(), ..Keymap::default() });
+        let (names, maps): (Vec<Keymap>, Vec<Keymap>) = maps.into_iter().partition(|m| m.to.is_empty());
+        self.names = names.into_iter().map(|m| (m.modes, keys(&m.keys), m.desc)).collect();
         // (Of two for the same keys, the last one counts.)
-        self.maps = own.into_iter().chain(maps).map(|m| Map { modes: m.modes, keys: keys(&m.keys), to: target(&m.to) }).collect();
+        self.maps = own.into_iter().chain(maps).map(|m| Map { modes: m.modes, keys: keys(&m.keys), to: target(&m.to), desc: m.desc }).collect();
+    }
+
+    /// The name that the keys after these have.
+    pub fn name(&self, mode: char, keys: &[Key]) -> Option<&str> {
+        self.names.iter().rev().find(|(modes, k, _)| (modes.contains(mode) || (mode == 'v' && modes.contains('x'))) && k == keys).map(|(.., name)| name.as_str())
+    }
+
+    /// The modes, the keys, what they stand for, and what that does if it was said: those that
+    /// count.
+    pub fn all(&self) -> impl Iterator<Item = (&str, &[Key], &[Key], &str)> {
+        let counts = |(i, m): &(usize, &Map)| !self.maps[i + 1..].iter().any(|n| n.keys == m.keys && m.modes.chars().all(|c| n.modes.contains(c)));
+        self.maps.iter().enumerate().filter(counts).map(|(_, m)| (m.modes.as_str(), &m.keys[..], &m.to[..], m.desc.as_str()))
     }
 
     pub fn is_waiting(&self) -> bool {
         !self.typed.is_empty()
+    }
+
+    /// The keys that wait for more.
+    pub fn waiting(&self) -> Option<&[Key]> {
+        Some(&self.typed[..]).filter(|t| !t.is_empty())
+    }
+
+    /// Whether they stand for something as they are.
+    pub fn is_one(&self, mode: Mode) -> bool {
+        self.of(mode).any(|m| m.keys == self.typed)
+    }
+
+    /// The last of them wasn't meant.
+    pub fn take_back(&mut self) {
+        self.typed.pop();
+    }
+
+    pub fn forget(&mut self) {
+        self.typed.clear();
     }
 
     fn of(&self, mode: Mode) -> impl Iterator<Item = &Map> {
@@ -116,7 +175,7 @@ mod tests {
 
     fn maps() -> Keymaps {
         let mut maps = Keymaps::default();
-        let map = |modes: &str, keys: &str, to: &str| Keymap { modes: modes.into(), keys: keys.into(), to: to.into() };
+        let map = |modes: &str, keys: &str, to: &str| Keymap { modes: modes.into(), keys: keys.into(), to: to.into(), ..Keymap::default() };
         maps.set(vec![map("n", "<Space>sd", "x"), map("n", "<Space>ff", "no"), map("n", "<Space>ff", ":PickFiles"), map("nv", "<Space>f", "gg"), map("i", "jk", "<Esc>")]);
         maps
     }
@@ -140,7 +199,7 @@ mod tests {
         assert_eq!(typed(&mut m, "jjk", Mode::Insert), keys("j<Esc>"));
         assert_eq!(typed(&mut m, "jk", Mode::Insert), [Key::Esc]);
         assert_eq!(typed(&mut m, "<Space>ff", Mode::Line), keys(" ff"));
-        m.set(vec![Keymap { modes: "n".into(), keys: "<A-j>".into(), to: "ddp".into() }]);
+        m.set(vec![Keymap { modes: "n".into(), keys: "<A-j>".into(), to: "ddp".into(), ..Keymap::default() }]);
         assert_eq!(typed(&mut m, "<M-j>", Mode::Normal), keys("ddp"));
     }
 

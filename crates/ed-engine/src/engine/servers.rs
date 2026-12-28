@@ -310,6 +310,8 @@ impl State {
             Ask::Definition => (Question::Definition(at), places("Definitions", "No definition found")),
             Ask::References => (Question::References(at), places("References", "No references found")),
             Ask::Implementation => (Question::Implementation(at), places("Implementations", "No implementation found")),
+            Ask::TypeDefinition => (Question::TypeDefinition(at), places("Type definitions", "No type definition found")),
+            Ask::Declaration => (Question::Declaration(at), places("Declarations", "No declaration found")),
             Ask::Rename(name) => (Question::Rename(at, name.clone()), Wants::Rename(name)),
             Ask::Format => {
                 let indent = self.core.indent_of(file);
@@ -899,9 +901,14 @@ impl State {
         }
     }
 
-    pub(super) fn pick(&mut self, title: &str, items: Vec<PickerItem>, live: bool, selected: usize) {
+    /// The texts of the files that aren't as on disk.
+    pub(super) fn unsaved(&self) -> Vec<(PathBuf, String)> {
         let modified = self.core.files().into_iter().filter(|f| self.core.modified(*f));
-        let unsaved = modified.filter_map(|f| Some((self.path(f)?, self.core.rope(f).to_string()))).collect();
+        modified.filter_map(|f| Some((self.path(f)?, self.core.rope(f).to_string()))).collect()
+    }
+
+    pub(super) fn pick(&mut self, title: &str, items: Vec<PickerItem>, live: bool, selected: usize) {
+        let unsaved = self.unsaved();
         self.events.push(Event::Pick(Picker { title: title.into(), items, live, selected, unsaved }));
     }
 

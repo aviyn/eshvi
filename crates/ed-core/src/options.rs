@@ -1,5 +1,7 @@
 //! What `:set` sets.
 
+use ed_proto::Side;
+
 /// How a file's lines are indented.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Indent {
@@ -44,11 +46,13 @@ pub struct Look {
     pub number: bool,
     pub relativenumber: bool,
     pub wrap: bool,
+    /// The line that the cursor is in has a background of its own.
+    pub cursorline: bool,
 }
 
 impl Default for Look {
     fn default() -> Look {
-        Look { number: true, relativenumber: false, wrap: true }
+        Look { number: true, relativenumber: false, wrap: true, cursorline: false }
     }
 }
 
@@ -61,6 +65,21 @@ pub struct Options {
     pub ignorecase: bool,
     pub smartcase: bool,
     pub hlsearch: bool,
+    /// How many rows are kept above and below the cursor.
+    pub scrolloff: u32,
+    /// `:vsplit` and `:split` put the new one at the right, and below.
+    pub splitright: bool,
+    pub splitbelow: bool,
+    /// What is yanked and deleted goes to the system's clipboard, and `p` puts what is there.
+    pub clipboard: bool,
+    /// The bracket that goes with the one at the cursor is marked.
+    pub matchparen: bool,
+    /// Typing a bracket or a quote puts the closing one after the cursor.
+    pub autopairs: bool,
+    /// `s` and `S` jump to what is typed after them; or else they are Vim's.
+    pub jumplabels: bool,
+    /// After a pause within a command it is shown what can follow.
+    pub keyhints: bool,
     /// What language servers say between the words of a text is shown.
     pub inlayhints: bool,
     /// How long a plugin may run, in milliseconds.
@@ -69,7 +88,23 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Options {
-        Options { indent: Indent::default(), look: Look::default(), ignorecase: false, smartcase: false, hlsearch: true, inlayhints: true, plugintimeout: 1000 }
+        Options {
+            indent: Indent::default(),
+            look: Look::default(),
+            ignorecase: false,
+            smartcase: false,
+            hlsearch: true,
+            scrolloff: 0,
+            splitright: false,
+            splitbelow: false,
+            clipboard: false,
+            matchparen: true,
+            autopairs: true,
+            jumplabels: true,
+            keyhints: true,
+            inlayhints: true,
+            plugintimeout: 1000,
+        }
     }
 }
 
@@ -83,6 +118,15 @@ const NAMES: &[(&str, &str)] = &[
     ("ignorecase", "ic"),
     ("smartcase", "scs"),
     ("hlsearch", "hls"),
+    ("cursorline", "cul"),
+    ("scrolloff", "so"),
+    ("splitright", "spr"),
+    ("splitbelow", "sb"),
+    ("clipboard", "cb"),
+    ("matchparen", "matchparen"),
+    ("autopairs", "autopairs"),
+    ("jumplabels", "jumplabels"),
+    ("keyhints", "keyhints"),
     ("inlayhints", "inlayhints"),
     ("plugintimeout", "pto"),
 ];
@@ -90,9 +134,24 @@ const NAMES: &[(&str, &str)] = &[
 enum Value<'a> {
     Flag(&'a mut bool),
     Number(&'a mut u32),
+    /// `clipboard`: whether it has one of the names that it can have.
+    Clipboard(&'a mut bool),
 }
 
+/// Both are the one clipboard that a Mac has.
+const CLIPBOARDS: [&str; 2] = ["unnamed", "unnamedplus"];
+
 impl Options {
+    /// Where a new split goes: above or on the left, as in Vim, unless it was said otherwise.
+    pub fn side(&self, across: bool) -> Side {
+        match (across, self.splitright, self.splitbelow) {
+            (true, true, _) => Side::Right,
+            (true, false, _) => Side::Left,
+            (false, _, true) => Side::Down,
+            (false, _, false) => Side::Up,
+        }
+    }
+
     fn value(&mut self, name: &str) -> Value<'_> {
         match name {
             "number" => Value::Flag(&mut self.look.number),
@@ -104,6 +163,15 @@ impl Options {
             "ignorecase" => Value::Flag(&mut self.ignorecase),
             "smartcase" => Value::Flag(&mut self.smartcase),
             "inlayhints" => Value::Flag(&mut self.inlayhints),
+            "cursorline" => Value::Flag(&mut self.look.cursorline),
+            "scrolloff" => Value::Number(&mut self.scrolloff),
+            "splitright" => Value::Flag(&mut self.splitright),
+            "splitbelow" => Value::Flag(&mut self.splitbelow),
+            "clipboard" => Value::Clipboard(&mut self.clipboard),
+            "matchparen" => Value::Flag(&mut self.matchparen),
+            "autopairs" => Value::Flag(&mut self.autopairs),
+            "jumplabels" => Value::Flag(&mut self.jumplabels),
+            "keyhints" => Value::Flag(&mut self.keyhints),
             "plugintimeout" => Value::Number(&mut self.plugintimeout),
             _ => Value::Flag(&mut self.hlsearch),
         }
@@ -134,6 +202,14 @@ impl Options {
                 }
                 *number = new;
             }
+            (Value::Clipboard(on), "?" | "") if !off => return Ok(Some(format!("clipboard={}", if *on { CLIPBOARDS[0] } else { "" }))),
+            (Value::Clipboard(on), _) if !off => {
+                let new = rest.strip_prefix('+').unwrap_or(rest).strip_prefix(['=', ':']).ok_or_else(wrong)?;
+                if !new.split(',').all(|n| n.is_empty() || CLIPBOARDS.contains(&n)) {
+                    return Err(format!("clipboard is unnamed, unnamedplus or nothing, not {new}"));
+                }
+                *on = !new.is_empty() || (*on && rest.starts_with('+'));
+            }
             _ => return Err(wrong()),
         }
         Ok(None)
@@ -151,12 +227,17 @@ mod tests {
             assert_eq!(options.set(arg), Ok(None), "{arg}");
         }
         assert_eq!(options.indent, Indent { tabstop: 4, shiftwidth: 2, expandtab: true });
-        assert_eq!(options.look, Look { number: false, relativenumber: false, wrap: false });
+        assert_eq!(options.look, Look { number: false, wrap: false, ..Look::default() });
         assert_eq!(options.set("ts?"), Ok(Some("tabstop=4".into())));
         assert_eq!(options.set("wrap?"), Ok(Some("nowrap".into())));
         assert_eq!((options.set("plugintimeout=5000"), options.plugintimeout), (Ok(None), 5000));
         assert!(options.set("pto=0").is_err() && options.set("pto=100000").is_err());
-        for arg in ["spell", "ts=0", "ts=x", "nots", "wrap=1", "=", ""] {
+        assert_eq!((options.set("so=12"), options.scrolloff), (Ok(None), 12));
+        for (arg, on) in [("clipboard=unnamed", true), ("clipboard=", false), ("cb+=unnamedplus", true), ("cb+=", true), ("cb=unnamed,unnamedplus", true)] {
+            assert_eq!((options.set(arg), options.clipboard), (Ok(None), on), "{arg}");
+        }
+        assert_eq!(options.set("clipboard?"), Ok(Some("clipboard=unnamed".into())));
+        for arg in ["noclipboard", "clipboard=x", "clipboard!", "spell", "ts=0", "ts=x", "nots", "wrap=1", "=", ""] {
             assert!(options.set(arg).is_err(), "{arg}");
         }
     }

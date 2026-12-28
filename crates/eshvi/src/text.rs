@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use ed_engine::{places, Cells, Shows};
-use ed_proto::{Change, Folding, Layout, Line, Mode, Pos, Room, Scope, Severity, StyledLine, ViewFrame, SEARCH_CURRENT, SEARCH_MATCH, SELECTION};
+use ed_proto::{Change, Folding, Layout, Line, Mode, Pos, Room, Scope, Severity, StyledLine, ViewFrame, BRACKET, SEARCH_CURRENT, SEARCH_MATCH, SELECTION};
 use grid::{CursorShape, Editor, Grid, HlId, LineCell, ModeInfo};
 use ui::renderer::{CHEVRONS, GUIDE};
 use unicode_width::UnicodeWidthChar;
@@ -146,6 +146,8 @@ pub fn fill(editor: &mut Editor, inks: &mut Inks, theme: &Theme, view: &ViewFram
         let left = if view.wrap { 0 } else { view.left };
         let mut end = 0;
         let mut spans = Marks::new(line.spans.iter().map(|s| (s.start, s.end, name(theme, &s.name))).collect());
+        let letters: Vec<(usize, char)> = view.jump.iter().flatten().filter(|(at, _)| at.line == line.number).map(|(at, c)| (at.byte as usize, *c)).collect();
+        let faint = view.jump.as_ref().map(|_| theme.faint());
         // Where a cursor is not on the character, but before what is said of the one before it.
         let before = |at: usize| lit.typing && line.hints.iter().find(|h| h.at.byte as usize == at).is_some_and(|h| !h.of_next);
         let mut hinted = None;
@@ -178,6 +180,18 @@ pub fn fill(editor: &mut Editor, inks: &mut Inks, theme: &Theme, view: &ViewFram
             } else {
                 spans.at(at as u32)
             };
+            // (Only the places to jump to stand out.)
+            let style = match faint {
+                Some(faint) if !line.spans.iter().any(|s| &*s.name == SEARCH_MATCH && (s.start as usize..s.end as usize).contains(&at)) => Style { bg: style.bg, ..faint },
+                _ => style,
+            };
+            let letter = letters.iter().find(|(byte, _)| *byte == at && !is_hint).map(|(_, c)| *c);
+            if let (Some(letter), Some(col)) = (letter, x.checked_sub(left).map(|x| gutter + x as usize).filter(|c| *c < cols)) {
+                out[first + row as usize][col] = Cell { text: letter.into(), style: theme.jump() };
+                // (What it is on top of can be wider.)
+                (col + 1..(col + wide as usize).min(cols)).for_each(|c| out[first + row as usize][c] = Cell::default());
+                continue;
+            }
             if shows == Shows::End && style == Style::default() {
                 continue;
             }
@@ -206,6 +220,11 @@ pub fn fill(editor: &mut Editor, inks: &mut Inks, theme: &Theme, view: &ViewFram
             if let Some(at) = shown.folds.last_mut().filter(|f| f.line == line.number) {
                 at.dots = Some((row, dots));
             }
+        }
+        if here.is_some() && view.cursor_line {
+            let behind = theme.cursor_line();
+            let of_text = out[first..].iter_mut().flat_map(|row| row.iter_mut().skip(shade(gutter)));
+            of_text.filter(|cell| cell.style.bg.is_none()).for_each(|cell| cell.style.bg = Some(behind));
         }
         if let Some(change) = line.change.filter(|_| gutter >= MARKS) {
             // (Lines that aren't there any more were at one edge of this one.)
@@ -276,6 +295,7 @@ impl Default for Cell {
 fn name(theme: &Theme, name: &str) -> Style {
     match name {
         SELECTION | SEARCH_MATCH | SEARCH_CURRENT => theme.ui(name),
+        BRACKET => theme.bracket(),
         _ if name.starts_with("diagnostic.") => theme.problem(name),
         _ => theme.syntax(name).unwrap_or_default(),
     }
@@ -443,9 +463,11 @@ mod tests {
             wrap: true,
             number: false,
             relative_number: false,
+            cursor_line: false,
             cursors: vec![Cursor::default()],
             scopes: vec![],
             within: vec![],
+            jump: None,
             lines,
         }
     }
@@ -509,6 +531,26 @@ mod tests {
             assert_eq!([false, true].map(|t| fill(&v, t).1.cursor), [Some(normal), Some(typing)], "{byte}");
         }
         assert_eq!(cell_of(&v, &shown, Pos::new(0, 3)), Some((0, 12)));
+    }
+
+    #[test]
+    fn the_cursors_line_has_a_background() {
+        let mut v = view(&["ab", "abcdefg"]);
+        v.cursors[0].pos.line = 1;
+        v.lines[1].spans = vec![Span { start: 0, end: 1, name: SELECTION.into() }, Span { start: 1, end: 2, name: BRACKET.into() }];
+        let behind = |v: &ViewFrame| {
+            let editor = filled(v, 11, 4).2;
+            (0..4).map(|row| (0..11).map(|col| editor.hl_attr(editor.grids[&7].cell(row, col).unwrap().hl_id).background).collect()).collect::<Vec<Vec<_>>>()
+        };
+        let (line, selected, bracket) = (Some(0x29394f), Some(0x2b3b51), Some(0x3c5372));
+        let row = [None, None, None, None, selected, bracket];
+        assert_eq!(behind(&v)[1][1..7], row, "none without `cursorline`");
+        v.cursor_line = true;
+        let all = behind(&v);
+        assert_eq!((&all[0], &all[3]), (&vec![None; 11], &vec![None; 11]));
+        assert_eq!(all[1][..7], [None, None, None, None, line, selected, bracket], "not behind the numbers");
+        // To the edge, in each of its rows.
+        assert!(all[1][7..].iter().chain(&all[2][4..]).all(|c| *c == line), "{all:?}");
     }
 
     #[test]
@@ -594,6 +636,26 @@ mod tests {
         let (keyword, selection) = (Some(0x9d79d6), Some(0x2b3b51));
         assert_eq!([5, 6, 7, 9, 10].map(|c| look(0, c)), [(keyword, None), (keyword, selection), (None, selection), (None, selection), (None, None)]);
         assert_eq!([look(1, 5), look(1, 6)], [(None, selection), (None, None)]);
+    }
+
+    #[test]
+    fn letters_to_jump_by() {
+        let mut v = view(&["foo\tfoo", "日日foo"]);
+        let found = |start, end| Span { start, end, name: SEARCH_MATCH.into() };
+        v.lines[0].spans = vec![Span { start: 0, end: 7, name: "keyword".into() }, found(0, 2), found(4, 7)];
+        v.lines[1].spans = vec![found(0, 3)];
+        v.jump = Some(vec![(Pos::new(0, 2), 'a'), (Pos::new(0, 7), 's'), (Pos::new(1, 3), 'd')]);
+        let (text, _, editor) = filled(&v, 20, 2);
+        assert_eq!(text, ["     foa foos", "     日d foo"]);
+        let look = |row: usize, col: usize| {
+            let attr = editor.hl_attr(editor.grids[&7].cell(row, col).unwrap().hl_id);
+            (attr.foreground, attr.background)
+        };
+        let theme = Theme::own();
+        let (keyword, letter, faint) = (Some(0x9d79d6), theme.jump(), theme.faint().fg);
+        assert_eq!(look(0, 5), (keyword, theme.ui(SEARCH_MATCH).bg));
+        assert_eq!([look(0, 7), look(0, 12), look(1, 7)], [(letter.fg, letter.bg); 3]);
+        assert_eq!(look(1, 9), (faint, None));
     }
 
     #[test]

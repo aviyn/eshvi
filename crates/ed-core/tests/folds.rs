@@ -166,7 +166,7 @@ fn operators_take_hidden_lines_too() {
     assert_eq!(shown(&core).len(), 6);
     assert!(after("gUU").0.contains("\n        Y();\n"));
     assert_eq!(after("ccq<Esc>").0, "use a;\n\nq\n\nfn two() {\n    v();\n}\nend");
-    assert_eq!(after("Sq<Esc>").0, "use a;\n\nq\n\nfn two() {\n    v();\n}\nend");
+    assert_eq!(after(":set nojumplabels<CR>Sq<Esc>").0, "use a;\n\nq\n\nfn two() {\n    v();\n}\nend");
     // Moved to after another one.
     let moved = "use a;\n\n\nfn two() {\n    v();\n}\nfn one() {\n    if x {\n        y();\n    } else {\n        z();\n    }\n\n    w();\n}\nend";
     for keys in ["ddjp", ":m 15<CR>"] {

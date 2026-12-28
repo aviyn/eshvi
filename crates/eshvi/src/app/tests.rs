@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use ed_engine::Private;
 use egui::{Event as Ev, Key, Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
+use host::open_windows::Shared;
+use host::Request as _;
 
 use super::*;
 use crate::splits::Placed;
@@ -16,9 +18,11 @@ mod git;
 mod markdown;
 mod outline;
 mod panel;
+mod pickers;
 mod scripts;
 mod servers;
 mod session;
+mod windows;
 
 /// A home folder of its own, with a folder to work in.
 struct Home(PathBuf);
@@ -48,18 +52,25 @@ impl Home {
     }
 
     fn open(&self, files: &[&str]) -> Win {
-        self.start(Opening { folder: Some(self.0.join("work")), files: files.iter().map(|f| self.0.join("work").join(f)).collect() })
+        self.start(Opening { folder: Some(self.0.join("work")), files: files.iter().map(|f| self.0.join("work").join(f)).collect(), ..Opening::default() })
     }
 
+    /// One in an app of its own.
     fn start(&self, opening: Opening) -> Win {
+        self.among(&Shared::default(), opening)
+    }
+
+    fn among(&self, app: &Shared<Opening>, opening: Opening) -> Win {
+        let app = app.clone();
         let n = opening.files.len();
         let folders = self.0.clone();
         let h = Harness::builder().with_size(Vec2::new(900.0, 500.0)).build_ui_state(
             move |ui, window: &mut Option<Window>| {
                 let ctx = ui.ctx().clone();
-                let window = window.get_or_insert_with(|| Window::new(&ctx, Folders::under(&folders), opening.clone(), Box::new(Private::default())));
+                let window = window.get_or_insert_with(|| Window::new(&ctx, Folders::under(&folders), opening.clone(), Box::new(Private::default()), app.add(&ctx, opening.on())));
                 // (A picture taken while it is off would differ.)
                 window.blink.enabled = false;
+                window.logic(&ctx);
                 window.show(ui, None);
             },
             None,
@@ -493,6 +504,63 @@ fn folding_with_the_mouse() {
 }
 
 #[test]
+fn what_can_be_typed_next() {
+    let home = Home::new(&[("work/a.rs", "fn main() {\n    let old = older();\n}\n"), ("work/b.rs", "\n")]);
+    let mut w = home.open(&["a.rs", "b.rs"]);
+    w.typed(":bp");
+    w.key(Key::Enter, Modifiers::NONE);
+    w.settle();
+    w.typed(" ");
+    w.until("the panel is there", |w| w.next_keys.is_some());
+    servers::quiet(&mut w);
+    w.h.snapshot("next_keys");
+    w.typed("s");
+    w.until("the next keys are there", |w| w.next_keys.as_ref().is_some_and(|n| n.typed == "<Space>s"));
+    w.settle();
+    // A click on a key types it.
+    let i = w.w().next_keys.as_ref().unwrap().keys.iter().position(|k| k.key == "k").unwrap();
+    let place = w.h.ctx.read_response(egui::Id::unique(("eshvi-next-key", i))).unwrap().rect.center();
+    w.click(place);
+    w.until("the list is open", |w| w.picker.is_open() && w.next_keys.is_none());
+    w.key(Key::Escape, Modifiers::NONE);
+    w.settle();
+    // Esc ends it.
+    w.typed("g");
+    w.until("the panel is there", |w| w.next_keys.is_some());
+    w.settle();
+    w.h.snapshot("next_keys_g");
+    w.key(Key::Escape, Modifiers::NONE);
+    w.until("it is gone", |w| w.next_keys.is_none());
+    // The button in the status bar, and the shortcut.
+    let button = w.h.ctx.read_response(egui::Id::unique("eshvi-next-keys-button")).unwrap().rect.center();
+    w.click(button);
+    w.until("it starts from the start", |w| w.next_keys.as_ref().is_some_and(|n| n.typed.is_empty()));
+    w.to(Pos2::new(300.0, 300.0));
+    w.settle();
+    w.h.snapshot("next_keys_first");
+    w.cmd(Key::K, Modifiers::SHIFT);
+    w.until("it is gone", |w| w.next_keys.is_none());
+}
+
+#[test]
+fn a_jump_by_letters() {
+    let home = Home::new(&[("work/a.rs", "fn main() {\n    let old = older();\n    if old > 1 {\n        println!(\"{old}\");\n    }\n}\n")]);
+    let mut w = home.open(&["a.rs"]);
+    w.typed("sol");
+    w.until("there are letters", |w| w.active().unwrap().jump.as_ref().is_some_and(|j| j.len() == 4));
+    servers::quiet(&mut w);
+    w.h.snapshot("jump");
+    let (at, letter) = w.w().active().unwrap().jump.as_ref().unwrap()[2];
+    w.typed(&letter.to_string());
+    w.until("it is there", |w| w.active().unwrap().jump.is_none());
+    assert_eq!(w.w().active().unwrap().cursors[0].pos, ed_proto::Pos::new(at.line, at.byte - 2));
+    // Brackets close by themselves.
+    w.typed("if(");
+    w.settle();
+    assert_eq!(w.text(0).lines().nth(2), Some("    if f()old > 1 {"));
+}
+
+#[test]
 fn several_cursors() {
     let home = Home::new(&[("work/a.rs", "let old = 1;\nlet b = old + old;\nprintln!(\"{old}\");\n\nfn older() {}\n")]);
     let mut w = home.open(&["a.rs"]);
@@ -827,6 +895,24 @@ fn pictures() {
     w.until("the colors are there", |w| w.active().unwrap().lines.iter().all(|l| l.text.is_empty() || !l.spans.is_empty()));
     quiet(&mut w);
     w.h.snapshot("two_splits");
+    // The bar and the cursor's line go up to the line between the splits, and to the window's edge.
+    w.key(Key::Escape, Modifiers::NONE);
+    w.typed(":set cursorline");
+    w.key(Key::Enter, Modifiers::NONE);
+    w.h.state_mut().as_mut().unwrap().config.split_bar = true;
+    quiet(&mut w);
+    w.h.snapshot("split_bar_right");
+    w.key(Key::W, Modifiers::CTRL);
+    w.typed("h:set cursorline");
+    w.key(Key::Enter, Modifiers::NONE);
+    quiet(&mut w);
+    w.h.snapshot("split_bar_left");
+    w.key(Key::W, Modifiers::CTRL);
+    w.typed("l");
+    w.settle();
+    w.typed(":set nocursorline");
+    w.key(Key::Enter, Modifiers::NONE);
+    w.h.state_mut().as_mut().unwrap().config.split_bar = false;
     w.key(Key::Escape, Modifiers::NONE);
     w.typed("/items");
     w.settle();

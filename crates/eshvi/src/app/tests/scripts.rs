@@ -45,7 +45,7 @@ fn a_macro_is_there_after_a_restart() {
     drop(w);
     assert!(home.read(".config/eshvi/macros/a.lua").contains("ed.normal(\"A\", \";\")"));
     let mut w = home.open(&["a.txt"]);
-    w.typed("j@a");
+    w.typed("gg0j@a");
     w.until("it was played", |w| w.active().unwrap().lines[1].text.ends_with(';'));
     w.typed("@@");
     w.settle();

@@ -92,7 +92,7 @@ impl Setup {
             if let Some(error) = error {
                 say(Heard::News(News::Wrong(error)));
             }
-            let keymaps = init.keymaps.into_iter().map(|[modes, keys, to]| Keymap { modes, keys, to }).collect();
+            let keymaps = init.keymaps.into_iter().map(|[modes, keys, to, desc]| Keymap { modes, keys, to, desc }).collect();
             let mut names = init.grammars;
             names.extend(init.languages.iter().filter(|l| l.grammar.is_some()).map(|l| l.name.clone()));
             let folder = path.parent().unwrap_or(Path::new(""));
@@ -279,10 +279,10 @@ mod tests {
         std::fs::write(dir.0.join("init.lua"), "").unwrap();
         setup.run();
         assert_eq!(all(&mut setup), [News::Init { set: vec![], keymaps: vec![], servers: vec![], disabled: vec![] }, News::Languages]);
-        std::fs::write(dir.0.join("init.lua"), "if executable('sh') and not executable('no-such-program') then\nlsp.server('a', { cmd = 'sh', filetypes = 'rust', settings = { b = 1 } }) end set.shiftwidth = 2\nkeymap('n', 'Q', ':q')\ntreesitter.install { 'rust', 'klingon' } plugin.disable('sort')\nnonsense()").unwrap();
+        std::fs::write(dir.0.join("init.lua"), "if executable('sh') and not executable('no-such-program') then\nlsp.server('a', { cmd = 'sh', filetypes = 'rust', settings = { b = 1 } }) end set.shiftwidth = 2\nkeymap('n', 'Q', ':q', { desc = 'Close it' })\ntreesitter.install { 'rust', 'klingon' } plugin.disable('sort')\nnonsense()").unwrap();
         setup.run();
         let servers = vec![Server { name: "a".into(), cmd: vec!["sh".into()], filetypes: vec!["rust".into()], settings: "{\"b\":1}".into(), ..Server::default() }];
-        let keymaps = vec![Keymap { modes: "n".into(), keys: "Q".into(), to: ":q".into() }];
+        let keymaps = vec![Keymap { modes: "n".into(), keys: "Q".into(), to: ":q".into(), desc: "Close it".into() }];
         assert_eq!(
             all(&mut setup),
             [

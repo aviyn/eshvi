@@ -10,6 +10,7 @@ name = "eshvi-n"
 path = "src/main.rs"
 
 [dependencies]
+host.workspace = true
 grid.workspace = true
 ui.workspace = true
 term.workspace = true

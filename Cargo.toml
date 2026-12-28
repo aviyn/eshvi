@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ed-core", "crates/ed-engine", "crates/ed-lsp", "crates/ed-lua", "crates/ed-proto", "crates/ed-syntax", "crates/grid", "crates/ide", "crates/lists", "crates/nvim-bridge", "crates/preview", "crates/eshvi", "crates/eshvi-n", "crates/svtrace", "crates/term", "crates/ui"]
+members = ["crates/ed-core", "crates/ed-engine", "crates/ed-lsp", "crates/ed-lua", "crates/ed-proto", "crates/ed-syntax", "crates/grid", "crates/host", "crates/ide", "crates/lists", "crates/nvim-bridge", "crates/preview", "crates/eshvi", "crates/eshvi-n", "crates/svtrace", "crates/term", "crates/ui"]
 
 [workspace.package]
 edition = "2021"
@@ -9,6 +9,7 @@ license = "MIT"
 
 [workspace.dependencies]
 grid = { path = "crates/grid", default-features = false }
+host = { path = "crates/host" }
 ide = { path = "crates/ide" }
 lists = { path = "crates/lists" }
 ui = { path = "crates/ui" }
@@ -53,7 +54,7 @@ grep-matcher = "0.1"
 notify = "8"
 trash = "5"
 rfd = "0.17"
-# The event loop that all windows share (`host.rs`; eframe's version).
+# The event loop that all windows share (`crates/host`; eframe's version).
 winit = "0.30"
 lsp-server = "0.7"
 # Eshvi's highlighting, with the grammars that are compiled in.

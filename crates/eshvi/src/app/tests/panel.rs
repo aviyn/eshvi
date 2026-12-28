@@ -160,7 +160,7 @@ fn quitting_asks_when_something_runs() {
     let busy = |w: &Window| w.focused_terminal().is_some_and(|v| v.foreground_process().as_deref() == Some("cat"));
     w.until("it runs", busy);
     w.act(Act::Quit);
-    assert!(matches!(w.w().questions.front(), Some(dialogs::Question::Quit(text)) if text == "1 terminal is running `cat`."));
+    assert!(matches!(w.w().questions.front(), Some(dialogs::Question::Quit { ends: text, .. }) if text == "1 terminal is running `cat`."));
     w.key(Key::Escape, Modifiers::NONE);
     assert!(w.w().questions.is_empty() && busy(w.w()));
     w.act(Act::Quit);

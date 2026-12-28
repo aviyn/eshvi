@@ -100,7 +100,7 @@ fn asking_for_what_git_has() {
 fn asking_for_what_a_language_server_knows() {
     let (mut core, file) = with("one two\n");
     let view = core.active();
-    core.keys("wgdgrgIKgl]d[d");
+    core.keys("wgdgrgIgygDKgl]d[d");
     core.keys(":PickSymbols<CR>:PickProjectSymbols<CR>:PickProblems<CR>:Rename new<CR>:Format<CR>:LspInfo<CR>:LspRestart<CR>:LspLog<CR>");
     let asked: Vec<Ask> = core
         .take()
@@ -114,7 +114,7 @@ fn asking_for_what_a_language_server_knows() {
         })
         .collect();
     use Ask::*;
-    assert_eq!(asked, [Definition, References, Implementation, Hover, Diagnostic, NextDiagnostic, PreviousDiagnostic, Symbols, ProjectSymbols, Problems, Rename("new".into()), Format, Info, Restart, Log]);
+    assert_eq!(asked, [Definition, References, Implementation, TypeDefinition, Declaration, Hover, Diagnostic, NextDiagnostic, PreviousDiagnostic, Symbols, ProjectSymbols, Problems, Rename("new".into()), Format, Info, Restart, Log]);
     core.keys(":Rename<CR>");
     assert!(matches!(&core.take()[..], [Out::Message { error: true, .. }]));
     // What a completion menu would take does nothing without one.
@@ -276,7 +276,16 @@ fn closing() {
     assert_eq!(core.files(), [a, b]);
     core.keys(":q!<CR>");
     assert_eq!((core.files(), core.file_of(core.active())), (vec![a], Some(a)));
-    assert!(core.take().contains(&Out::Closed { file: b }));
+    assert!(core.take().contains(&Out::Closed { file: b, path: Some("/b".into()), pos: Pos::default() }));
+    // `:bd` closes the file in every split, and says where the cursor was.
+    let b = core.open("/b", "two\n", None, None);
+    core.keys("<C-w>vlx:bd<CR>");
+    assert!(said(&mut core)[0].contains("/b has changes"));
+    core.keys(":bd!<CR>");
+    assert_eq!((core.files(), core.areas().len()), (vec![a], 2));
+    assert!(core.take().contains(&Out::Closed { file: b, path: Some("/b".into()), pos: Pos::new(0, 1) }));
+    core.keys("<C-w>o");
+    core.take();
     // `:wq` closes it once it is written.
     core.keys("x:wq<CR>");
     assert_eq!(core.take().last(), Some(&Out::Write { file: a, path: None, force: false }));
@@ -460,6 +469,248 @@ fn scrolling() {
     }
 }
 
+/// As in Vim with `scrolloff`.
+#[test]
+fn rows_around_the_cursor() {
+    let (mut core, _) = with(&numbered(100));
+    let view = core.active();
+    core.resize(view, 11, 80);
+    core.keys(":set so=3<CR>");
+    for (keys, line, top) in [
+        ("7j", 7, 0),
+        ("j", 8, 1),
+        ("j", 9, 2),
+        ("4k", 5, 2),
+        ("k", 4, 1),
+        ("gg", 0, 0),
+        ("50G", 49, 44),
+        ("zt", 49, 46),
+        ("zb", 49, 42),
+        ("H", 45, 42),
+        ("L", 49, 42),
+        ("G", 99, 89),
+        ("4k", 95, 89),
+        ("L", 99, 89),
+        ("8k", 91, 88),
+        ("<C-b>", 86, 79),
+    ] {
+        core.keys(keys);
+        assert_eq!((at(&core).0, core.top(view)), (line, top), "{keys}");
+    }
+    // The wheel takes the cursor along by them, and a click moves nothing.
+    core.keys("gg");
+    core.scroll(view, 2, 0);
+    assert_eq!((at(&core).0, core.top(view)), (5, 2));
+    core.pointer(view, Pos::new(12, 0), Press::Down(1));
+    assert_eq!((at(&core).0, core.top(view)), (12, 2));
+    core.keys("l");
+    assert_eq!((at(&core).0, core.top(view)), (12, 5));
+    // More than there are: the cursor is in the middle.
+    core.keys(":set so=99<CR>50Gj");
+    assert_eq!((at(&core).0, core.top(view)), (50, 45));
+    core.keys("5k");
+    assert_eq!((at(&core).0, core.top(view)), (45, 40));
+    // A line with more rows than the split still shows.
+    let mut core = with(&format!("a\n{}\nb\n", "abcdefghij".repeat(20))).0;
+    let view = core.active();
+    core.resize(view, 5, 10);
+    core.keys(":set so=2<CR>j");
+    assert_eq!((at(&core).0, core.top(view)), (1, 1));
+}
+
+#[test]
+fn the_bracket_that_goes_with_one() {
+    let (mut core, file) = with("f(a[1], {\n  b()\n})\n");
+    let view = core.active();
+    core.keys(":set noautopairs<CR>");
+    let mut pair = |keys: &str| {
+        core.keys(keys);
+        core.brackets(view).map(|p| p.map(|p| (p.line, p.byte)))
+    };
+    assert_eq!(pair(""), None);
+    assert_eq!(pair("l"), Some([(0, 1), (2, 1)]));
+    assert_eq!(pair("%"), Some([(2, 1), (0, 1)]));
+    assert_eq!(pair("h"), Some([(2, 0), (0, 8)]));
+    assert_eq!(pair("gg0f]"), Some([(0, 5), (0, 3)]));
+    // While typing it is the one before the cursor too; and only one that has another.
+    assert_eq!(pair("a"), Some([(0, 5), (0, 3)]));
+    assert_eq!(pair("("), Some([(0, 6), (2, 1)]));
+    assert_eq!(pair("<Esc>ugg0i("), None);
+    assert_eq!(pair("<Esc>ul:"), None);
+    assert_eq!(pair("<Esc>:set nomatchparen<CR>"), None);
+    // One that doesn't show isn't looked for.
+    core.keys(":set matchparen<CR>gg0l");
+    core.resize(view, 1, 80);
+    assert_eq!(core.brackets(view), None);
+    assert_eq!(core.text(file).lines().count(), 3);
+}
+
+#[test]
+fn closing_brackets_come_as_one_types() {
+    let after = |text: &str, keys: &str| {
+        let (mut core, file) = with(text);
+        core.keys(keys);
+        core.text(file) + "\n"
+    };
+    for (text, keys, then) in [
+        ("\n", "if(a[1]<Esc>", "f(a[1])\n"),
+        ("\n", "if(a[1])x<Esc>", "f(a[1])x\n"),
+        ("\n", "i\"a\"b<Esc>", "\"a\"b\n"),
+        ("\n", "i`a<Esc>", "`a`\n"),
+        ("\n", "idon't<Esc>", "don't\n"),
+        ("word\n", "i(<Esc>", "()word\n"),
+        // Not after a backslash, where a string ends, or for the third of three.
+        ("\n", "i\\(<Esc>", "\\(\n"),
+        ("\"abc\n", "A\"<Esc>", "\"abc\"\n"),
+        ("\n", "i```sh<Esc>", "```sh\n"),
+        ("x)\n", "a)y<Esc>", "x)y\n"),
+        ("\n", "i(<BS>x<Esc>", "x\n"),
+        ("\n", "i([<BS><BS>x<Esc>", "x\n"),
+        ("(a)\n", "a<BS>x<Esc>", "xa)\n"),
+        // Enter between brackets.
+        ("  \n", ":set sw=2 et<CR>Af {<CR>x<CR>y<Esc>", "  f {\n    x\n    y\n  }\n"),
+        ("\n", ":set sw=4<CR>i{<CR><Esc>", "{\n\n}\n"),
+        ("\n", "i\"<CR>x<Esc>", "\"\nx\"\n"),
+        // `.` does the same, and it is one step to undo.
+        ("a\nb\n", "A(x)y<Esc>j.", "a(x)y\nb(x)y\n"),
+        ("a\nb\n", ":set sw=2 et<CR>A{<CR>x<Esc>jj.", "a{\n  x\n}\nb{\n  x\n}\n"),
+        ("a\nb\n", "A(<BS>x<Esc>j.", "ax\nbx\n"),
+        ("a\n", "A(x[<CR>y<Esc>u", "a\n"),
+        ("a\n", "A(x)y<Esc>u<C-r>", "a(x)y\n"),
+        // What goes to several places is only what is typed.
+        ("\n", "3i(x)<Esc>", "(x)(x)(x)\n"),
+        ("a\nb\n", "<C-v>jI(<Esc>", "(a\n(b\n"),
+        ("abc\n", "R(<Esc>", "(bc\n"),
+        ("\n", ":set noautopairs<CR>i(<Esc>", "(\n"),
+        // Each of several cursors has its own.
+        ("a\nb\n", "A<C-Down>(x)y<Esc>", "a(x)y\nb(x)y\n"),
+        // A macro does what the keys did.
+        ("a\nb\n", "qqA(x<Esc>jq@q", "a(x)\nb(x)\n"),
+        ("a\nb\n", "qqA(x)<Esc>jq@q", "a(x)\nb(x)\n"),
+    ] {
+        assert_eq!(after(text, keys), then, "{text:?} {keys}");
+    }
+    let (mut core, _) = with("\n");
+    core.keys("i{<CR>");
+    assert_eq!(at(&core), (1, 1));
+    core.keys("<Esc>");
+    // What is pasted is as it was.
+    let (mut core, file) = with("\n");
+    core.keys("i");
+    core.key(ed_proto::Key::Text("(".into()));
+    assert_eq!(core.text(file), "(");
+}
+
+#[test]
+fn what_goes_around_a_text() {
+    for (text, keys, then) in [
+        ("one two", "gsaiw)", "(one) two"),
+        ("one two", "gsaw(", "( one ) two"),
+        ("one two", "wgsaw\"x", "one \"wo\""),
+        ("one two", "vegsa]", "[one] two"),
+        ("  one\n  two\nx", "Vjgsa}", "  {one\n  two}\nx"),
+        ("ab\nab", "l<C-v>jgsa*", "a*b*\na*b*"),
+        ("f(a, b)", "f(gsa%[", "f[ (a, b) ]"),
+        ("f(a b)", "fbgsd)", "fa b"),
+        ("f( a b )", "fbgsd(", "fa b"),
+        ("f(a b)", "fbgsdf", "a b"),
+        ("(a (b))", "fb2gsd)", "a (b)"),
+        ("say \"a b\"", "fbgsr\"'", "say 'a b'"),
+        ("(a [b])", "fbgsrb}", "(a {b})"),
+        ("<i>a</i>", "fagsdt", "a"),
+        // `.` does each again, and each is a step to undo.
+        ("one two", "gsaiw)f.fw.", "(one) (two)"),
+        ("(a) (b)", "gsd)f(.", "a b"),
+        ("'a' 'b'", "gsr'\"$.", "\"a\" \"b\""),
+        ("one two", "gsaiw)wgsaiw]u", "(one) two"),
+        ("(a)", "gsd)u", "(a)"),
+        // Nothing to do.
+        ("one", "gsaiwx", "one"),
+        ("one", "gsd)", "one"),
+        ("one", "gsaiw<Esc>x", "ne"),
+        ("one two", "gsx", "one two"),
+        // At each of several cursors.
+        ("one\ntwo", "<C-Down>gsaiw)", "(one)\n(two)"),
+        ("one\ntwo", "qqgsaiw)jq@q", "(one)\n(two)"),
+    ] {
+        let (mut core, file) = with(text);
+        core.keys(keys);
+        assert_eq!(core.text(file), then, "{text:?} {keys}");
+        assert_eq!(core.mode(), Mode::Normal, "{keys}");
+    }
+    let (mut core, _) = with("one two");
+    core.keys("wgsaiw)");
+    assert_eq!(at(&core), (0, 5));
+    core.keys("gsr){");
+    assert_eq!(at(&core), (0, 6));
+    core.keys("gsd{");
+    assert_eq!(at(&core), (0, 4));
+}
+
+#[test]
+fn jumping_by_letters() {
+    let text = "foo bar\nfob baz\nfoo end\nx";
+    let (mut core, file) = with(text);
+    let view = core.active();
+    let letters = |core: &Core| core.leaping(view).map(|l| l.places.iter().map(|(r, c)| (r.start.line, r.start.byte, c.unwrap_or(' '))).collect::<Vec<_>>());
+    core.keys("s");
+    assert_eq!(letters(&core), Some(vec![]));
+    core.keys("ba");
+    // (After `b`, `a` could have been more of what is typed, and `d` was for the end of `fob`.)
+    assert_eq!(letters(&core), Some(vec![(0, 4, 's'), (1, 4, 'f')]));
+    core.keys("f");
+    assert_eq!((letters(&core), at(&core)), (None, (1, 4)));
+    core.keys("<C-o>");
+    assert_eq!(at(&core), (0, 0));
+    // Back, only as far as what is before; a letter stays with its place.
+    core.keys("GSf");
+    assert_eq!(letters(&core), Some(vec![(2, 0, 'a'), (1, 0, 's'), (0, 0, 'd')]));
+    core.keys("ob");
+    assert_eq!(letters(&core), Some(vec![(1, 0, 's')]));
+    core.keys("<BS><BS><BS>");
+    assert_eq!(letters(&core), Some(vec![]));
+    core.keys("fo<CR>");
+    assert_eq!(at(&core), (2, 0));
+    core.keys("sx<Esc>");
+    assert_eq!((letters(&core), at(&core)), (None, (2, 0)));
+    core.keys("sq");
+    assert_eq!((letters(&core), at(&core)), (None, (2, 0)));
+    assert!(said(&mut core).iter().any(|s| s.contains("There is no q after")));
+    // For an operator and a selection.
+    core.keys("ggdsend<CR>");
+    assert_eq!(core.text(file), "end\nx");
+    for (keys, then) in [
+        ("dsbas", "bar\nfob baz\nfoo end\nx"),
+        ("dsfo<CR>.", "foo end\nx"),
+        ("d2sfo<CR>", "foo end\nx"),
+        ("dsq", text),
+        ("dsf<Esc>x", "oo bar\nfob baz\nfoo end\nx"),
+        ("vsbar<CR>d", "ar\nfob baz\nfoo end\nx"),
+        ("$dSo<CR>", "for\nfob baz\nfoo end\nx"),
+        // A macro doesn't depend on the letters.
+        ("qqsfosxq0@q", "foo bar\nfob baz\noo end\nx"),
+        (":set nojumplabels<CR>sX<Esc>", "Xoo bar\nfob baz\nfoo end\nx"),
+        ("<C-Down>sba<CR>x", "foo bar\nfob az\nfoo end\nx"),
+    ] {
+        let (mut core, file) = with(text);
+        core.keys(keys);
+        assert_eq!(core.text(file), then, "{keys}");
+    }
+}
+
+#[test]
+fn where_new_splits_go() {
+    for (keys, there) in [("<C-w>v", (false, false)), (":sp<CR>", (false, false)), (":set spr<CR><C-w>v", (true, false)), (":set spr<CR>:vs<CR>", (true, false)), (":set sb<CR><C-w>s", (false, true)), (":set sb<CR>:sp<CR>", (false, true))] {
+        let (mut core, _) = with("a\n");
+        let old = core.active();
+        core.keys(keys);
+        let areas = core.areas();
+        let of = |v| areas.iter().find(|(id, _)| *id == v).unwrap().1;
+        let (new, old) = (of(core.active()), of(old));
+        assert_eq!((new.x > old.x, new.y > old.y), there, "{keys}");
+    }
+}
+
 #[test]
 fn rows_of_a_long_line() {
     let (mut core, _) = with("abcdefghijklmnopqrstuvwxy\nsecond\n");
@@ -577,6 +828,21 @@ fn the_systems_clipboard() {
     core.keys("gg\"+P");
     assert_eq!(core.text(file), "a\nbone two\nthree\none two");
     assert_eq!(core.register('0'), Some(("one".into(), false)));
+    // It can be what is used without a name.
+    core.keys(":set clipboard=unnamed<CR>ggyy");
+    assert_eq!(system.0.lock().unwrap().as_deref(), Some("a\n"));
+    *system.0.lock().unwrap() = Some("theirs".into());
+    core.keys("P");
+    assert!(core.text(file).starts_with("theirsa\n"));
+    core.keys("dd");
+    assert_eq!((system.0.lock().unwrap().as_deref(), core.register('0')), (Some("theirsa\n"), Some(("a\n".into(), true))));
+    core.keys("p");
+    assert!(core.text(file).contains("\ntheirsa\n"));
+    // Several cursors have each their own.
+    let mut core = Core::with(Options::default(), Box::new(system.clone()), Box::new(Cells));
+    let file = core.open("/a", "a 1\nb 2\n", None, None);
+    core.keys(":set cb=unnamed<CR><C-Down>yiw$p");
+    assert_eq!((core.text(file).as_str(), system.0.lock().unwrap().as_deref()), ("a 1a\nb 2b", Some("a\nb")));
 }
 
 #[test]

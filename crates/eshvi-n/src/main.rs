@@ -4,16 +4,13 @@
 // (Shared with eshvi. Here, so they are `crate::fonts` and so on in the modules below.)
 use ui::{
     agent_edits, agent_status, bookmarks, changes, changes_popup, cmdline, decorations, diff_view, explorer_view, file_clipboard, file_dialog, folders, fonts, git, icons, input, links, login_path, messages, picker, popup, popupmenu,
-    problems, quit_confirm, renderer, scm_view, scrollbar, side_bar, state_file, style, terminal_view, tree_view, tty,
+    problems, quit_confirm, renderer, scm_view, scrollbar, side_bar, style, terminal_view, tree_view, tty,
 };
 
 mod app;
 mod config;
 mod debug;
 mod focus;
-mod host;
-mod join;
-mod last_windows;
 mod launch_args;
 mod lsp_popups;
 mod menu;
@@ -23,6 +20,8 @@ mod open_windows;
 #[cfg(test)]
 mod style_check;
 mod syntect_colors;
+
+use host::{join, last_windows, Request as _};
 
 fn usage() -> ! {
     eprintln!("usage: eshvi-n [--nvim PATH] [--font-size N] [--geometry WxH] [--new-instance] [--] [folder | nvim args...]");
@@ -87,7 +86,7 @@ fn main() -> anyhow::Result<()> {
 
     let door = join::Door::default();
     // (Kept while Eshvi-n runs.)
-    let _listener = match (join::run_dir(), join::identity()) {
+    let _listener = match (run_dir(), identity()) {
         (Some(dir), Some(name)) if !own => {
             let message = join_message(&first, from_finder);
             if from_finder {
@@ -110,24 +109,35 @@ fn main() -> anyhow::Result<()> {
     }
     // The windows of the last time, for a start that says nothing of which.
     let again = from_finder && !named;
-    host::run(first, door, if own { None } else { last_windows() }, again)
+    host::run(open_windows::App, first, door, if own { None } else { last_windows() }, again)
 }
 
 /// Where the open windows are noted (`[session] auto`).
 fn last_windows() -> Option<last_windows::LastWindows> {
-    config::load().0.session.auto.then(last_windows::LastWindows::load)?
+    let file = bookmarks::path()?.with_file_name("windows.json");
+    config::load().0.session.auto.then(|| last_windows::LastWindows::load_from(file))
+}
+
+/// The folder for the locks and sockets of `join`.
+fn run_dir() -> Option<std::path::PathBuf> {
+    Some(bookmarks::path()?.parent()?.join("run"))
+}
+
+/// Which Eshvi-n this is, also by the config and cache that it uses.
+fn identity() -> Option<String> {
+    join::identity((config::path(), std::env::var_os("XDG_CACHE_HOME")))
 }
 
 /// `eshvi-n --app`, which an `eshvi-n` in a terminal started (with its environment) and now asks for
 /// its window.
 fn app_for_terminals() -> anyhow::Result<()> {
     let door = join::Door::default();
-    let (Some(dir), Some(name)) = (join::run_dir(), join::identity()) else { return Ok(()) };
+    let (Some(dir), Some(name)) = (run_dir(), identity()) else { return Ok(()) };
     let Some(_listener) = join::serve(&dir, &name, &door) else { return Ok(()) };
     // (Not the folder it was started in: that may be removed, or on a disk to be ejected.)
     let home = std::env::var_os("HOME").map_or_else(|| "/".into(), std::path::PathBuf::from);
     let _ = std::env::set_current_dir(&home);
-    host::run(plain_request(home), door, last_windows(), false)
+    host::run(open_windows::App, plain_request(home), door, last_windows(), false)
 }
 
 /// A window on `folder`, with nothing said about it.
@@ -147,7 +157,7 @@ fn plain_request(folder: std::path::PathBuf) -> open_windows::Request {
 }
 
 /// What to ask of an Eshvi-n that runs already.
-fn join_message(first: &open_windows::Request, from_finder: bool) -> join::Message {
+fn join_message(first: &open_windows::Request, from_finder: bool) -> join::Message<open_windows::Request> {
     let named = first.with_args || !first.nvim_args.is_empty();
     // (From a terminal the folder it is in is meant, also the home folder.)
     let mut request = if first.with_args { first.clone() } else { first.clone().on_folder(first.folder.clone()) };

@@ -247,7 +247,7 @@ impl Window {
             if path.is_file() {
                 self.send(Command::Open { path, at: None, beside: None });
             } else {
-                self.editor.push_message("wmsg", "A folder opens with File › Open Folder…");
+                self.open_folder(ctx, path);
             }
         }
         self.go_to_text();

@@ -26,6 +26,8 @@ pub struct Config {
     pub cursor_blink: bool,
     pub smooth_scroll: bool,
     pub scrollbar: scrollbar::Mode,
+    /// A line on top of the active split, where there are several.
+    pub split_bar: bool,
     pub session: Session,
     pub explorer: Explorer,
     pub outline: Outline,
@@ -46,6 +48,7 @@ impl Default for Config {
             cursor_blink: true,
             smooth_scroll: true,
             scrollbar: scrollbar::Mode::Auto,
+            split_bar: false,
             session: Session::default(),
             explorer: Explorer::default(),
             outline: Outline::default(),
@@ -222,6 +225,7 @@ pub const NEW: &str = r##"# Eshvi's looks. What is commented out is what there i
 # cursor_blink = true
 # smooth_scroll = true
 # scrollbar = "auto"            # or "always", "never"
+# split_bar = false             # a line on top of the split you are in
 
 [session]
 # auto = true                   # a folder opens as you left it: files, splits, panels
@@ -273,6 +277,27 @@ pub const NEW: &str = r##"# Eshvi's looks. What is commented out is what there i
 # codex = ["codex"]
 "##;
 
+/// Make `theme` the one in the file at `path`, and leave the rest of that as it is.
+pub fn keep_theme(path: &Path, theme: &str) -> std::io::Result<()> {
+    let old = std::fs::read_to_string(path)?;
+    std::fs::write(path, with_theme(&old, theme))
+}
+
+fn with_theme(old: &str, theme: &str) -> String {
+    let new = format!("theme = {}", toml::Value::from(theme));
+    let is = |line: &str| line.trim_start().strip_prefix("theme").is_some_and(|rest| rest.trim_start().starts_with('='));
+    // (A table's own could have the same name.)
+    let top = || old.split_inclusive('\n').take_while(|l| !l.trim_start().starts_with('['));
+    let at = top().position(is).or_else(|| top().position(|l| l.trim_start().strip_prefix('#').is_some_and(is)));
+    let Some(at) = at else { return format!("{new}\n{old}") };
+    let mut lines: Vec<&str> = old.split_inclusive('\n').collect();
+    let line = lines[at];
+    let comment = line.trim_end().split_once("  #").filter(|_| is(line)).map_or(String::new(), |(_, c)| format!("  #{c}"));
+    let line = format!("{new}{comment}{}", if line.ends_with('\n') { "\n" } else { "" });
+    lines[at] = &line;
+    lines.concat()
+}
+
 /// The plugins that come with Eshvi: the files' names, and what is in them.
 pub const PLUGINS: &[(&str, &str)] = &[
     ("align.lua", include_str!("../plugins/align.lua")),
@@ -287,8 +312,10 @@ pub const NEW_INIT: &str = r##"-- How Eshvi edits. (Its looks are in config.toml
 -- set.number = false
 -- set.relativenumber = true
 -- set.inlayhints = false       -- what language servers say between the words
+-- set.keyhints = false         -- what can be typed next, shown after a pause
 
 -- keymap("n", "<Space>ff", ":PickFiles")
+-- keymap("n", "<Space>d", "yyp", { desc = "Double the line" })   -- what the key hints say
 
 -- Plugins are Lua files in the folder plugins beside this one. Three come with Eshvi: sort,
 -- for :SortLines; comment, for gc and a motion; align, for :Align and for gA and a motion.
@@ -359,6 +386,7 @@ end
 -- A design in SystemVerilog needs none of that: it is read if the project has a folder .slang,
 -- whose server.json names the list of its files as "build". :Hierarchy shows it, and
 -- :TraceDrivers and :TraceLoads follow the signal at the cursor.
+-- keymap("n", "<Space>v", "", { desc = "Design" })    -- a name for the keys that begin so
 -- keymap("n", "<Space>vh", ":Hierarchy")
 -- keymap("n", "<Space>vd", ":TraceDrivers")
 -- keymap("n", "<Space>vl", ":TraceLoads")
@@ -423,8 +451,15 @@ mod tests {
         // Also with the lines in use.
         let used: Vec<&str> = NEW_INIT.lines().map(|l| l.strip_prefix("-- ").filter(|l| l.contains(['(', '{', '=']) || l.starts_with([' ', '}'])).unwrap_or(l)).filter(|l| !l.starts_with(|c: char| c.is_uppercase())).collect();
         let (init, error) = ed_lua::init(nowhere, &used.join("\n"), |_| false);
-        assert_eq!((error, init.set.len(), init.keymaps.len(), init.languages.len()), (None, 4, 5, 2));
+        assert_eq!((error, init.set.len(), init.keymaps.len(), init.languages.len()), (None, 5, 7, 2));
         assert_eq!(init.disabled, ["align"]);
+    }
+
+    #[test]
+    fn a_theme_is_kept() {
+        assert_eq!(with_theme(NEW, "day"), NEW.replace("# theme = \"night\"", "theme = \"day\""));
+        assert_eq!(with_theme("font = 1\n  theme='x'  # mine\n[a]\ntheme = 1", "day"), "font = 1\ntheme = \"day\"  # mine\n[a]\ntheme = 1");
+        assert_eq!(with_theme("[a]\ntheme = 1\n", "day"), "theme = \"day\"\n[a]\ntheme = 1\n");
     }
 
     #[test]

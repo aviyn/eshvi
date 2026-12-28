@@ -75,7 +75,7 @@ pub struct Theme {
 const TERMINAL: [&str; 8] = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"];
 
 /// The names in `[ui]` whose color alone is the one behind the text.
-const BEHIND: [&str; 5] = ["selection", "search", "popup.selection", "background", "gutter"];
+const BEHIND: [&str; 7] = ["selection", "search", "popup.selection", "background", "gutter", "cursor_line", "bracket"];
 
 /// The names in `[ui]` whose color alone is that of a wavy line under the text, and those whose
 /// color it is in a theme that doesn't have them.
@@ -150,6 +150,17 @@ fn find(styles: &HashMap<String, Style>, name: &str) -> Option<Style> {
     }
 }
 
+/// The themes there are: Eshvi's own, and the files in `folder`.
+pub fn names(folder: &Path) -> Vec<String> {
+    let files = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path());
+    let mut names: Vec<String> = files.filter(|p| p.extension().is_some_and(|e| e == "toml")).filter_map(|p| Some(p.file_stem()?.to_str()?.to_owned())).collect();
+    names.sort();
+    let mut all: Vec<String> = OWN.iter().map(|(name, _)| (*name).to_owned()).collect();
+    names.retain(|n| !all.contains(n));
+    all.extend(names);
+    all
+}
+
 impl Theme {
     pub fn parse(text: &str) -> Result<Theme, String> {
         let file: File = toml::from_str(text).map_err(|e| e.to_string().trim_end().to_owned())?;
@@ -208,6 +219,26 @@ impl Theme {
             };
             part(16) | part(8) | part(0)
         })
+    }
+
+    /// What is behind the line that the cursor is in: like the gutter's, if the theme has none.
+    pub fn cursor_line(&self) -> u32 {
+        self.ui("cursor_line").bg.unwrap_or_else(|| self.gutter())
+    }
+
+    /// The bracket at the cursor and the one that goes with it.
+    pub fn bracket(&self) -> Style {
+        find(&self.ui, "bracket.match").unwrap_or(Style { bg: self.ui("search.match").bg, bold: true, ..Style::default() })
+    }
+
+    /// The letter to type to jump to a place.
+    pub fn jump(&self) -> Style {
+        find(&self.ui, "jump").unwrap_or(Style { bold: true, ..self.ui("search.current") })
+    }
+
+    /// The rest of the text while one is typed.
+    pub fn faint(&self) -> Style {
+        Style { fg: self.ui("line_number").fg, ..Style::default() }
     }
 
     /// The dots after a line that others are hidden under.

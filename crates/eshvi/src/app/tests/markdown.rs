@@ -151,7 +151,7 @@ fn a_long_page_scrolls_by_itself_and_with_the_cursor() {
 #[test]
 fn pages_come_back_with_the_folder() {
     let home = home();
-    let folder = Opening { folder: Some(home.0.join("work")), files: Vec::new() };
+    let folder = Opening { folder: Some(home.0.join("work")), ..Opening::default() };
     let mut w = home.start(folder.clone());
     w.typed(":e a.md");
     w.key(Key::Enter, Modifiers::NONE);

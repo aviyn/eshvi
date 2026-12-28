@@ -10,6 +10,7 @@ use ui::focus::Focus;
 use ui::side_bar::SideView;
 use ui::tree_view::{self, How};
 
+use super::pickers::Chosen;
 use super::Window;
 use crate::design::{self, Do, Place};
 
@@ -129,11 +130,8 @@ impl Window {
                 self.pick(ctx, ed_proto::Picker { title, items, live: false, selected: 0, unsaved: Vec::new() });
             }
             Do::Choose { title, items, live } => {
-                self.pickers += 1;
-                self.design_picker = Some(self.pickers);
                 self.offered.clear();
                 let open = PickerOpen {
-                    id: self.pickers,
                     title,
                     source: "items".into(),
                     items: rows(items),
@@ -141,10 +139,10 @@ impl Window {
                     hint: live.unwrap_or_default().into(),
                     ..PickerOpen::default()
                 };
-                self.picker.open_gated(ctx, open, &|_| true);
+                self.open_picker(ctx, open, Some(Chosen::Design), None);
             }
             Do::Found { gen, items } => {
-                if let Some(id) = self.design_picker {
+                if let Some(id) = self.picker.id().filter(|_| matches!(self.pickers.chosen, Some(Chosen::Design))) {
                     self.picker.set_items(id, gen, rows(items));
                 }
             }

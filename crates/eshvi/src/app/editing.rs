@@ -90,7 +90,7 @@ impl Window {
         let Some(frame) = &self.frame else { return };
         let m = self.renderer.metrics();
         let cell = Vec2::new(m.width, m.height);
-        let header = (self.strip_height() * 0.85).round();
+        let header = (self.strip_height() * 0.7).round();
         self.splits = splits::place(frame, self.room, header, cell);
         self.fill(cell);
 
@@ -139,10 +139,10 @@ impl Window {
                 self.paint_header(&painter, &placed, over.as_ref());
                 continue;
             }
-            let clip = painter.with_clip_rect(placed.text.intersect(painter.clip_rect()));
+            let clip = painter.with_clip_rect(placed.text.with_max_x(placed.edge).intersect(painter.clip_rect()));
             let shade = self.shown.get(&placed.view).map_or(0, |s| text::shade(s.shown.gutter));
             let width = (shade as f32 * self.renderer.metrics().width).round();
-            let style = LayerStyle { edge: Some((width, ui::renderer::rgb(self.theme.gutter()))), ..LayerStyle::default() };
+            let style = LayerStyle { edge: Some((width, rgb(self.theme.gutter()))), full: Some((placed.edge, rgb(self.theme.cursor_line()))), ..LayerStyle::default() };
             self.renderer.paint_grid(&clip, &self.editor, grid_of(placed.view), placed.text.min, style);
             let cursor = self.shown.get(&placed.view).is_some_and(|s| s.shown.cursor.is_some());
             if active == Some(placed.view) && cursor && self.editor.cmdline.is_empty() && (blink_on || !typing_here) {
@@ -523,57 +523,86 @@ impl Window {
         let active = frame.active == placed.view;
         let chrome = Chrome::from_editor(&self.editor);
         let rect = placed.header;
-        let fill = if active { chrome.shade(chrome.panel, style::SUBTLE) } else { chrome.panel };
-        // (Up to the line in the middle of the column between two splits.)
-        let half = (self.renderer.metrics().width / 2.0).ceil();
-        let wide = rect.expand2(Vec2::new(half, 0.0)).intersect(self.room);
+        // (One split's name is on its tab, and nothing has to say which is the active one.)
+        let alone = frame.views.len() == 1;
+        let fill = rgb(self.theme.background);
+        let wide = rect.with_max_x(placed.edge);
         painter.rect_filled(wide, 0.0, fill);
+        // The active one of several stands out, in the accent's color while the keys go there.
+        let typing_here = self.focused && self.focus == Focus::Editor;
+        let (color, around) = match active {
+            true if typing_here => (chrome.accent, chrome.fg),
+            true => (chrome.fg, chrome.text(false)),
+            false => (chrome.faint(), chrome.faint()),
+        };
+        if active && !alone && self.config.split_bar {
+            let bar = if typing_here { chrome.accent } else { chrome.dim(chrome.accent) };
+            painter.rect_filled(wide.with_max_y(wide.min.y + 2.0), 0.0, bar);
+        }
         let painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
-        let font = self.panel_font(false);
-        let color = chrome.text(active);
+        let mut font = self.panel_font(false);
+        font.size *= style::SMALL;
         let (mut dirs, mut name) = self.header_parts(&tab);
         if beside {
             (dirs, name) = (Vec::new(), format!("Preview {name}"));
         }
-        let icon = style::file_icon_size(&font);
         let button = split_button(placed);
         let eye = self.has_eye(placed.view).then(|| eye_button(placed));
         let end = eye.unwrap_or(button).min.x - style::GAP;
         let from = rect.min.x + style::TAB_PAD;
-        let icon_rect = Rect::from_center_size(Pos2::new(from + icon / 2.0, rect.center().y), Vec2::splat(icon));
-        self.paint_icon(&painter, IconTheme::get().file_icon(name.strip_prefix("Preview ").unwrap_or(&name)), icon_rect);
-        let mut x = icon_rect.max.x + style::GAP;
-        // (A dot after the name while it isn't saved.)
-        let dot = if tab.modified { style::GAP + 2.0 * DOT } else { 0.0 };
-        let room = (end - x - dot).max(font.size);
-        let name = cut_title(&painter, &name, &font, color, room);
-        // As many of the folders as there is room for, the nearest ones.
-        let before = (0..=dirs.len()).find_map(|skip| {
-            let mut shown: Vec<&str> = dirs[skip..].iter().map(String::as_str).collect();
-            if skip > 0 {
-                shown.insert(0, "…");
+        if alone {
+            // As much of the end of it as there is room for.
+            let parts: Vec<String> = dirs.into_iter().chain(within).collect();
+            let shown = (0..parts.len()).find_map(|skip| {
+                let text = (if skip > 0 { "… › " } else { "" }).to_owned() + &parts[skip..].join(" › ");
+                let galley = painter.layout_no_wrap(text, font.clone(), chrome.faint());
+                (galley.size().x <= end - from).then_some(galley)
+            });
+            if let Some(galley) = shown {
+                painter.galley(Pos2::new(from, rect.center().y - galley.size().y / 2.0), galley, color);
             }
-            let text: String = shown.iter().map(|d| format!("{d} › ")).collect();
-            let galley = painter.layout_no_wrap(text, font.clone(), chrome.faint());
-            (galley.size().x + name.size().x <= room).then_some(galley)
-        });
-        for galley in before.into_iter().chain([name]) {
-            let size = galley.size();
-            painter.galley(Pos2::new(x, rect.center().y - size.y / 2.0), galley, color);
-            x += size.x;
-        }
-        if tab.modified {
-            painter.circle_filled(Pos2::new(x + style::GAP + DOT, rect.center().y), DOT, color);
-        }
-        // What the cursor is in, as much of it as there is still room for, the innermost first.
-        let room = end - x - dot;
-        let code = (0..within.len()).find_map(|skip| {
-            let text: String = (if skip > 0 { " › …" } else { "" }).chars().chain(within[skip..].iter().flat_map(|w| " › ".chars().chain(w.chars()))).collect();
-            let galley = painter.layout_no_wrap(text, font.clone(), chrome.faint());
-            (galley.size().x <= room).then_some(galley)
-        });
-        if let Some(code) = code {
-            painter.galley(Pos2::new(x + dot, rect.center().y - code.size().y / 2.0), code, color);
+        } else {
+            let icon = style::file_icon_size(&font);
+            let icon_rect = Rect::from_center_size(Pos2::new(from + icon / 2.0, rect.center().y), Vec2::splat(icon));
+            let file = IconTheme::get().file_icon(name.strip_prefix("Preview ").unwrap_or(&name));
+            if active {
+                self.paint_icon(&painter, file, icon_rect);
+            } else {
+                self.paint_icon_mono(&painter, file, icon_rect, color);
+            }
+            let mut x = icon_rect.max.x + style::GAP;
+            // (A dot after the name while it isn't saved.)
+            let dot = if tab.modified { style::GAP + 2.0 * DOT } else { 0.0 };
+            let room = (end - x - dot).max(font.size);
+            let name = cut_title(&painter, &name, &font, color, room);
+            // As many of the folders as there is room for, the nearest ones.
+            let before = (0..=dirs.len()).find_map(|skip| {
+                let mut shown: Vec<&str> = dirs[skip..].iter().map(String::as_str).collect();
+                if skip > 0 {
+                    shown.insert(0, "…");
+                }
+                let text: String = shown.iter().map(|d| format!("{d} › ")).collect();
+                let galley = painter.layout_no_wrap(text, font.clone(), around);
+                (galley.size().x + name.size().x <= room).then_some(galley)
+            });
+            for galley in before.into_iter().chain([name]) {
+                let size = galley.size();
+                painter.galley(Pos2::new(x, rect.center().y - size.y / 2.0), galley, color);
+                x += size.x;
+            }
+            if tab.modified {
+                painter.circle_filled(Pos2::new(x + style::GAP + DOT, rect.center().y), DOT, color);
+            }
+            // What the cursor is in, as much of it as there is still room for, the innermost first.
+            let room = end - x - dot;
+            let code = (0..within.len()).find_map(|skip| {
+                let text: String = (if skip > 0 { " › …" } else { "" }).chars().chain(within[skip..].iter().flat_map(|w| " › ".chars().chain(w.chars()))).collect();
+                let galley = painter.layout_no_wrap(text, font.clone(), around);
+                (galley.size().x <= room).then_some(galley)
+            });
+            if let Some(code) = code {
+                painter.galley(Pos2::new(x + dot, rect.center().y - code.size().y / 2.0), code, color);
+            }
         }
         if let Some(eye) = eye {
             let on = matches!(over, Some(Over::Eye(p)) if p.view == placed.view);
@@ -602,6 +631,14 @@ impl Window {
         let px = (rect.width() * painter.ctx().pixels_per_point()).round() as u32;
         if let Some(tex) = self.icons.get(painter.ctx(), icon, px) {
             painter.image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), egui::Color32::WHITE);
+        }
+    }
+
+    /// The same without its colors, in `tint`.
+    fn paint_icon_mono(&mut self, painter: &egui::Painter, icon: &str, rect: Rect, tint: egui::Color32) {
+        let px = (rect.width() * painter.ctx().pixels_per_point()).round() as u32;
+        if let Some(tex) = self.icons.mono(painter.ctx(), icon, px) {
+            painter.image(tex.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), tint);
         }
     }
 

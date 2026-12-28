@@ -35,4 +35,4 @@ operator("gc", function(ed, range)
     end
   end
   ed.set_lines(range.first, range.last, lines)
-end)
+end, { desc = "Comment, or no longer" })

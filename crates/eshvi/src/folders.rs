@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, Debug, Hash)]
 pub struct Folders {
     home: PathBuf,
     config: PathBuf,
@@ -75,6 +76,11 @@ impl Folders {
         self.state.join("recovery")
     }
 
+    /// Which files were open last, and where in each.
+    pub fn files(&self) -> PathBuf {
+        self.state.join("files.json")
+    }
+
     /// What language servers say of themselves: a file each.
     pub fn logs(&self) -> PathBuf {
         self.state.join("lsp")
@@ -83,6 +89,16 @@ impl Folders {
     /// What was open in each folder: a file each.
     pub fn sessions(&self) -> PathBuf {
         self.state.join("sessions")
+    }
+
+    /// Which windows were open last, and where.
+    pub fn windows(&self) -> PathBuf {
+        self.state.join("windows.json")
+    }
+
+    /// Where the app that runs hears of later starts.
+    pub fn run(&self) -> PathBuf {
+        self.state.join("run")
     }
 
     pub fn bookmarks(&self) -> PathBuf {

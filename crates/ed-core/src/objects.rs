@@ -29,40 +29,54 @@ pub fn brackets(name: char) -> Option<(char, char)> {
     })
 }
 
+/// The bracket that `from` is in, looking back from there.
+fn opening(text: &Text, from: usize, open: char, close: char) -> Option<usize> {
+    let (mut depth, mut at) = (0, from);
+    for c in text.chars_before(from) {
+        at -= c.len_utf8();
+        if c == close {
+            depth += 1;
+        } else if c == open {
+            if depth == 0 {
+                return Some(at);
+            }
+            depth -= 1;
+        }
+    }
+    None
+}
+
+/// Where what opens at `opens` is closed.
+fn closing(text: &Text, opens: usize, open: char, close: char) -> Option<usize> {
+    let (mut depth, mut at) = (0, opens);
+    for c in text.chars_from(opens) {
+        if c == open {
+            depth += 1;
+        } else if c == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(at);
+            }
+        }
+        at += c.len_utf8();
+    }
+    None
+}
+
+/// The brackets around `at`, which can be on one of them; or those `count` out.
+pub fn around(text: &Text, at: usize, open: char, close: char, count: usize) -> Option<(usize, usize)> {
+    let mut opens = if text.chars_from(at).next() == Some(open) { at } else { opening(text, at, open, close)? };
+    for _ in 1..count {
+        opens = opening(text, opens, open, close)?;
+    }
+    Some((opens, closing(text, opens, open, close)?))
+}
+
 /// What is inside the brackets around `at` (or `count` brackets out), or in the next ones.
 /// What is selected already grows to the brackets around it.
 pub fn in_brackets(text: &Text, at: usize, selected: Option<Range<usize>>, open: char, close: char, count: usize) -> Option<Range<usize>> {
-    // The bracket that `from` is in, looking back from there.
-    let around = |from: usize| {
-        let (mut depth, mut at) = (0, from);
-        for c in text.chars_before(from) {
-            at -= c.len_utf8();
-            if c == close {
-                depth += 1;
-            } else if c == open {
-                if depth == 0 {
-                    return Some(at);
-                }
-                depth -= 1;
-            }
-        }
-        None
-    };
-    let closes = |opens: usize| {
-        let (mut depth, mut at) = (0, opens);
-        for c in text.chars_from(opens) {
-            if c == open {
-                depth += 1;
-            } else if c == close {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(at);
-                }
-            }
-            at += c.len_utf8();
-        }
-        None
-    };
+    let around = |from| opening(text, from, open, close);
+    let closes = |opens| closing(text, opens, open, close);
     let start = selected.as_ref().map_or(at, |s| s.start);
     let mut opens = match text.chars_from(start).next() {
         Some(c) if c == open => start,

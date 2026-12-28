@@ -12,6 +12,7 @@ use ui::lsp_popups::{LspPopups, PopupCtx};
 use ui::popupmenu::{Action, PopupMenuView};
 use ui::renderer::GridRenderer;
 
+use super::pickers::Chosen;
 use super::Window;
 use crate::text;
 
@@ -146,12 +147,10 @@ impl Window {
     // Lists to choose a place from.
 
     pub(super) fn pick(&mut self, ctx: &egui::Context, picker: ed_proto::Picker) {
-        self.pickers += 1;
         let ed_proto::Picker { title, items, live, selected, unsaved } = picker;
         self.help.unsaved = unsaved;
         self.offered = items.iter().map(|i| i.path.clone()).collect();
         let open = PickerOpen {
-            id: self.pickers,
             title,
             source: "items".into(),
             items: items.into_iter().map(|i| self.row(i, live)).collect(),
@@ -163,24 +162,21 @@ impl Window {
             hint: "Type to search symbols".into(),
             ..PickerOpen::default()
         };
-        self.picker.open_gated(ctx, open, &|_| true);
+        self.open_picker(ctx, open, None, None);
     }
 
     /// Choose something to be done, in the order that it is offered.
     pub(super) fn offer(&mut self, ctx: &egui::Context, id: u64, all: Vec<ed_proto::Offer>) {
-        self.pickers += 1;
-        self.action_picker = Some((self.pickers, id));
         self.help.unsaved.clear();
         self.offered.clear();
         let open = PickerOpen {
-            id: self.pickers,
             title: "Code actions".into(),
             source: "items".into(),
             items: all.into_iter().map(|o| PickerItem { text: o.title, hint: o.kind.into(), ..PickerItem::default() }).collect(),
             cwd: self.folder.as_deref().unwrap_or(self.folders.home()).to_string_lossy().into_owned(),
             ..PickerOpen::default()
         };
-        self.picker.open_gated(ctx, open, &|_| true);
+        self.open_picker(ctx, open, Some(Chosen::Actions(id)), None);
     }
 
     /// A row of the picker. `anywhere`: a name can be in any file, so that is said.
@@ -218,7 +214,7 @@ impl Window {
     }
 
     /// A file as the lists show it.
-    fn name_of(&self, path: &Path) -> String {
+    pub(super) fn name_of(&self, path: &Path) -> String {
         let inside = self.folder.as_deref().and_then(|f| ui::folders::shown(path, f, &self.explorer.folders()));
         inside.unwrap_or_else(|| self.folders.show(path))
     }

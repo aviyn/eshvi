@@ -7,11 +7,13 @@ use ed_proto::{Key, Pos};
 use vimlet::{Action, Binding, BindingContext, Command, Input, InputOrigin, Lifecycle, Mode, Shape, Step, TargetRequest};
 
 use crate::file::Selected;
+use crate::leap::Leap;
 use crate::marks::Place;
 use crate::ops::{self, Target};
 use crate::record::{Recorder, State};
 use crate::scripts::{Bound, Call, Kind};
 use crate::registers::Name;
+use crate::surround::{Surround, SURROUND};
 use ed_proto::Side;
 use crate::{objects, Ask, Core, GlobalMark, OnChange, Out};
 
@@ -33,7 +35,7 @@ impl Did {
 
 /// The first key of a command that is the core's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Prefix {
+pub(crate) enum Prefix {
     Register,
     Mark,
     Record,
@@ -44,15 +46,17 @@ enum Prefix {
     Window(Option<usize>),
     /// `[` (back) or `]`.
     Bracket { back: bool },
+    /// `gs`
+    Surround(Surround),
 }
 
 const COUNT: usize = 100_000;
 
 #[derive(Default)]
 pub struct Typing {
-    prefix: Option<Prefix>,
+    pub(crate) prefix: Option<Prefix>,
     /// `Ctrl-r` was typed in insert mode or after `:`, and the register's name is next.
-    inserting_register: bool,
+    pub inserting_register: bool,
     /// The text to insert is this register's: each cursor has its own.
     pub from_register: Option<char>,
     count: Option<usize>,
@@ -67,7 +71,7 @@ pub struct Typing {
     /// Whether an operator waits for its motion.
     pub operating: bool,
     /// Where the cursor was before a command that jumps.
-    jump: Option<Place>,
+    pub jump: Option<Place>,
     /// An operation of vimlet's that waits for the pattern being typed.
     pub waiting: Option<vimlet::HostOperation>,
     /// Whether the last operation of vimlet's couldn't be done.
@@ -122,12 +126,18 @@ pub struct Typing {
     /// The last line that was typed to its end: its sign, and the text.
     entered: Option<(char, String)>,
     /// Something was done that a recording can only have as the very keys.
-    exact: bool,
+    pub exact: bool,
 
     /// Keys that could become a plugin's.
-    begun: Vec<Key>,
+    pub begun: Vec<Key>,
     /// Text for an insertion is being typed: none of it is a plugin's keys.
     pub literal: bool,
+    /// A jump by letters is being typed.
+    pub leap: Option<Leap>,
+    /// What `gsa` is about to go around.
+    pub around: Vec<std::ops::Range<usize>>,
+    /// What the key that is typed is for the recording, if that isn't the key itself.
+    record_as: Option<Key>,
     /// The plugin's operator that waits for its motion, and its last key.
     operator_of: Option<(u64, Key)>,
     /// The one of the last change, for `.`.
@@ -162,6 +172,11 @@ pub struct Typing {
     pub block: bool,
     /// Whether what is typed goes to several lines.
     pub in_block: bool,
+    /// What is typed is put there several times, as after `3i`.
+    pub repeats: bool,
+    /// The closing brackets and quotes that came by themselves in this insertion, and that
+    /// weren't typed since.
+    pub unclosed: Vec<char>,
     /// For `3o`: the count, and the indentation each line gets.
     pub opened: Option<(usize, String)>,
     /// For `o` on a line that others are hidden under: the place whose indentation counts.
@@ -211,8 +226,48 @@ impl Typing {
         swap(&mut self.normals, &mut other.normals);
         swap(&mut self.entered, &mut other.entered);
         swap(&mut self.exact, &mut other.exact);
+        swap(&mut self.record_as, &mut other.record_as);
         swap(&mut self.begun, &mut other.begun);
         swap(&mut self.literal, &mut other.literal);
+    }
+
+    pub fn count(&self) -> Option<usize> {
+        self.count
+    }
+
+    /// The count typed after an operator, or 1.
+    pub fn motion_count(&self) -> usize {
+        if self.operator.is_some() { self.motion_count.max(1) } else { 1 }
+    }
+
+    /// Whether no command of the core's own is being typed.
+    pub fn at_rest(&self) -> bool {
+        self.prefix.is_none()
+    }
+
+    /// The text was changed by something else than what is typed.
+    pub fn edited(&mut self, edit: &ed_proto::Edit) {
+        for range in &mut self.around {
+            crate::cursors::shift(&mut range.start, edit);
+            crate::cursors::shift(&mut range.end, edit);
+        }
+    }
+
+    pub fn await_surround(&mut self, next: Surround) {
+        self.prefix = Some(Prefix::Surround(next));
+    }
+
+    /// How many keys of the command being typed are recorded.
+    pub fn recorded_keys(&self) -> Option<usize> {
+        self.recording.as_ref().map(Recorder::typed)
+    }
+
+    /// Record `keys` for those from number `from` on, and `last` for the one that is typed now.
+    pub fn record_instead(&mut self, from: usize, keys: Vec<Key>, last: Key) {
+        if let Some(recorder) = &mut self.recording {
+            recorder.replace(from, keys);
+            self.record_as = Some(last);
+        }
     }
 
     pub fn after_g(&self) -> bool {
@@ -239,7 +294,7 @@ impl Typing {
     }
 
     pub fn is_pending(&self) -> bool {
-        !self.begun.is_empty() || self.prefix.is_some() || self.count.is_some() || self.first_count.is_some() || self.register.is_some() || self.inserting_register
+        !self.begun.is_empty() || self.prefix.is_some() || self.count.is_some() || self.first_count.is_some() || self.register.is_some() || self.inserting_register || self.leap.is_some()
     }
 
     /// An operator that waits for a motion, and how many times that is to be done.
@@ -247,7 +302,7 @@ impl Typing {
         self.operator.map(|(c, count)| ((c, self.operator_of.clone()), count.max(1).saturating_mul(self.motion_count.max(1))))
     }
 
-    fn take_count(&mut self) -> Option<usize> {
+    pub fn take_count(&mut self) -> Option<usize> {
         let count = match (self.first_count.take(), self.count.take()) {
             (Some(a), Some(b)) => Some(a.saturating_mul(b)),
             (a, b) => a.or(b),
@@ -279,7 +334,7 @@ impl Core {
             let after = self.record_state();
             let (entered, exact) = (self.keys.entered.take(), self.keys.exact);
             if let Some(recorder) = &mut self.keys.recording {
-                recorder.key(last.map_or(key, Key::Char), &before, &after, entered, exact);
+                recorder.key(self.keys.record_as.take().or(last.map(Key::Char)).unwrap_or(key), &before, &after, entered, exact);
             }
         }
         self.sync();
@@ -306,6 +361,7 @@ impl Core {
             line: self.line.as_ref().map(|l| l.edit.text().to_owned()),
             inserting: self.is_inserting(),
             selecting: mode.is_visual(),
+            unclosed: !self.keys.unclosed.is_empty(),
             at_rest: mode == Mode::Normal && self.line.is_none() && self.confirm.is_none() && !self.is_pending(),
         }
     }
@@ -404,6 +460,12 @@ impl Core {
 
     /// Run something of a plugin's, and say what goes wrong.
     fn call(&mut self, call: &Call) -> bool {
+        if let Call::Operator { id, .. } = call {
+            if id & SURROUND != 0 {
+                let did = self.put_around(*id);
+                return self.finish(did);
+            }
+        }
         let result = self.run_script(call);
         if let Err(stopped) = &result {
             self.complain(stopped.text.clone());
@@ -413,7 +475,7 @@ impl Core {
 
     /// Whether the next key is the first of a command, but for its count and register.
     pub(crate) fn begins_command(&self) -> bool {
-        self.line.is_none() && self.confirm.is_none() && self.keys.prefix.is_none() && !self.view().state.has_pending_input()
+        self.line.is_none() && self.confirm.is_none() && self.keys.prefix.is_none() && self.keys.leap.is_none() && !self.view().state.has_pending_input()
     }
 
     /// Do what was begun: a plugin's keys, or else these keys themselves. `all`: nothing follows
@@ -471,14 +533,7 @@ impl Core {
         }
         match bound.what {
             Kind::Operator => {
-                let last = bound.keys.last().cloned().unwrap_or(Key::Esc);
-                self.keys.operating = false;
-                self.view_mut().x = None;
-                self.keys.column = self.column();
-                self.set_operator(if let Key::Char(c) = last { c } else { '\0' });
-                self.keys.operator_of = Some((bound.id, last));
-                // (vimlet knows one that does nothing itself, as this.)
-                let did = self.feed_g('q');
+                let did = self.begin_operator(bound.id, bound.keys.last().cloned().unwrap_or(Key::Esc));
                 let done = self.finish(did);
                 match self.keys.call.take() {
                     Some(call) => self.call(&call),
@@ -491,6 +546,17 @@ impl Core {
                 self.call(&Call::Function { id: bound.id, count })
             }
         }
+    }
+
+    /// Begin an operator that vimlet doesn't know. `last`, typed again, is for whole lines.
+    pub(crate) fn begin_operator(&mut self, id: u64, last: Key) -> Did {
+        self.keys.operating = false;
+        self.view_mut().x = None;
+        self.keys.column = self.column();
+        self.set_operator(if let Key::Char(c) = last { c } else { '\0' });
+        self.keys.operator_of = Some((id, last));
+        // (vimlet knows one that does nothing itself, as this.)
+        self.feed_g('q')
     }
 
     /// Clean up after a complete command.
@@ -530,7 +596,7 @@ impl Core {
         keys.inserting_register = false;
         (keys.prefix, keys.count, keys.first_count, keys.register) = (None, None, None, None);
         (keys.repeating, keys.operating, keys.jump) = (false, false, None);
-        (keys.operator, keys.operator_of) = (None, None);
+        (keys.operator, keys.operator_of, keys.leap) = (None, None, None);
     }
 
     /// The text object of a plugin's for these keys.
@@ -540,8 +606,11 @@ impl Core {
     }
 
     /// A key in normal or visual mode.
-    fn command_key(&mut self, key: Key) -> Did {
+    pub(crate) fn command_key(&mut self, key: Key) -> Did {
         let key = if key == Key::Ctrl('c') { Key::Esc } else { key };
+        if let Some(leap) = self.keys.leap.take() {
+            return self.leap_key(leap, key);
+        }
         if let Some(prefix) = self.keys.prefix.take() {
             return self.second_key(prefix, key);
         }
@@ -621,6 +690,9 @@ impl Core {
             },
             BindingContext::OperatorPending => {
                 let after_g = state.target_prefix() == Some('g');
+                if state.target_prefix().is_none() && self.leaps(&key) {
+                    return self.begin_leap(key == Key::Char('S'));
+                }
                 self.keys.operating = true;
                 let version = self.file().version;
                 let nowhere = match key {
@@ -693,6 +765,9 @@ impl Core {
         }
         if matches!(key, Key::Char('^') | Key::Home) || (key == Key::Char('0') && self.keys.count.is_none()) {
             self.view_mut().want = None;
+        }
+        if self.leaps(&key) {
+            return self.begin_leap(key == Key::Char('S'));
         }
         self.keys.column = self.column();
         let takes = |c: char| "dDxXcCsSyY<>JuU~rpP:".contains(c);
@@ -941,6 +1016,7 @@ impl Core {
                 let count = count.or_else(|| self.keys.take_count());
                 self.window_key(c, count)
             }
+            Prefix::Surround(so_far) => self.surround_key(so_far, c),
             Prefix::Bracket { back } => match c {
                 'd' => self.ask(if back { Ask::PreviousDiagnostic } else { Ask::NextDiagnostic }),
                 'c' => self.on_change(if back { OnChange::Previous } else { OnChange::Next }),
@@ -955,10 +1031,14 @@ impl Core {
         if !matches!(c, 'j' | 'k') {
             self.view_mut().x = None;
         }
-        if visual && matches!(c, 'u' | 'U' | '~' | 'J') {
+        if visual && matches!(c, 'u' | 'U' | '~' | 'J' | 's') {
             self.select_hidden();
         }
         match c {
+            's' => {
+                self.keys.await_surround(Surround::Which);
+                Did::More
+            }
             'g' => {
                 self.keys.jump = Some(self.place());
                 let did = self.feed_g(c);
@@ -987,6 +1067,8 @@ impl Core {
             'd' => self.ask(Ask::Definition),
             'r' => self.ask(Ask::References),
             'I' => self.ask(Ask::Implementation),
+            'y' => self.ask(Ask::TypeDefinition),
+            'D' => self.ask(Ask::Declaration),
             'l' => self.ask(Ask::Diagnostic),
             '.' => {
                 let selected = self.view().selection.is_some();
@@ -1029,9 +1111,7 @@ impl Core {
         };
         let view = self.active;
         match c {
-            // (The new one is above or on the left, as in Vim.)
-            's' => self.split(Side::Up),
-            'v' => self.split(Side::Left),
+            's' | 'v' => self.split(self.options.side(c == 'v')),
             'h' | 'j' | 'k' | 'l' => {
                 let mut moved = false;
                 for _ in 0..count.unwrap_or(1) {
@@ -1414,7 +1494,7 @@ impl Core {
     }
 
     /// `key` is one of the core's own motions or text objects.
-    fn target(&mut self, key: Key, target: Target) -> Did {
+    pub(crate) fn target(&mut self, key: Key, target: Target) -> Did {
         self.input(key, Binding::Command(Command::new(Action::Target(target.request()), 0)))
     }
 
@@ -1544,6 +1624,8 @@ impl Core {
                 self.feed(Key::Text(" ".repeat(indent.tab() - x % indent.tab())))
             }
             Key::Up | Key::Down => self.insert_line_away(key),
+            Key::Char(c) if self.pairs() => self.type_with_pairs(c),
+            Key::Backspace | Key::Ctrl('h') if self.pairs() && self.between(false).is_some() => self.unpair(),
             Key::Enter if !replacing => self.new_line(),
             Key::Ctrl('w') if !replacing => self.host_edit(ops::DELETE_WORD),
             Key::Ctrl('u') if !replacing => self.host_edit(ops::DELETE_LINE),

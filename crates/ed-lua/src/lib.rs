@@ -35,7 +35,7 @@ pub struct Init {
     /// `set.shiftwidth = 4`: an argument of `:set` each (`shiftwidth=4`), in order.
     pub set: Vec<String>,
     /// `keymap("n", "<Space>ff", ":PickFiles")`: modes, keys, and what they stand for.
-    pub keymaps: Vec<[String; 3]>,
+    pub keymaps: Vec<[String; 4]>,
     /// `language.add`, in order.
     pub languages: Vec<Language>,
     /// `lsp.server`, in order.
@@ -141,7 +141,11 @@ fn evaluate(lua: &Lua, code: mlua::Result<mlua::Function>, is_program: fn(&str) 
             Value::Boolean(true) => name,
             Value::Boolean(false) => format!("no{name}"),
             Value::Integer(n) => format!("{name}={n}"),
-            _ => return Err(wrong(lua, &format!("set.{name} takes a number, true or false"))),
+            Value::String(_) => {
+                let word = value.as_string().and_then(|s| s.to_str().ok()?.to_owned().into()).filter(|w: &String| w.chars().all(|c| c.is_ascii_alphanumeric() || c == ','));
+                format!("{name}={}", word.ok_or_else(|| wrong(lua, &format!("set.{name} takes a number, true or false, or a word")))?)
+            }
+            _ => return Err(wrong(lua, &format!("set.{name} takes a number, true or false, or a word"))),
         };
         asked.borrow_mut().set.push(arg);
         Ok(())
@@ -150,11 +154,14 @@ fn evaluate(lua: &Lua, code: mlua::Result<mlua::Function>, is_program: fn(&str) 
     set.set_metatable(Some(look))?;
     globals.set("set", set)?;
     let asked = init.clone();
-    globals.set("keymap", lua.create_function(move |lua, (modes, keys, to): (Value, Value, Value)| {
-        let (Some(modes), Some(keys), Some(to)) = (crate::modes(&modes), text(&keys), text(&to)) else {
+    globals.set("keymap", lua.create_function(move |lua, (modes, keys, to, options): (Value, Value, Value, Value)| {
+        let desc = desc(&options).map_err(|what| wrong(lua, &format!("keymap: {what}")))?;
+        // (Nothing, with a desc, is a name for what begins with these keys.)
+        let to = text(&to).or_else(|| (!desc.is_empty() && to.as_string().is_some_and(|t| t.as_bytes().is_empty())).then(String::new));
+        let (Some(modes), Some(keys), Some(to)) = (crate::modes(&modes), text(&keys), to) else {
             return Err(wrong(lua, "keymap takes the modes (n, i, v), the keys, and what they do, as in keymap(\"n\", \"<Space>ff\", \":PickFiles\")"));
         };
-        asked.borrow_mut().keymaps.push([modes, keys, to]);
+        asked.borrow_mut().keymaps.push([modes, keys, to, desc]);
         Ok(())
     })?)?;
     let language = lua.create_table()?;
@@ -300,6 +307,19 @@ fn text(value: &Value) -> Option<String> {
     Some(value.as_string()?.to_str().ok()?.to_owned()).filter(|s| !s.is_empty())
 }
 
+/// What `{ desc = "…" }` says, if it is there.
+fn desc(options: &Value) -> Result<String, String> {
+    if options.is_nil() {
+        return Ok(String::new());
+    }
+    let all = fields(options).ok_or("the options are a table, such as { desc = \"What it does\" }")?;
+    match &all[..] {
+        [] => Ok(String::new()),
+        [(name, value)] if name == "desc" => text(value).ok_or_else(|| "desc says what it does, in a few words".into()),
+        _ => Err("there is no other option than desc".into()),
+    }
+}
+
 /// A table's fields by their names, in the order of those; `None` when it has others, or isn't
 /// one.
 fn fields(value: &Value) -> Option<Vec<(String, Value)>> {
@@ -350,12 +370,12 @@ mod tests {
 
     #[test]
     fn options_and_keys() {
-        let (init, error) = run(b"set.shiftwidth = 4\nset.relativenumber = true\nset.wrap = false\nkeymap('n', '<Space>ff', ':PickFiles')\nkeymap({ 'n', 'v' }, 'H', '^')", TIME, none);
+        let (init, error) = run(b"set.shiftwidth = 4\nset.relativenumber = true\nset.wrap = false\nset.clipboard = 'unnamed'\nkeymap('n', '<Space>ff', ':PickFiles')\nkeymap({ 'n', 'v' }, 'H', '^', { desc = 'To the text' })\nkeymap('n', '<Space>v', '', { desc = 'Verilog' })", TIME, none);
         assert_eq!(error, None);
-        assert_eq!(init.set, ["shiftwidth=4", "relativenumber", "nowrap"]);
-        let keymaps = [["n", "<Space>ff", ":PickFiles"], ["nv", "H", "^"]].map(|m| m.map(String::from));
+        assert_eq!(init.set, ["shiftwidth=4", "relativenumber", "nowrap", "clipboard=unnamed"]);
+        let keymaps = [["n", "<Space>ff", ":PickFiles", ""], ["nv", "H", "^", "To the text"], ["n", "<Space>v", "", "Verilog"]].map(|m| m.map(String::from));
         assert_eq!(init.keymaps, keymaps);
-        for bad in ["set.wrap = 'no'", "set.wrap = nil", "set.shiftwidth = 1.5", "set['a b'] = 1", "local w = set.wrap", "keymap('z', 'a', 'b')", "keymap('n', 'a')", "keymap('n', '', 'b')", "keymap('n', 'a', function() end)"] {
+        for bad in ["set.clipboard = 'a b'", "set.wrap = nil", "set.shiftwidth = 1.5", "set['a b'] = 1", "local w = set.wrap", "keymap('z', 'a', 'b')", "keymap('n', 'a')", "keymap('n', '', 'b')", "keymap('n', 'a', function() end)", "keymap('n', 'a', '')", "keymap('n', 'a', 'b', 'c')", "keymap('n', 'a', 'b', { desc = 1 })", "keymap('n', 'a', 'b', { silent = true })"] {
             let (init, error) = run(format!("\n{bad}").as_bytes(), TIME, none);
             assert!(init == Init::default() && error.as_deref().is_some_and(|e| e.starts_with("init.lua:2: ")), "{bad}: {error:?}");
         }

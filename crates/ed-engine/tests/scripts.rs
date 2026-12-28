@@ -43,17 +43,17 @@ fn a_macro_survives_a_restart() {
     let path = folder.file("a.txt", "häß one\nb two\nc three\nd four\n");
     let mut app = App::new(&folder);
     app.open(&path);
-    app.keys("qaIlet <Esc>f s = <Esc>/[eo]<CR>:s/$/;/<CR>j0q");
+    app.keys("qaIlet <Esc>f cl = <Esc>/[eo]<CR>:s/$/;/<CR>j0q");
     assert_eq!(app.text(), "let häß = one;\nb two\nc three\nd four");
     assert_eq!(
         macro_file(&folder, "a.lua").lines().skip(1).collect::<Vec<_>>(),
-        ["return macro(function(ed)", "  ed.normal(\"I\", \"let \")", "  ed.normal(\"f \")", "  ed.normal(\"s\", \" = \")", "  ed.search(\"[eo]\")", "  ed.cmd(\"s/$/;/\")", "  ed.normal(\"j\")", "  ed.normal(\"0\")", "end)"]
+        ["return macro(function(ed)", "  ed.normal(\"I\", \"let \")", "  ed.normal(\"f \")", "  ed.normal(\"cl\", \" = \")", "  ed.search(\"[eo]\")", "  ed.cmd(\"s/$/;/\")", "  ed.normal(\"j\")", "  ed.normal(\"0\")", "end)"]
     );
     drop(app);
     let mut app = App::new(&folder);
     app.open(&path);
     app.said();
-    app.keys("j2@a");
+    app.keys("gg0j2@a");
     assert_eq!((app.text().as_str(), app.said().as_str()), ("häß one\nlet b = two;\nlet c = three;\nd four", ""));
     app.keys("@@");
     assert_eq!(app.text(), "häß one\nlet b = two;\nlet c = three;\nlet d = four;");
@@ -331,7 +331,7 @@ fn keys_and_objects_of_a_plugin() {
     app.until("; is there", |a| a.text().ends_with(';'));
     // Those of init.lua come first.
     app.keys("<Esc>999u");
-    app.engine.send(Command::Configure { set: vec![], keymaps: vec![Keymap { modes: "n".into(), keys: "<Space>d".into(), to: "dd".into() }] });
+    app.engine.send(Command::Configure { set: vec![], keymaps: vec![Keymap { modes: "n".into(), keys: "<Space>d".into(), to: "dd".into(), ..Keymap::default() }] });
     app.keys("<Space>d");
     assert_eq!(app.text(), "three");
 }

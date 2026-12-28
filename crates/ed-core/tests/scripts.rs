@@ -479,7 +479,14 @@ fn whole_commands_are_recorded() {
     let cmd = |text: &str| Step::Cmd(text.into());
     let exactly = |keys: &str| Step::Keys(keys.into());
     for (keys, steps) in [
-        ("Ilet <Esc>f:s = <Esc>j", vec![normal("I", Some("let ")), normal("f:", None), normal("s", Some(" = ")), normal("j", None)]),
+        ("Ilet <Esc>f:cl = <Esc>j", vec![normal("I", Some("let ")), normal("f:", None), normal("cl", Some(" = ")), normal("j", None)]),
+        // Closing brackets that were typed are text; those that weren't come by themselves.
+        ("A(\"x\")<Esc>", vec![normal("A", Some("(\"x\")"))]),
+        ("A(x<Esc>", vec![exactly("A(x<Esc>")]),
+        // Which place it was, not its letter.
+        ("sea", vec![normal("se<CR>", None)]),
+        ("sesx", vec![normal("2se<CR>", None), normal("x", None)]),
+        ("djseax", vec![normal("dj", None), normal("se<CR>", None), normal("x", None)]),
         ("Ilte<BS><BS>et <Esc>", vec![normal("I", Some("let "))]),
         ("2dwd2w\"byy", vec![normal("2dw", None), normal("d2w", None), normal("\"byy", None)]),
         ("ciwnew<CR>line<Esc>.", vec![normal("ciw", Some("new\nline")), normal(".", None)]),
@@ -510,7 +517,7 @@ fn whole_commands_are_recorded() {
 #[test]
 fn a_macro_does_what_was_typed() {
     for keys in [
-        "Ilet <Esc>f s = <Esc>j", "ciwnew<CR>line<Esc>.", "wdwj0", "/o<CR>x", "vjd", "Vjyp", ":s/o/0/<CR>j", "ione<Left>x<Esc>", "yiwA<C-r>\"<Esc>j", "3xu", "gzwj", "ia;db<Esc>",
+        "Ilet <Esc>f cl = <Esc>j", "A(x)<Esc>j", "A(x<Esc>j", "A{<CR>x<Esc>j", "seaxj", "dsoaj", "ciwnew<CR>line<Esc>.", "wdwj0", "/o<CR>x", "vjd", "Vjyp", ":s/o/0/<CR>j", "ione<Left>x<Esc>", "yiwA<C-r>\"<Esc>j", "3xu", "gzwj", "ia;db<Esc>",
         "Vj:s/e/E/<CR>", "wgziwj", "o  in<CR>x<Esc>", "cwa<Tab>b<Esc>",
     ] {
         let lines = "one two three\nthree four one\nfive one two\nsix o\n";

@@ -70,24 +70,60 @@ impl Core {
         top
     }
 
-    /// Scroll `view` so that its cursor is in it: no further than needed when it is near, and
-    /// with it in the middle when it is far.
+    /// The line that has to show with `line` for `scrolloff`: that many rows above it or below
+    /// it, or fewer when lines have several.
+    fn margin(&self, view: &View, line: usize, back: bool) -> usize {
+        let last = self.get(view.file).map_or(0, |f| f.text.last_line());
+        let mut left = (self.options.scrolloff.min(view.rows.saturating_sub(1) / 2)) as usize;
+        let mut at = line;
+        while left > 0 {
+            let Some(next) = (if back { view.closed.before(at) } else { view.closed.after(at, last) }) else { break };
+            let height = self.rows_of(view, next);
+            if height > left {
+                break;
+            }
+            (at, left) = (next, left - height);
+        }
+        at
+    }
+
+    /// The line nearest to `line` that the cursor can be in while `top` is the first that shows.
+    pub(crate) fn in_margins(&self, view: &View, top: usize, line: usize) -> usize {
+        let (first, bottom) = (view.closed.first(0), self.bottom(view, top));
+        let last = self.get(view.file).map_or(0, |f| f.text.last_line());
+        let low = if top <= first { top } else { self.margin(view, top, false).min(bottom) };
+        // (At the text's end there is nothing more to show.)
+        let high = if view.closed.after(bottom, last).is_none() { bottom } else { self.margin(view, bottom, true).max(top) };
+        if low > high { line.clamp(top, bottom) } else { line.clamp(low, high) }
+    }
+
+    /// Scroll `view` so that its cursor is in it, with some rows around it (`scrolloff`): no
+    /// further than needed when it is near, and with it in the middle when it is far.
     pub(crate) fn reveal(&mut self, id: ViewId) {
+        self.reveal_with(id, true);
+    }
+
+    /// `margins`: with those rows. (A click doesn't move what it is on.)
+    pub(crate) fn reveal_with(&mut self, id: ViewId, margins: bool) {
         let Some(view) = self.views.get(&id) else { return };
         let Some(file) = self.get(view.file) else { return };
         let (closed, last) = (&view.closed, file.text.last_line());
         let line = closed.first(file.text.line_of(view.cursor));
         let top = closed.first(view.top.min(last));
         let far = view.rows as usize;
+        let margin = |back| if margins { self.margin(view, line, back) } else { line };
+        // (The line itself is what has to show, however many rows it has.)
+        let high = margin(true).max(self.top_for_bottom(view, line));
         let top = if line < top {
-            if closed.away(top, far - 1, true, last) <= line { line } else { self.around(view, line) }
+            if closed.away(top, far - 1, true, last) <= line { high } else { self.around(view, line) }
         // (Rows needn't be counted for what is further than there are rows.)
         } else if closed.away(top, 2 * far - 1, false, last) < line {
             self.around(view, line)
-        } else if line > self.bottom(view, top) {
-            self.top_for_bottom(view, line)
+        } else if top > high {
+            high
         } else {
-            top
+            let low = margin(false);
+            if low > self.bottom(view, top) { self.top_for_bottom(view, low).min(high) } else { top }
         };
         self.views.get_mut(&id).expect("it was there").top = top;
         self.reveal_in_line(id);
@@ -208,9 +244,9 @@ impl Core {
         if top == view.top && line == if back { 0 } else { last } {
             return None;
         }
-        let bottom = self.bottom(view, top);
+        let to = self.in_margins(view, top, line);
         self.view_mut().top = top;
-        Some(line.clamp(top, bottom))
+        Some(to)
     }
 
     /// `H`, `M` and `L`: the line they go to.
@@ -218,8 +254,8 @@ impl Core {
         let view = self.view();
         let (top, bottom) = (view.top, self.bottom(view, view.top));
         match sign {
-            'H' => view.closed.away(top, count - 1, false, bottom),
-            'L' => view.closed.away(bottom, count - 1, true, bottom).max(top),
+            'H' => self.in_margins(view, top, view.closed.away(top, count - 1, false, bottom)),
+            'L' => self.in_margins(view, top, view.closed.away(bottom, count - 1, true, bottom).max(top)),
             _ => {
                 // The line in the middle of the rows that have text.
                 let mut lines = view.runs(top, bottom).into_iter().flatten();

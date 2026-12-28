@@ -12,6 +12,8 @@ pub struct State {
     pub line: Option<String>,
     pub inserting: bool,
     pub selecting: bool,
+    /// A closing bracket came by itself in the last insertion, and wasn't typed.
+    pub unclosed: bool,
     /// No command is under way: the next key begins one.
     pub at_rest: bool,
 }
@@ -42,6 +44,17 @@ impl Recorder {
         Recorder { name, steps: Vec::new(), keys: Vec::new(), inserts: None, line: None, as_typed: false, entered: None, selected: selecting, began_selecting: selecting, exact: false }
     }
 
+    /// How many keys of the command being typed there are.
+    pub fn typed(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// `keys` for those from number `from` on.
+    pub fn replace(&mut self, from: usize, keys: Vec<Key>) {
+        self.keys.truncate(from);
+        self.keys.extend(keys);
+    }
+
     /// `key` was typed, and this is how it was before and after. `entered` is the line that it
     /// ended, and `exact` whether it did something that only the keys themselves can say.
     pub fn key(&mut self, key: Key, before: &State, after: &State, entered: Option<(char, String)>, exact: bool) {
@@ -70,6 +83,7 @@ impl Recorder {
             self.inserts = Some(self.keys.len());
         }
         if after.at_rest {
+            self.exact |= self.inserts.is_some() && after.unclosed;
             self.complete();
         }
     }
@@ -78,6 +92,7 @@ impl Recorder {
     pub fn settle(&mut self, now: &State) {
         if now.at_rest && !self.keys.is_empty() {
             self.keys.push(Key::Esc);
+            self.exact |= self.inserts.is_some() && now.unclosed;
             self.complete();
         }
     }

@@ -14,13 +14,17 @@ mod cursors;
 mod ex;
 mod file;
 mod folds;
+mod following;
 mod keys;
+mod leap;
 mod line;
+mod lists;
 mod marks;
 mod numbers;
 mod objects;
 mod ops;
 mod options;
+mod pairs;
 mod pointer;
 mod record;
 mod registers;
@@ -29,6 +33,7 @@ mod scripts;
 mod search;
 mod splits;
 mod substitute;
+mod surround;
 mod text;
 mod undo;
 mod view;
@@ -37,10 +42,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::rc::Rc;
 
-use ed_proto::{Area, Arrangement, Cursor, Design, Edit, FileId, Fold, Hint, Layout, Mode, OneView, OpenFile, Pos, Selection, Shape, ViewId};
+use ed_proto::{Area, Arrangement, Cursor, Design, Edit, FileId, Fold, Hint, Layout, List, Mode, OneView, OpenFile, Pos, Selection, Shape, ViewId};
 
 pub use cells::{places, Cells, Place, Shows};
-pub use commands::new_name;
+pub use commands::{built_in, new_name, About, Takes};
+pub use following::{goes_on, FOLLOWING, OBJECTS};
+pub use lists::{Marked, Undoable};
 pub use options::{Indent, Look, Options};
 pub use registers::{Clipboard, Private};
 pub use scripts::{Bound, Call, Kind, Scripts};
@@ -77,20 +84,24 @@ pub enum Out {
     Languages { what: Languages, names: Vec<String> },
     /// `:PickFiles`
     PickFiles,
+    /// `:PickMarks` and its like
+    List(List),
     /// `:PickGrep`, `:PickGrepWord` and `:PickGrepOpen`
     Grep(Grep),
     /// `:Explorer` and its like
     Panel(Panel),
     /// `:Hierarchy` and its like
     Design(Design),
+    /// `:Keys`
+    NextKeys,
     /// There is no split that way.
     Leave(Side),
     /// `:macro`, for what isn't only playing one.
     Macro(Macro),
     /// `:ConfigReload`
     ConfigReload,
-    /// The file isn't open any more.
-    Closed { file: FileId },
+    /// The file isn't open any more. `path` is what it had, and `pos` where the cursor was in it.
+    Closed { file: FileId, path: Option<String>, pos: Pos },
     /// The last file was closed, or `:qa`.
     Quit,
 }
@@ -122,6 +133,10 @@ pub enum Ask {
     References,
     /// `gI`
     Implementation,
+    /// `gy`
+    TypeDefinition,
+    /// `gD`
+    Declaration,
     /// `K`
     Hover,
     /// `gl`: the messages on this line.
@@ -178,6 +193,8 @@ pub struct Core {
     search: Option<Search>,
     /// What `/` looked for as an operator's motion, for `.`.
     asked_for: Option<Search>,
+    /// The text that the last operator with `s` went to.
+    leapt: Option<Search>,
     /// `:noh` was given since the last search.
     unlit: bool,
     confirm: Option<substitute::Confirm>,
@@ -226,6 +243,7 @@ impl Core {
             lines: Default::default(),
             search: None,
             asked_for: None,
+            leapt: None,
             unlit: false,
             confirm: None,
             closing: HashMap::new(),
@@ -648,6 +666,19 @@ impl Core {
         id
     }
 
+    /// The active split shows `file`, which was just opened: put the cursor where it was once.
+    /// That is no jump.
+    pub fn go_back_to(&mut self, file: FileId, pos: Pos) {
+        if self.view().file == file {
+            self.end_typing();
+            // (There can be fewer lines now.)
+            let line = pos.line.min(self.file().text.last_line() as u32);
+            self.jump_to(if line == pos.line { pos } else { Pos::new(line, 0) });
+            self.uncover();
+            self.center();
+        }
+    }
+
     /// An empty file with no name, in the active split.
     pub fn new_file(&mut self) -> FileId {
         let id = FileId(self.id());
@@ -748,6 +779,7 @@ impl Core {
         let before = self.options;
         self.options.set(arg)?;
         let Options { indent, look, .. } = self.options;
+        self.registers.shared = self.options.clipboard;
         if indent != before.indent {
             self.files.iter_mut().for_each(|f| f.indent = indent);
         }
@@ -918,7 +950,8 @@ impl Core {
             return;
         };
         let active = self.active;
-        for view in self.splits.views() {
+        // (The active one last: its cursor is the one that the file is left with.)
+        for view in self.splits.views().into_iter().filter(|v| *v != active).chain([active]) {
             if self.views[&view].file == file {
                 self.active = view;
                 self.show(next);
@@ -929,11 +962,12 @@ impl Core {
     }
 
     fn forget(&mut self, file: FileId) {
-        self.files.retain(|f| f.id != file);
+        let Some(at) = self.files.iter().position(|f| f.id == file) else { return };
+        let File { path, cursor, .. } = self.files.remove(at);
         self.closing.remove(&file);
         self.views.values_mut().for_each(|v| v.jumps.closed(file));
         self.global_marks.values_mut().filter(|m| m.file == Some(file)).for_each(|m| m.file = None);
-        self.out.push(Out::Closed { file });
+        self.out.push(Out::Closed { file, path, pos: cursor });
     }
 }
 

@@ -11,11 +11,14 @@ pub struct Placed {
     /// The row with the file's name.
     pub header: Rect,
     pub text: Rect,
+    /// Where it ends at the right: the line there, or the window's edge. (The line has half a column
+    /// that no text is in.)
+    pub edge: f32,
 }
 
 impl Placed {
     pub fn all(&self) -> Rect {
-        self.header.union(self.text)
+        self.header.union(self.text).with_max_x(self.edge)
     }
 
     /// How many whole cells the text has room for: columns and rows.
@@ -61,13 +64,15 @@ pub fn place(frame: &Frame, room: Rect, header: f32, cell: Vec2) -> Splits {
         let Area { x: left, y: top, width, height } = v.area;
         // (The gutter goes up to the line at its left; the text at the other side doesn't.)
         let left = x(left);
-        let right = x(v.area.x + width) - if inside(v.area.x + width) { (cell.x / 2.0).floor() } else { 0.0 };
+        let edge = x(v.area.x + width).max(left);
+        let right = edge - if inside(v.area.x + width) { (cell.x / 2.0).floor() } else { 0.0 };
         let (top, bottom) = (y(top), y(top + height));
         let middle = (top + header).min(bottom);
         Placed {
             view: v.view,
             header: Rect::from_min_max(Pos2::new(left, top), Pos2::new(right.max(left), middle)),
             text: Rect::from_min_max(Pos2::new(left, middle), Pos2::new(right.max(left), bottom)),
+            edge,
         }
     });
     let lines = frame.dividers.iter().map(|d| {
@@ -137,10 +142,12 @@ mod tests {
             wrap: true,
             number: true,
             relative_number: false,
+            cursor_line: false,
             cursors: vec![],
             lines: vec![],
             scopes: vec![],
             within: vec![],
+            jump: None,
         });
         Frame { views: views.collect(), dividers, active: ViewId(1), mode: Mode::Normal, zoomed: false, recording: None, inlay_hints: true }
     }
@@ -156,7 +163,8 @@ mod tests {
     fn a_line_has_a_column_and_a_name_has_a_row() {
         let s = three();
         let rect = |x0, y0, x1, y1| Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
-        assert_eq!(s.placed[0], Placed { view: ViewId(1), header: rect(100.0, 10.0, 496.0, 30.0), text: rect(100.0, 30.0, 496.0, 410.0) });
+        assert_eq!(s.placed[0], Placed { view: ViewId(1), header: rect(100.0, 10.0, 496.0, 30.0), text: rect(100.0, 30.0, 496.0, 410.0), edge: 500.0 });
+        assert_eq!(s.placed[0].all(), rect(100.0, 10.0, 500.0, 410.0), "up to the line");
         assert_eq!(s.placed[1].all(), rect(500.0, 10.0, 900.0, 210.0));
         assert_eq!(s.placed[2].header, rect(500.0, 210.0, 900.0, 230.0));
         assert_eq!(s.placed[0].cells(Vec2::new(8.0, 16.0)), (49, 23));

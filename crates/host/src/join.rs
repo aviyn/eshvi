@@ -1,18 +1,18 @@
-//! One Eshvi-n however it is started: a second `eshvi-n` hands what it was asked for to the one that
-//! runs, which opens the window, and waits until that window closes (`EDITOR=eshvi-n`).
+//! One app however it is started: a second start hands what it was asked for to the one that
+//! runs, which opens the window, and waits until that window closes (`EDITOR=eshvi`).
 //!
-//! The first one holds a lock in `<state>/eshvi-n/run/` and listens on a socket beside it. Both are
+//! The first one holds a lock in a folder of the app's (`dir`) and listens on a socket beside it. Both are
 //! named by the program file and the folders it uses (`identity`), so another build, or one with
 //! another config, has its own. Talk is a line of JSON one way and a word a line the other (below).
 //!
 //! From a terminal it is never the first itself, which would end with the terminal, and would have
-//! `git commit` wait for every window: it starts the app (`eshvi-n --app`, in a session of its own)
+//! `git commit` wait for every window: it starts the app (`--app`, in a session of its own)
 //! if none runs, and is a second one to it.
 //!
 //! - `opening`: the window is about to open. Before that the caller may give up (then nothing
 //!   opens, as this can't be sent); after that it waits as long as it takes.
 //! - `shown`: nothing to wait for (the folder was open: its window came forward).
-//! - `closed`: the window is gone. The connection ending without it: Eshvi-n is.
+//! - `closed`: the window is gone. The connection ending without it: the app is.
 //! - `refused`: no.
 
 use std::path::{Path, PathBuf};
@@ -21,21 +21,21 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::open_windows::Request;
+use crate::Request;
 
-/// What a second `eshvi-n` asks for.
+/// What a second start asks for.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
-pub struct Message {
-    pub request: Request,
-    /// Started without a folder or a file, and not from a terminal (the Finder): only show Eshvi-n.
+pub struct Message<R> {
+    pub request: R,
+    /// Started without a folder or a file, and not from a terminal (the Finder): only show the app.
     pub only_show: bool,
 }
 
 /// Something asked for from outside the windows.
-pub enum Asked {
-    /// By a second `eshvi-n`.
-    Joined(Message, Ticket),
-    /// By macOS: folders and files dropped on the icon, or opened with Eshvi-n.
+pub enum Asked<R> {
+    /// By a second start.
+    Joined(Message<R>, Ticket),
+    /// By macOS: folders and files dropped on the icon, or opened with the app.
     Paths(Vec<PathBuf>),
     /// The Dock menu's New Window.
     NewWindow,
@@ -43,12 +43,26 @@ pub enum Asked {
 
 type Wake = Box<dyn Fn() + Send>;
 
-/// Where what is asked for waits for the event loop.
-#[derive(Clone, Default)]
-pub struct Door(Arc<Mutex<(Vec<Asked>, Option<Wake>)>>);
+/// And how to wake that.
+type Waiting<R> = (Vec<Asked<R>>, Option<Wake>);
 
-impl Door {
-    pub fn ask(&self, asked: Asked) {
+/// Where what is asked for waits for the event loop.
+pub struct Door<R>(Arc<Mutex<Waiting<R>>>);
+
+impl<R> Default for Door<R> {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new((Vec::new(), None))))
+    }
+}
+
+impl<R> Clone for Door<R> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<R> Door<R> {
+    pub fn ask(&self, asked: Asked<R>) {
         let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
         inner.0.push(asked);
         if let Some(wake) = &inner.1 {
@@ -56,7 +70,7 @@ impl Door {
         }
     }
 
-    pub fn take(&self) -> Vec<Asked> {
+    pub fn take(&self) -> Vec<Asked<R>> {
         std::mem::take(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()).0)
     }
 
@@ -90,18 +104,13 @@ pub enum Joined {
     Own(Option<Listener>),
 }
 
-/// The folder for the locks and sockets.
-pub fn run_dir() -> Option<PathBuf> {
-    Some(crate::bookmarks::path()?.parent()?.join("run"))
-}
-
-/// Says which Eshvi-n this is: the program file, as it is now, and the config and cache it uses.
-pub fn identity() -> Option<String> {
+/// Says which app this is: the program file, as it is now, and the folders that it uses.
+pub fn identity(folders: impl std::hash::Hash) -> Option<String> {
     use std::hash::{Hash, Hasher};
     let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
     let meta = exe.metadata().ok()?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (exe, meta.len(), meta.modified().ok()?, crate::config::path(), std::env::var_os("XDG_CACHE_HOME")).hash(&mut h);
+    (exe, meta.len(), meta.modified().ok()?, folders).hash(&mut h);
     Some(format!("{:016x}", h.finish()))
 }
 
@@ -116,12 +125,31 @@ mod unix {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
 
-    /// How long the running Eshvi-n may take to say that it opens the window. (A menu that is open
+    /// How long the running app may take to say that it opens the window. (A menu that is open
     /// there holds it up.)
     const PATIENCE: Duration = Duration::from_secs(10);
     /// How long it may take to connect to one that runs, and to one just started.
     const CONNECT: Duration = Duration::from_secs(1);
     const START: Duration = Duration::from_secs(5);
+    /// What git says to the programs that it starts of the repository it is in (`git rev-parse
+    /// --local-env-vars`).
+    const GITS_OWN: [&str; 15] = [
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_GRAFT_FILE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_PREFIX",
+        "GIT_SHALLOW_FILE",
+        "GIT_COMMON_DIR",
+    ];
     /// A message is an environment and some arguments.
     const MAX: u64 = 8 << 20;
 
@@ -181,16 +209,16 @@ mod unix {
         }
     }
 
-    /// Hand `message` to the Eshvi-n `name` that runs, or be it (then `door` gets what others ask
+    /// Hand `message` to the app `name` that runs, or be it (then `door` gets what others ask
     /// for). `wait`: until the window closes.
-    pub fn join(dir: &Path, name: &str, message: &Message, wait: bool, door: &Door) -> Joined {
+    pub fn join<R: Request>(dir: &Path, name: &str, message: &Message<R>, wait: bool, door: &Door<R>) -> Joined {
         // (Twice: the one that runs may be quitting just now.)
         for _ in 0..2 {
             match listen(dir, name, door) {
                 Ok(Some(listener)) => return Joined::Own(Some(listener)),
                 Ok(None) => {}
                 Err(e) => {
-                    log::warn!("other starts of Eshvi-n can't join this one: {e}");
+                    log::warn!("other starts can't join this one: {e}");
                     return Joined::Own(None);
                 }
             }
@@ -198,15 +226,15 @@ mod unix {
             let taken = connect(&dir.join(format!("{name}.sock")), CONNECT).and_then(|s| hand_over(s, message, wait, PATIENCE));
             match taken {
                 Ok(status) => return Joined::Done(status),
-                Err(e) => log::info!("the Eshvi-n that runs didn't take it: {e}"),
+                Err(e) => log::info!("the one that runs didn't take it: {e}"),
             }
         }
         Joined::Own(None)
     }
 
-    /// From a terminal: hand `message` to the Eshvi-n `name`, which `start` starts if none runs, and
+    /// From a terminal: hand `message` to the app `name`, which `start` starts if none runs, and
     /// wait until the window closes. The status to exit with; `None`: it didn't work out.
-    pub fn through_app(dir: &Path, name: &str, message: &Message, start: impl Fn() -> std::io::Result<()>) -> Option<i32> {
+    pub fn through_app<R: Request>(dir: &Path, name: &str, message: &Message<R>, start: impl Fn() -> std::io::Result<()>) -> Option<i32> {
         let socket = dir.join(format!("{name}.sock"));
         // (Twice: the one that runs may be quitting just now.)
         for _ in 0..2 {
@@ -216,7 +244,7 @@ mod unix {
             });
             match stream.and_then(|s| hand_over(s, message, true, PATIENCE)) {
                 Ok(status) => return Some(status),
-                Err(e) => log::warn!("Eshvi-n didn't open the window: {e}"),
+                Err(e) => log::warn!("the app didn't open the window: {e}"),
             }
         }
         None
@@ -227,8 +255,13 @@ mod unix {
     pub fn start_app() -> std::io::Result<()> {
         use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
-        let mut app = Command::new(std::env::current_exe()?);
+        // (Where it really is, which is in its bundle: a link to it on PATH has no icon.)
+        let mut app = Command::new(std::env::current_exe()?.canonicalize()?);
         app.arg(APP).stdin(Stdio::null()).stdout(Stdio::null());
+        // (Started as git's editor, it isn't for that repository only.)
+        for var in GITS_OWN {
+            app.env_remove(var);
+        }
         // (Its log, if one is asked for.)
         if std::env::var_os("RUST_LOG").is_none() {
             app.stderr(Stdio::null());
@@ -245,7 +278,7 @@ mod unix {
 
     /// Be the app that `through_app` started: listen, and have something asked for. `None`:
     /// another is it, or nobody asks.
-    pub fn serve(dir: &Path, name: &str, door: &Door) -> Option<Listener> {
+    pub fn serve<R: Request>(dir: &Path, name: &str, door: &Door<R>) -> Option<Listener> {
         let started = Instant::now();
         loop {
             match listen(dir, name, door) {
@@ -272,7 +305,7 @@ mod unix {
     }
 
     /// Be the one that listens; `None`: another is.
-    fn listen(dir: &Path, name: &str, door: &Door) -> std::io::Result<Option<Listener>> {
+    fn listen<R: Request>(dir: &Path, name: &str, door: &Door<R>) -> std::io::Result<Option<Listener>> {
         std::fs::create_dir_all(dir)?;
         // Only this user's: who can connect gets to run things.
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
@@ -306,7 +339,7 @@ mod unix {
         Ok(Some(Listener { socket, _lock: lock }))
     }
 
-    /// Remove what other builds' Eshvi-n processes left when they ended.
+    /// Remove what other builds' processes left when they ended.
     fn clean(dir: &Path, name: &str) {
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let path = entry.path();
@@ -322,7 +355,7 @@ mod unix {
         }
     }
 
-    fn receive(stream: &UnixStream) -> std::io::Result<Message> {
+    fn receive<R: Request>(stream: &UnixStream) -> std::io::Result<Message<R>> {
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
         stream.set_write_timeout(Some(Duration::from_secs(1)))?;
         let mut line = String::new();
@@ -330,9 +363,9 @@ mod unix {
         Ok(serde_json::from_str(&line)?)
     }
 
-    /// Give `message` to the Eshvi-n at the other end. `Ok`: it took it, and this is the status to exit
+    /// Give `message` to the app at the other end. `Ok`: it took it, and this is the status to exit
     /// with; `Err`: it didn't, and won't.
-    pub(super) fn hand_over(stream: UnixStream, message: &Message, wait: bool, patience: Duration) -> std::io::Result<i32> {
+    pub(super) fn hand_over<R: Request>(stream: UnixStream, message: &Message<R>, wait: bool, patience: Duration) -> std::io::Result<i32> {
         let done = talk(&stream, message, wait, patience);
         if done.is_err() {
             // (Closing it is not enough: a program started at this moment may have a copy of it, and
@@ -342,7 +375,7 @@ mod unix {
         done
     }
 
-    fn talk(mut stream: &UnixStream, message: &Message, wait: bool, patience: Duration) -> std::io::Result<i32> {
+    fn talk<R: Request>(mut stream: &UnixStream, message: &Message<R>, wait: bool, patience: Duration) -> std::io::Result<i32> {
         use std::io::{Error, ErrorKind};
         let mut line = serde_json::to_string(message)?;
         line.push('\n');
@@ -368,7 +401,8 @@ mod unix {
         Ok(match answer().as_deref() {
             Ok("closed" | "shown") => 0,
             _ => {
-                eprintln!("eshvi-n: Eshvi-n ended before the window was closed");
+                let program = std::env::args().next().unwrap_or_default();
+                eprintln!("{}: the app ended before the window was closed", program.rsplit('/').next().unwrap_or_default());
                 1
             }
         })
@@ -377,6 +411,7 @@ mod unix {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::testing::{request, Req};
 
         fn dir(name: &str) -> PathBuf {
             // (Short: a socket's path has a limit of 104 bytes.)
@@ -385,23 +420,13 @@ mod unix {
             dir
         }
 
-        fn message(folder: &str) -> Message {
-            let request = Request {
-                folder: folder.into(),
-                nvim: "nvim".into(),
-                nvim_args: vec!["a b.txt".into()],
-                with_args: true,
-                font_size: None,
-                size: [800.0, 600.0],
-                pos: None,
-                fullscreen: false,
-                env: Some(vec![("X".into(), "line\nbreak \"é\"".into())]),
-                session: Some("mine".into()),
-            };
+        fn message(folder: &str) -> Message<Req> {
+            let request = request(folder).on_files(&["a b.txt".into(), "line
+break \"é\"".into()]).with_session("mine");
             Message { request, only_show: false }
         }
 
-        fn first(door: &Door) -> (Message, Ticket) {
+        fn first(door: &Door<Req>) -> (Message<Req>, Ticket) {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 if let Some(Asked::Joined(m, t)) = door.take().pop() {
@@ -415,11 +440,11 @@ mod unix {
         #[test]
         fn a_second_start_hands_its_window_over_and_waits_for_it() {
             let dir = dir("wait");
-            let door = Door::default();
+            let door = Door::<Req>::default();
             let Joined::Own(Some(listener)) = join(&dir, "me", &message("/a"), true, &door) else { panic!("the first is it") };
             let second = {
                 let dir = dir.clone();
-                std::thread::spawn(move || match join(&dir, "me", &message("/b"), true, &Door::default()) {
+                std::thread::spawn(move || match join(&dir, "me", &message("/b"), true, &Door::<Req>::default()) {
                     Joined::Done(status) => status,
                     Joined::Own(_) => -1,
                 })
@@ -432,19 +457,19 @@ mod unix {
             drop(ticket);
             assert_eq!(second.join().unwrap(), 0);
             // Another build has its own.
-            assert!(matches!(join(&dir, "other", &message("/c"), true, &Door::default()), Joined::Own(Some(_))));
+            assert!(matches!(join(&dir, "other", &message("/c"), true, &Door::<Req>::default()), Joined::Own(Some(_))));
             let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
             assert_eq!((mode(&dir), mode(&dir.join("me.sock"))), (0o700, 0o600));
             // Once it has ended, the next start is the one.
             drop(listener);
-            assert!(matches!(join(&dir, "me", &message("/d"), true, &Door::default()), Joined::Own(Some(_))));
+            assert!(matches!(join(&dir, "me", &message("/d"), true, &Door::<Req>::default()), Joined::Own(Some(_))));
             let _ = std::fs::remove_dir_all(dir);
         }
 
         #[test]
         fn a_folder_that_was_open_is_not_waited_for_and_a_refusal_is_one() {
             let dir = dir("shown");
-            let door = Door::default();
+            let door = Door::<Req>::default();
             let _me = listen(&dir, "me", &door).unwrap().unwrap();
             let socket = dir.join("me.sock");
             let ask = |wait| {
@@ -466,9 +491,9 @@ mod unix {
         }
 
         #[test]
-        fn an_eshvi_that_doesnt_answer_is_given_up_and_opens_nothing_later() {
+        fn an_app_that_doesnt_answer_is_given_up_and_opens_nothing_later() {
             let dir = dir("hung");
-            let door = Door::default();
+            let door = Door::<Req>::default();
             let _me = listen(&dir, "me", &door).unwrap().unwrap();
             assert!(hand_over(connect(&dir.join("me.sock"), CONNECT).unwrap(), &message("/b"), true, Duration::from_millis(200)).is_err());
             // Its event loop comes back, and finds the request: too late.
@@ -485,7 +510,7 @@ mod unix {
         #[test]
         fn from_a_terminal_the_app_is_started_once_and_handed_the_window() {
             let dir = dir("app");
-            let door = Door::default();
+            let door = Door::<Req>::default();
             let app = Mutex::new(None);
             let starts = std::sync::atomic::AtomicUsize::new(0);
             // (Two ask at once, and each may start one: only one is the app.)
@@ -533,8 +558,8 @@ mod unix {
             for name in ["me.sock", "me.lock", "old.sock", "old.lock"] {
                 std::fs::write(dir.join(name), "").unwrap();
             }
-            let running = listen(&dir, "other", &Door::default()).unwrap().unwrap();
-            let door = Door::default();
+            let running = listen(&dir, "other", &Door::<Req>::default()).unwrap().unwrap();
+            let door = Door::<Req>::default();
             let _me = listen(&dir, "me", &door).unwrap().expect("no one has the lock");
             assert!(!dir.join("old.sock").exists() && !dir.join("old.lock").exists());
             assert!(dir.join("other.sock").exists() && dir.join("other.lock").exists(), "that one runs");
@@ -559,7 +584,7 @@ impl Ticket {
 }
 
 #[cfg(not(unix))]
-pub fn through_app(_dir: &Path, _name: &str, _message: &Message, _start: impl Fn() -> std::io::Result<()>) -> Option<i32> {
+pub fn through_app<R>(_dir: &Path, _name: &str, _message: &Message<R>, _start: impl Fn() -> std::io::Result<()>) -> Option<i32> {
     None
 }
 
@@ -569,11 +594,11 @@ pub fn start_app() -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-pub fn serve(_dir: &Path, _name: &str, _door: &Door) -> Option<Listener> {
+pub fn serve<R>(_dir: &Path, _name: &str, _door: &Door<R>) -> Option<Listener> {
     None
 }
 
 #[cfg(not(unix))]
-pub fn join(_dir: &Path, _name: &str, _message: &Message, _wait: bool, _door: &Door) -> Joined {
+pub fn join<R>(_dir: &Path, _name: &str, _message: &Message<R>, _wait: bool, _door: &Door<R>) -> Joined {
     Joined::Own(None)
 }

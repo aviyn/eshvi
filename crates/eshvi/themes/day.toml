@@ -11,6 +11,8 @@ selection = "#d3c7bb"
 gutter = "#ebe5df"
 "line_number" = "#8b7f8a"
 "line_number.current" = "#ac5402"
+cursor_line = "#dbd1dd"
+"bracket.match" = { bg = "#c9bcae", bold = true }
 popup = { fg = "#3d2b5a", bg = "#e4dcd4" }
 "popup.selection" = "#c9bcae"
 error = "#a5222f"

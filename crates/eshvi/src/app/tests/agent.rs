@@ -199,7 +199,7 @@ fn quitting_names_the_agent() {
     let state = |w: &Window| w.agents.panel.busy().first().map(|(_, s)| *s);
     w.until("it waits", |w| state(w) == Some(AgentState::Waiting));
     w.act(Act::Quit);
-    let Some(dialogs::Question::Quit(text)) = w.w().questions.front() else { panic!("nothing was asked") };
+    let Some(dialogs::Question::Quit { ends: text, .. }) = w.w().questions.front() else { panic!("nothing was asked") };
     assert!(text.contains("Claude"), "{text}");
     w.key(Key::Escape, Modifiers::NONE);
     assert!(w.w().questions.is_empty() && agents(w.w()) == 1);

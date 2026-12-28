@@ -209,6 +209,8 @@ pub enum Icon {
     Unified,
     /// Two columns: the diff view's side by side layout.
     Split,
+    /// A keyboard (what can be typed).
+    Keyboard,
 }
 
 /// How far a button that can't be used now fades.
@@ -317,6 +319,17 @@ pub fn paint_icon(p: &Painter, icon: Icon, c: Pos2, s: f32, color: Color32) {
                 })
                 .collect();
             line(curve);
+        }
+        Icon::Keyboard => {
+            let body = Rect::from_center_size(c, Vec2::new(s, (s * 0.64).round()));
+            p.rect_stroke(body, 2.0, stroke, egui::StrokeKind::Middle);
+            let r = (s * 0.055).max(0.7);
+            for y in [-0.12, 0.02] {
+                for x in [-0.28, -0.09, 0.09, 0.28] {
+                    p.circle_filled(at(x, y), r, color);
+                }
+            }
+            line(vec![at(-0.18, 0.17), at(0.18, 0.17)]);
         }
         Icon::Check => line(vec![at(-0.34, 0.02), at(-0.1, 0.26), at(0.36, -0.26)]),
         Icon::ChevronDown => line(vec![at(-0.3, -0.12), at(0.0, 0.18), at(0.3, -0.12)]),

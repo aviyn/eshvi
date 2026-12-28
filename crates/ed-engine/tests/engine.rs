@@ -194,14 +194,98 @@ fn keys_from_init_lua() {
     folder.file("a", "one two\n");
     let mut app = App::new(&folder);
     app.open(Path::new("a"));
-    let map = |keys: &str, to: &str| Keymap { modes: "n".into(), keys: keys.into(), to: to.into() };
+    let map = |keys: &str, to: &str| Keymap { modes: "n".into(), keys: keys.into(), to: to.into(), ..Keymap::default() };
     app.engine.send(Command::Configure { set: vec!["nu".into(), "ts=3".into()], keymaps: vec![map("<Space>f", ":PickFiles"), map("<Space>", "x")] });
     app.engine.send(Command::Keys("<Space>f".into()));
-    app.until("the picker", |a| a.news.contains(&Event::PickFiles));
+    app.until("the picker", |a| a.news.iter().any(|e| matches!(e, Event::PickFiles(_))));
     assert!(app.view().number && app.view().tab == 3);
     // `<Space>` alone waits a while for the `f`.
     app.engine.send(Command::Keys("<Space>".into()));
     app.until("the space", |a| a.text() == "ne two");
+}
+
+#[test]
+fn what_can_follow_the_keys_typed() {
+    let folder = Folder::new();
+    folder.file("a", "one two\n(three)\n");
+    let mut app = App::new(&folder);
+    app.open(Path::new("a"));
+    app.send(Command::Plugins { disabled: vec![] });
+    let map = |keys: &str, to: &str| Keymap { modes: "n".into(), keys: keys.into(), to: to.into(), ..Keymap::default() };
+    app.engine.send(Command::Configure { set: vec![], keymaps: vec![map("<Space>fx", "ddp"), map("<Space>x", ":wa"), map("gd", "x"), map("dz", "x"), Keymap { desc: "Twice".into(), ..map("<Space>vd", "yyp") }, Keymap { desc: "Verilog".into(), ..map("<Space>v", "") }] });
+    let last = |a: &App| a.news.iter().rev().find_map(|e| if let Event::NextKeys(next) = e { Some(next.clone()) } else { None }).flatten();
+    // What shows after these keys: `key what`, with `…` for a key that more can follow.
+    let shows = |app: &mut App, keys: &str, typed: &str| {
+        app.engine.send(Command::Keys(keys.into()));
+        app.until(&format!("what follows {typed}"), |a| last(a).is_some_and(|n| n.typed == typed));
+        last(app).unwrap().keys.into_iter().map(|k| format!("{} {}{}", k.key, k.what, if k.more { "…" } else { "" })).collect::<Vec<_>>()
+    };
+    let hidden = |app: &mut App| app.until("it is gone", |a| last(a).is_none());
+    let has = |all: &[String], some: &[&str]| some.iter().for_each(|s| assert!(all.iter().any(|a| a == s), "{s} in {all:#?}"));
+
+    let all = shows(&mut app, "<Space>", "<Space>");
+    has(&all, &["<Space> Go to a file", "c Code…", "f Files…", "s Search…", "v Verilog…", "x Save all files"]);
+    assert!(all.iter().position(|k| k.starts_with("/ ")) < all.iter().position(|k| k.starts_with("c ")), "{all:?}");
+    // The next ones come at once, and Backspace goes back.
+    has(&shows(&mut app, "f", "<Space>f"), &["f Go to a file", "r Go to a file that was open before", "x ddp"]);
+    shows(&mut app, "<BS>", "<Space>");
+    // Those with a `desc` say that, and a name alone isn't a keymap.
+    assert_eq!(shows(&mut app, "v", "<Space>v"), ["d Twice"]);
+    shows(&mut app, "<BS>", "<Space>");
+    // It waits as long as it takes, and what isn't there does nothing.
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    app.engine.send(Command::Keys("j".into()));
+    hidden(&mut app);
+    shows(&mut app, "<Space>", "<Space>");
+    app.engine.send(Command::Keys("<Esc>".into()));
+    hidden(&mut app);
+    assert_eq!(app.view().cursors[0].pos, Pos::default());
+
+    // The core's own, plugins', and those of `init.lua` in their place.
+    let all = shows(&mut app, "g", "g");
+    has(&all, &["c Comment, or no longer", "d x", "g The first line", "s What is around…", "~ Switch the case"]);
+    has(&shows(&mut app, "s", "gs"), &["a Put something around", "d Delete what is around"]);
+    app.engine.send(Command::Keys("<Esc>".into()));
+    hidden(&mut app);
+    has(&shows(&mut app, "<C-w>", "<C-w>"), &["v Split, side by side", "<lt> Narrower"]);
+    app.engine.send(Command::Keys("<Esc>".into()));
+    has(&shows(&mut app, "yi", "i"), &["w Word", "( ( )"]);
+    app.engine.send(Command::Keys("w".into()));
+    hidden(&mut app);
+    has(&shows(&mut app, "\"", "\""), &["0 one", "\" one"]);
+    app.engine.send(Command::Keys("<Esc>".into()));
+    hidden(&mut app);
+    // With `dz` for something, `d` still is what it was.
+    shows(&mut app, "d", "d");
+    app.engine.send(Command::Keys("w".into()));
+    app.until("the word is deleted", |a| a.text() == "two\n(three)\n" || a.text() == "two\n(three)");
+    // A command that isn't a key ends it.
+    shows(&mut app, "<Space>", "<Space>");
+    app.engine.send(Command::Do(Do::Undo));
+    hidden(&mut app);
+    app.until("it is undone", |a| a.text().starts_with("one"));
+
+    // When asked for it shows from the start, also without the option, and the next keys too.
+    app.engine.send(Command::Keys(":set nokeyhints<CR>".into()));
+    has(&shows(&mut app, ":Keys<CR>", ""), &["<Space> Files, search and more…", "g Go to, and more…", "K What this is", "<C-w> Splits…", "<C-h> Go left"]);
+    shows(&mut app, "g", "g");
+    app.engine.send(Command::Do(Do::NextKeys));
+    hidden(&mut app);
+    app.engine.send(Command::Keys("vg".into()));
+    app.engine.send(Command::Do(Do::NextKeys));
+    app.until("they are there at once", |a| last(a).is_some_and(|n| n.typed == "g"));
+    app.engine.send(Command::Keys("<Esc><Esc>".into()));
+    hidden(&mut app);
+    app.engine.send(Command::Do(Do::NextKeys));
+    app.until("it shows", |a| last(a).is_some_and(|n| n.typed.is_empty()));
+    app.engine.send(Command::Keys("x".into()));
+    hidden(&mut app);
+    app.until("the key did what it does", |a| a.text().starts_with("ne two"));
+    app.engine.send(Command::Keys("g".into()));
+    app.news.clear();
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    app.settle();
+    assert!(!app.news.iter().any(|e| matches!(e, Event::NextKeys(_))), "{:?}", app.news);
 }
 
 #[test]
@@ -353,6 +437,56 @@ fn what_was_open_opens_again_as_it_was() {
     let frame = third.frame.as_ref().unwrap();
     assert_eq!((third.tabs.len(), frame.views.len(), third.text()), (2, 1, "o".into()));
     assert!(third.tabs[0].path == Some(b) && third.tabs[1].path == Some(c));
+}
+
+#[test]
+fn a_file_opens_where_it_was_left() {
+    let folder = Folder::new();
+    let lines: String = (0..100).map(|n| format!("line {n}\n")).collect();
+    let [a, b] = ["a", "b"].map(|name| folder.file(name, &lines));
+    let at = |app: &App| app.view().cursors[0].pos;
+    let mut app = App::new(&folder);
+    app.open(&a);
+    app.keys("50Gw");
+    app.open(&b);
+    app.keys("7G");
+    app.send(Command::CloseTab { file: app.tabs[0].file, unsaved: Unsaved::Ask });
+    app.open(&a);
+    assert_eq!(at(&app), Pos::new(49, 5));
+    // (That is where it starts, not a jump, and it is in the middle.)
+    assert!((30..49).contains(&app.view().top_line), "{}", app.view().top_line);
+    app.keys("3G");
+    app.send(Command::Quit(Unsaved::Ask));
+    drop(app);
+    // In another window, even one that didn't quit; but a place that is asked for counts.
+    let mut app = App::new(&folder);
+    app.open(&a);
+    assert_eq!(at(&app), Pos::new(2, 5));
+    app.send(Command::Open { path: b.clone(), at: Some(Pos::default()), beside: None });
+    assert_eq!(at(&app), Pos::default());
+    app.keys("9G");
+    drop(app);
+    folder.file("b", "short\n");
+    let mut app = App::new(&folder);
+    app.open(&b);
+    assert_eq!(at(&app), Pos::default());
+}
+
+#[test]
+fn the_line_and_the_bracket_at_the_cursor() {
+    let folder = Folder::new();
+    folder.file("a.txt", "f(a,\n  b)\n");
+    let mut app = App::new(&folder);
+    app.open(Path::new("a.txt"));
+    let marked = |app: &App| -> Vec<(u32, u32, u32)> {
+        let of = |l: &StyledLine| l.spans.iter().filter(|s| &*s.name == BRACKET).map(|s| (l.number, s.start, s.end)).collect::<Vec<_>>();
+        app.view().lines.iter().flat_map(of).collect()
+    };
+    assert_eq!((marked(&app), app.view().cursor_line), (vec![], false));
+    app.keys(":set cursorline<CR>l");
+    assert_eq!((marked(&app), app.view().cursor_line), (vec![(0, 1, 2), (1, 3, 4)], true));
+    app.send(Command::Configure { set: vec!["nomatchparen".into(), "nocursorline".into()], keymaps: vec![] });
+    assert_eq!((marked(&app), app.view().cursor_line), (vec![], false));
 }
 
 #[test]
@@ -554,4 +688,45 @@ fn the_headings_of_markdown_and_its_text() {
     std::thread::sleep(std::time::Duration::from_millis(200));
     app.keys("j");
     assert_eq!(texts(&app).len(), count);
+}
+
+#[test]
+fn what_there_is_to_choose_from() {
+    let folder = Folder::new();
+    folder.file("a", "one\n  two\nthree\n");
+    let mut app = App::new(&folder);
+    // In a file without a name, the engine goes there itself.
+    app.keys("ix<CR>y<Esc>gg:PickLines<CR>");
+    let choices = |app: &App| app.news.iter().rev().find_map(|e| if let Event::Choose(c) = e { Some(c.clone()) } else { None });
+    let texts = |c: &Choices| c.rows.iter().map(|r| r.text.clone()).collect::<Vec<_>>();
+    let lines = choices(&app).unwrap();
+    assert_eq!((texts(&lines), lines.rows[1].place.clone()), (vec!["x".into(), "y".into()], None));
+    app.send(Command::Choose { id: lines.id, index: 1 });
+    assert_eq!(app.view().cursors[0].pos, Pos::new(1, 0));
+    // A mark of a file that is closed again.
+    app.send(Command::Open { path: "a".into(), at: Some(Pos::new(1, 2)), beside: None });
+    app.keys("mA:bd<CR>");
+    app.send(Command::Do(Do::List(List::Marks)));
+    let marks = choices(&app).unwrap();
+    assert_eq!((marks.rows.last().unwrap().name.as_str(), &marks.rows.last().unwrap().place), ("A", &Some((folder.0.join("work/a"), Pos::new(1, 2)))));
+    // An answer to what was offered before is too late.
+    app.send(Command::Choose { id: lines.id, index: 0 });
+    assert_eq!(app.view().cursors[0].pos, Pos::new(1, 0));
+    app.send(Command::Choose { id: marks.id, index: marks.rows.len() - 1 });
+    assert_eq!((app.text().as_str(), app.view().cursors[0].pos), ("one\n  two\nthree", Pos::new(1, 2)));
+    // A register while something is typed; a command for what is selected.
+    app.keys("yiwA ");
+    app.send(Command::Do(Do::List(List::Registers)));
+    let registers = choices(&app).unwrap();
+    app.send(Command::Choose { id: registers.id, index: 0 });
+    app.keys("<Esc>ggVj");
+    assert_eq!(app.text(), "one\n  two two\nthree");
+    app.send(Command::Do(Do::List(List::Commands)));
+    let commands = choices(&app).unwrap();
+    let delete = commands.rows.iter().position(|c| c.text == ":delete").unwrap();
+    app.send(Command::Choose { id: commands.id, index: delete });
+    assert_eq!(app.text(), "three");
+    // With nothing to choose from, that is said.
+    app.keys(":PickSearchHistory<CR>");
+    assert!(matches!(app.news.last(), Some(Event::Message { text, .. }) if text == "Nothing was searched for yet"), "{:?}", app.news);
 }

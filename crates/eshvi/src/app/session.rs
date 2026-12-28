@@ -184,11 +184,12 @@ fn read(file: &Path) -> Result<Option<Session>, String> {
     }
 }
 
-/// The folder that was open last, for a window that was started without one.
-pub fn latest(folders: &Folders) -> Option<PathBuf> {
-    let files = std::fs::read_dir(folders.sessions()).ok()?.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "json"));
-    let newest = files.filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).max()?;
-    read(&newest.1).ok()?.map(|s| s.folder).filter(|f| f.is_dir())
+/// The folders that were open, the last one first, as long as they are there.
+pub fn recent(folders: &Folders) -> impl Iterator<Item = PathBuf> {
+    let files = std::fs::read_dir(folders.sessions()).into_iter().flatten().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "json"));
+    let mut files: Vec<_> = files.filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).collect();
+    files.sort_by(|a, b| b.cmp(a));
+    files.into_iter().filter_map(|(_, file)| read(&file).ok()?.map(|s| s.folder)).filter(|f| f.is_dir())
 }
 
 impl Window {

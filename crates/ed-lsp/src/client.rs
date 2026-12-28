@@ -211,6 +211,8 @@ fn able() -> Value {
             },
             "definition": { "linkSupport": true },
             "implementation": { "linkSupport": true },
+            "typeDefinition": { "linkSupport": true },
+            "declaration": { "linkSupport": true },
             "references": {},
             "documentSymbol": { "hierarchicalDocumentSymbolSupport": true, "symbolKind": { "valueSet": up_to(26) } },
             "formatting": {},

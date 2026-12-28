@@ -8,14 +8,18 @@ mod dialogs;
 mod diff;
 mod editing;
 mod help;
+mod history;
 mod input;
 mod markdown;
+mod next_keys;
 mod notice;
 mod outline;
 mod panels;
+mod pickers;
 mod session;
 mod source_control;
 pub mod title;
+mod windows;
 #[cfg(test)]
 mod tests;
 
@@ -25,9 +29,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ed_engine::{Cells, Clipboard, Engine, Start, System};
-use ed_proto::{Command, Do, Event, FileId, Frame, Keymap, Mode, Pane, Panel, Pos, Tab, Unsaved, ViewFrame, ViewId};
+use ed_proto::{Command, Do, Event, FileId, Frame, Keymap, List, Mode, Pane, Panel, Pos, Tab, Unsaved, ViewFrame, ViewId};
 use ed_syntax::Languages;
 use egui::{Rect, Vec2};
+use host::open_windows::Task;
 use grid::{ChunkStyle, Cmdline, Editor, StyledChunk};
 use ui::blink::Blink;
 use ui::bottom_panel::View;
@@ -50,30 +55,28 @@ use ui::title_bar::LayoutToggle;
 
 use crate::config::Config;
 use crate::folders::Folders;
-use crate::menu::{Act, ItemState, MenuBar};
-use crate::outside::Outside;
+use crate::menu::{Act, Chosen, ItemState, MenuBar};
 use crate::preview::Previews;
 use crate::setup::{News, Setup};
 use crate::splits::Splits;
 use crate::text::{self, Inks, Lit, Shown};
 use crate::theme::{Colors, Theme};
-use crate::Opening;
+use crate::windows::{Eshvi, Opening, Seat};
 
 pub enum App {
     /// Eshvi-n's things are in the way: nothing is read there, or written.
-    Notice(Box<notice::Notice>),
+    Notice { notice: Box<notice::Notice>, seat: Seat, menu: Box<dyn FnMut(bool) -> bool> },
     Window(Box<Window>),
 }
 
 impl App {
-    pub fn new(ctx: &egui::Context, folders: Folders, opening: Opening, outside: Outside) -> Self {
+    pub fn new(ctx: &egui::Context, folders: Folders, opening: Opening, seat: Seat) -> Self {
         match folders.eshvi_ns() {
-            Some(found) => App::Notice(Box::new(notice::Notice::new(ctx, found))),
+            Some(found) => App::Notice { notice: Box::new(notice::Notice::new(ctx, found)), menu: host::App::menu(&Eshvi { folders }, ctx, seat.no()), seat },
             None => {
-                outside.wake(ctx);
-                let mut window = Window::new(ctx, folders, opening.with(outside.take_paths()), Box::new(System::default()));
-                window.outside = outside;
-                window.menu = Some(MenuBar::new(ctx));
+                let menu = MenuBar::new(ctx, seat.no());
+                let mut window = Window::new(ctx, folders, opening, Box::new(System::default()), seat);
+                window.menu = Some(menu);
                 App::Window(Box::new(window))
             }
         }
@@ -81,9 +84,23 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        match self {
+            App::Notice { seat, menu, .. } => {
+                seat.follow(ctx);
+                let quit = menu(seat.is_front()) | seat.take_quit_wanted();
+                // (Nothing here is worth asking about.)
+                if seat.turn().is_some() || (quit && !seat.quit_elsewhere()) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            App::Window(window) => window.logic(ctx),
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         match self {
-            App::Notice(notice) => {
+            App::Notice { notice, .. } => {
                 egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| notice.show(ui, Some(frame)));
             }
             App::Window(window) => window.show(ui, Some(frame)),
@@ -103,8 +120,10 @@ pub struct Window {
     setup: Setup,
     previews: Previews,
     menu: Option<MenuBar>,
-    /// What macOS wants of it.
-    outside: Outside,
+    /// Its place among the app's windows.
+    seat: Seat,
+    /// The folders that were open last, as of when the window came to the front.
+    recent: windows::Recent,
 
     config: Config,
     theme: Arc<Theme>,
@@ -160,10 +179,6 @@ pub struct Window {
     outline: outline::Outline,
     pages: markdown::Pages,
     design: crate::design::Design,
-    /// The list that it wants something chosen from.
-    design_picker: Option<i64>,
-    /// The picker that shows what a language server can do, and the number of that offer.
-    action_picker: Option<(i64, u64)>,
     scm: source_control::SourceControl,
     diff: Option<diff::Diff>,
     /// How the next one is laid out, and what of its width the left side has.
@@ -182,11 +197,16 @@ pub struct Window {
     /// The files with problems and changes, in the explorer.
     decos: Decorations,
     help: help::Help,
+    /// What can be typed next.
+    next_keys: Option<ed_proto::NextKeys>,
     icons: IconTextures,
     held: Held,
     picker: PickerView,
-    pickers: i64,
-    /// The open files that the picker was given.
+    picker_id: i64,
+    pickers: pickers::Pickers,
+    /// What git was asked for them.
+    history: Option<history::Asked>,
+    /// The files that the picker was given.
     offered: Vec<PathBuf>,
     egui_theme: Option<PopupTheme>,
     title: String,
@@ -226,16 +246,18 @@ fn repaint(ctx: &egui::Context) -> impl Fn() + Clone + Send + Sync + 'static {
 }
 
 impl Window {
-    pub fn new(ctx: &egui::Context, folders: Folders, mut opening: Opening, clipboard: Box<dyn Clipboard>) -> Self {
+    pub fn new(ctx: &egui::Context, folders: Folders, mut opening: Opening, clipboard: Box<dyn Clipboard>, seat: Seat) -> Self {
         let (config, wrong) = Config::load(&folders.config_toml());
-        if opening == Opening::default() && config.session.auto {
-            opening.folder = session::latest(&folders);
+        // (Another window can have that one.)
+        if opening.folder.is_none() && opening.files.is_empty() && seat.alone() && config.session.auto {
+            opening.folder = session::recent(&folders).next();
         }
         let (theme, no_theme) = load_theme(&folders, &config);
         let languages = Arc::new(Languages::new(folders.grammars(), folders.languages()));
         let engine = Engine::start(Start {
             folder: opening.folder.clone().unwrap_or_else(|| folders.home().to_owned()),
             recovery: folders.recovery(),
+            files: folders.files(),
             logs: folders.logs(),
             shipped: crate::config::PLUGINS,
             plugins: folders.plugins(),
@@ -253,7 +275,7 @@ impl Window {
         let fonts = install_fonts(ctx, &config, 0.0);
         let mut explorer = ExplorerView::new(config.explorer.visible && opening.folder.is_some(), config.explorer.show_ignored, 13.0);
         explorer.nesting = config.explorer.nesting;
-        explorer.windows = false;
+        explorer.folder_tabs = false;
         let (bookmarks, note) = ui::bookmarks::Bookmarks::load_from(folders.bookmarks());
         explorer.bookmarks = bookmarks;
         let mut editor = Editor::new();
@@ -265,7 +287,8 @@ impl Window {
             languages,
             setup,
             menu: None,
-            outside: Outside::default(),
+            seat,
+            recent: windows::Recent::default(),
             renderer: EguiGridRenderer::new(fonts.clone()),
             pending_fonts: Some(fonts.clone()),
             fonts,
@@ -299,8 +322,6 @@ impl Window {
             outline: outline::Outline::default(),
             pages: markdown::Pages::default(),
             design: Default::default(),
-            design_picker: None,
-            action_picker: None,
             scm: source_control::SourceControl::new(repaint(ctx)),
             diff: None,
             diff_layout: config.diff.layout,
@@ -315,10 +336,13 @@ impl Window {
             force_side_width: false,
             decos: Decorations::default(),
             help: help::Help::default(),
+            next_keys: None,
             icons: IconTextures::default(),
             held: (None, [0.0; 2]),
             picker: PickerView::default(),
-            pickers: 0,
+            picker_id: 0,
+            pickers: pickers::Pickers::default(),
+            history: None,
             offered: Vec::new(),
             egui_theme: None,
             title: String::new(),
@@ -482,6 +506,7 @@ impl Window {
         self.follow_git(ctx, changed);
         self.follow_session(ctx);
         self.follow_design(ctx);
+        self.follow_history(ctx);
     }
 
     fn configure(&self, set: Vec<String>, keymaps: Vec<Keymap>) {
@@ -519,7 +544,7 @@ impl Window {
             Event::Message { error, text } => {
                 if error {
                     // (Whatever it is, what was to be closed after saving stays open.)
-                    self.saving = None;
+                    self.stop_saving();
                     self.claude.saved(Err(&text));
                 }
                 let kind = if error {
@@ -531,12 +556,20 @@ impl Window {
                 };
                 self.editor.push_message(kind, &text);
             }
-            Event::Saved(path) => self.saved(ctx, &path),
+            Event::Saved(path) => {
+                if self.setting_saved(ctx, &path) {
+                    self.seat.tell_others(&Task::Saved(path.clone()));
+                }
+                self.saved(&path);
+            }
             Event::Staged(_) => self.scm.again = true,
             Event::Unsaved { files, closing } => self.ask(dialogs::Question::Unsaved { files, closing }),
             Event::RecoveryFound { file, name, time, changed } => self.ask(dialogs::Question::Recover { file, name, time, changed }),
             Event::Languages { what, names } => self.setup.languages(what, names),
-            Event::PickFiles => self.pick_files(ctx),
+            Event::PickFiles(recent) => self.pick_files(ctx, recent),
+            Event::PickRecent(recent) => self.pick_recent(ctx, recent),
+            Event::List(list) => self.list(ctx, list),
+            Event::Choose(choices) => self.choose(ctx, choices),
             Event::Grep(what) => self.grep(ctx, what),
             Event::Panel(panel) => self.toggle_panel(ctx, panel),
             Event::Design(what) => self.design_command(ctx, what),
@@ -554,6 +587,7 @@ impl Window {
             Event::Pick(picker) => self.pick(ctx, picker),
             Event::PickerItems { id, items } => self.found(id, items),
             Event::Actions { id, all } => self.offer(ctx, id, all),
+            Event::NextKeys(next) => self.next_keys = next,
             Event::Popup(popup) => self.help.set_popup(popup),
             Event::Signatures(signatures) => self.help.set_signatures(signatures),
             Event::Completion(completion) => self.help.set_completion(completion),
@@ -574,10 +608,16 @@ impl Window {
         }
     }
 
-    fn saved(&mut self, ctx: &egui::Context, path: &Path) {
+    fn saved(&mut self, path: &Path) {
         self.scm.saved = true;
         self.claude.saved(Ok(path));
         self.agents.changes.saved(path);
+        self.saved_one();
+    }
+
+    /// If this file says how windows are, go by what is in it now. (It can have been saved in
+    /// another window.)
+    fn setting_saved(&mut self, ctx: &egui::Context, path: &Path) -> bool {
         let is = |p: PathBuf| p == path || p.canonicalize().is_ok_and(|p| path.canonicalize().is_ok_and(|q| p == q));
         if is(self.folders.init_lua()) || path.starts_with(self.folders.plugins()) {
             self.setup.run();
@@ -587,8 +627,10 @@ impl Window {
             // (`<name>/highlights.scm`)
             let name = query.parent().and_then(Path::to_str).filter(|n| !n.is_empty());
             name.into_iter().for_each(|n| self.setup.queries_changed(n));
+        } else {
+            return false;
         }
-        self.saved_one();
+        true
     }
 
     // Where things are.
@@ -647,6 +689,9 @@ impl Window {
             Act::New => self.send(doing(Do::New)),
             Act::Open => self.wanted = Some(Purpose::OpenFile),
             Act::OpenFolder => self.wanted = Some(Purpose::OpenFolder),
+            Act::RecentFolders => self.list(ctx, List::RecentFolders),
+            Act::NewWindow => self.wanted = Some(Purpose::NewWindow),
+            Act::CloseWindow => self.quit(false),
             Act::AddFolder => self.wanted = Some(Purpose::AddFolder),
             // (A file without a name gets one first.)
             Act::Save if self.active_tab().is_some_and(|t| t.path.is_none()) => self.wanted = Some(Purpose::SaveAs),
@@ -696,14 +741,28 @@ impl Window {
             Act::ZoomIn => self.set_zoom(ctx, self.zoom + 1.0),
             Act::ZoomOut => self.set_zoom(ctx, self.zoom - 1.0),
             Act::ActualSize => self.set_zoom(ctx, 0.0),
-            Act::GoToFile => self.pick_files(ctx),
+            Act::GoToFile => self.send(doing(Do::Files)),
+            Act::Commands => self.send(doing(Do::List(List::Commands))),
+            Act::RecentFiles => self.send(doing(Do::List(List::RecentFiles))),
+            Act::Marks => self.send(doing(Do::List(List::Marks))),
+            Act::FileHistory => self.list(ctx, List::FileHistory),
+            Act::LineHistory => self.list(ctx, List::LineHistory),
+            Act::Themes => self.list(ctx, List::Themes),
             Act::Definition => self.send(doing(Do::Definition)),
+            Act::TypeDefinition => self.send(doing(Do::TypeDefinition)),
+            Act::Declaration => self.send(doing(Do::Declaration)),
             Act::References => self.send(doing(Do::References)),
             Act::Symbols => self.send(doing(Do::Symbols)),
             Act::ProjectSymbols => self.send(doing(Do::ProjectSymbols)),
             Act::GoToProblem => self.send(doing(Do::Problems)),
             Act::CodeActions => self.send(doing(Do::Actions)),
             Act::InlayHints => self.send(doing(Do::Hints)),
+            // (The keys are the text's.)
+            Act::NextKeys if self.diff.is_some() || self.agent_maximized() => {}
+            Act::NextKeys => {
+                self.set_focus(Focus::Editor);
+                self.send(doing(Do::NextKeys));
+            }
             Act::NextProblem => self.send(doing(Do::NextProblem)),
             Act::PreviousProblem => self.send(doing(Do::PreviousProblem)),
             Act::NextChange => self.send(doing(Do::NextChange)),
@@ -724,7 +783,7 @@ impl Window {
                 frame.views.iter().filter(|v| v.view != frame.active).for_each(|v| self.send(Command::CloseView(v.view)));
             }
             Act::Settings => self.open_settings(),
-            Act::Quit => self.quit(),
+            Act::Quit => self.quit(true),
         }
     }
 
@@ -739,6 +798,7 @@ impl Window {
             Act::Cut | Act::Copy => selecting || self.focus == Focus::Side || self.field_has_keyboard(ctx),
             Act::EqualSplits | Act::CloseOtherSplits => self.frame.as_ref().is_some_and(|f| f.views.len() > 1),
             Act::NextTab | Act::PreviousTab => self.tabs.len() > 1,
+            Act::NextKeys => self.diff.is_none() && !self.agent_maximized(),
             Act::NextTerminal | Act::PreviousTerminal => self.bottom.panel.tabs.tabs.len() > 1,
             Act::CloseTerminal => !self.bottom.panel.tabs.tabs.is_empty(),
             Act::Agent | Act::MaximizeAgent | Act::SendToAgent => self.config.agent.enabled,
@@ -767,8 +827,17 @@ impl Window {
 
     fn run_menu(&mut self, ctx: &egui::Context) {
         let Some(mut menu) = self.menu.take() else { return };
-        for act in menu.poll() {
-            self.chosen_in_menu(ctx, act);
+        if self.seat.is_front() {
+            menu.keep_installed();
+        }
+        menu.set_recent(self.recent_folders());
+        for chosen in menu.poll() {
+            match chosen {
+                Chosen::Act(act) => self.chosen_in_menu(ctx, act),
+                // (A question is answered first.)
+                Chosen::Folder(folder) if self.questions.is_empty() && self.dialog.is_none() => self.open_folder(ctx, folder),
+                Chosen::Folder(_) => {}
+            }
         }
         menu.update(&|act| self.item_state(ctx, act));
         self.menu = Some(menu);
@@ -863,19 +932,23 @@ impl Window {
 
     // A frame.
 
+    /// Before it is drawn, and also while it isn't: it can be behind others, or in the Dock.
+    pub fn logic(&mut self, ctx: &egui::Context) {
+        self.hear(ctx);
+        self.follow_close(ctx);
+        self.follow_windows(ctx);
+        self.run_menu(ctx);
+    }
+
     /// Draw the window. `os` is what the system's dialogs are shown on (there is none in tests).
     pub fn show(&mut self, ui: &mut egui::Ui, os: Option<&eframe::Frame>) {
         let ctx = ui.ctx().clone();
-        self.hear(&ctx);
         self.sync_focus(&ctx);
         self.keep_focus(&ctx);
         self.follow_panel_edge(&ctx);
         self.follow_bars(&ctx);
         self.follow_focus(&ctx);
-        self.follow_close(&ctx);
-        self.follow_outside(&ctx);
         self.poll_dialog(&ctx);
-        self.run_menu(&ctx);
         self.take_keys(&ctx);
         let theme = PopupTheme::from_editor(&self.editor);
         if self.egui_theme != Some(theme) {
@@ -974,6 +1047,9 @@ impl Window {
             self.show_help(ctx);
         }
         let line = ui::cmdline::show(ctx, &self.editor, &self.fonts, m, self.room, self.focused, Default::default(), Some(bottom));
+        if !self.agent_maximized() {
+            self.show_next_keys(ctx, line.as_ref().map_or(bottom, |l| l.rect.min.y));
+        }
         self.show_picker(ctx, m);
         self.messages.show(ctx, &mut self.editor, &self.fonts, m, self.room, line.map(|l| l.rect));
     }

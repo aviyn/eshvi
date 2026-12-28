@@ -1,0 +1,24 @@
+[package]
+name = "host"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+# How eshvi-n and eshvi each are one app with several windows. It knows neither Neovim nor
+# eshvi's engine: what a window is, the app says (`App`).
+[dependencies]
+ui.workspace = true
+anyhow.workspace = true
+log.workspace = true
+eframe.workspace = true
+egui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+winit.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+muda = "0.21"

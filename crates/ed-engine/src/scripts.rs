@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use ed_core::{Bound, Call, Core, Covered, Kind, Lines, Out, Scripts, Step, Stopped};
+use ed_core::{About, Bound, Call, Core, Covered, Kind, Lines, Out, Scripts, Step, Stopped, Takes};
 use ed_lua::{Ed, Macro, Plugin, Run};
 use ed_proto::{keys, FileId, Pos};
 
@@ -47,11 +47,16 @@ pub struct Lua {
 
 #[derive(Default)]
 struct Loaded {
-    commands: HashMap<String, (Rc<Plugin>, usize, Lines)>,
+    commands: BTreeMap<String, (Rc<Plugin>, usize, Lines)>,
     /// Operators, text objects and keymaps, by their numbers.
     bound: HashMap<u64, (Rc<Plugin>, usize)>,
     /// `before_save`, in order.
     saves: Vec<(u64, Rc<Plugin>, usize)>,
+}
+
+/// A plugin's name, without what its file's name ends with.
+fn of_plugin(name: &str) -> &str {
+    name.strip_suffix(".lua").unwrap_or(name)
 }
 
 impl Lua {
@@ -116,7 +121,7 @@ impl Lua {
 
     fn add(&self, plugin: Rc<Plugin>, loaded: &mut Loaded, bound: &mut Vec<Bound>, wrong: &mut Vec<String>) {
         let file = &plugin.name;
-        for (index, (name, lines)) in plugin.adds.commands.iter().enumerate() {
+        for (index, (name, lines, _)) in plugin.adds.commands.iter().enumerate() {
             if let Err(why) = ed_core::new_name(name) {
                 wrong.push(format!("{file}: {why}"));
             } else if let Some((other, ..)) = loaded.commands.get(name) {
@@ -130,10 +135,40 @@ impl Lua {
             bound.push(Bound { what, modes: modes.to_owned(), keys: keys(notation), id });
             loaded.bound.insert(id, (plugin.clone(), index));
         };
-        plugin.adds.operators.iter().enumerate().for_each(|(i, keys)| bind(Kind::Operator, "nv", keys, i));
-        plugin.adds.objects.iter().enumerate().for_each(|(i, keys)| bind(Kind::Object, "", keys, i));
-        plugin.adds.keymaps.iter().enumerate().for_each(|(i, (modes, keys))| bind(Kind::Function, modes, keys, i));
+        plugin.adds.operators.iter().enumerate().for_each(|(i, (keys, _))| bind(Kind::Operator, "nv", keys, i));
+        plugin.adds.objects.iter().enumerate().for_each(|(i, (keys, _))| bind(Kind::Object, "", keys, i));
+        plugin.adds.keymaps.iter().enumerate().for_each(|(i, (modes, keys, _))| bind(Kind::Function, modes, keys, i));
         loaded.saves.extend((0..plugin.adds.saves).map(|i| (self.number(), plugin.clone(), i)));
+    }
+
+    /// The plugins' commands.
+    pub fn commands(&self) -> Vec<About> {
+        let about = |(name, (plugin, index, lines)): (&String, &(Rc<Plugin>, usize, Lines))| {
+            let said = &plugin.adds.commands[*index].2;
+            let what = if said.is_empty() { format!("From {}", plugin.name) } else { said.clone() };
+            About { name: name.clone(), takes: Takes::Maybe, lines: *lines != Lines::None, what }
+        };
+        self.loaded.borrow().commands.iter().map(about).collect()
+    }
+
+    /// The keys that plugins add: the modes, the keys, and whose they are.
+    pub fn keys(&self) -> Vec<(String, String, String)> {
+        let loaded = self.loaded.borrow();
+        let mut plugins: Vec<&Rc<Plugin>> = Vec::new();
+        for (plugin, _) in loaded.bound.values() {
+            if !plugins.iter().any(|p| Rc::ptr_eq(p, plugin)) {
+                plugins.push(plugin);
+            }
+        }
+        plugins.sort_by_key(|p| &p.name);
+        let said = |what: &String, or: String| if what.is_empty() { or } else { what.clone() };
+        let of = |p: &&Rc<Plugin>| {
+            let operators = p.adds.operators.iter().map(|(k, what)| ("nv".to_owned(), k.clone(), said(what, format!("{}: an operator", of_plugin(&p.name)))));
+            let objects = p.adds.objects.iter().map(|(k, what)| ("ov".to_owned(), k.clone(), said(what, format!("{}: a text object", of_plugin(&p.name)))));
+            let keymaps = p.adds.keymaps.iter().map(|(modes, k, what)| (modes.clone(), k.clone(), said(what, format!("From {}", of_plugin(&p.name)))));
+            operators.chain(objects).chain(keymaps).collect::<Vec<_>>()
+        };
+        plugins.iter().flat_map(of).collect()
     }
 
     fn number(&self) -> u64 {

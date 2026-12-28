@@ -19,7 +19,7 @@ fn says(w: &Window) -> String {
 
 impl Home {
     fn in_folder(&self, folder: Option<&str>) -> Win {
-        self.start(Opening { folder: folder.map(|f| self.0.join(f)), files: Vec::new() })
+        self.start(Opening { folder: folder.map(|f| self.0.join(f)), ..Opening::default() })
     }
 
     fn kept(&self) -> Vec<String> {
@@ -183,14 +183,4 @@ fn agents_go_on_in_their_conversations() {
     assert!(panel.shown && panel.tabs.current == Some(panel.tabs.tabs[0].id) && w.w().focus == Focus::Editor);
     assert!(args(w.w(), 0).contains("--resume abc-1") && !args(w.w(), 1).contains("--resume"), "{} {}", args(w.w(), 0), args(w.w(), 1));
     w.settle();
-}
-
-#[test]
-fn files_and_folders_opened_from_the_finder() {
-    let home = Home::new(&[("work/a.txt", "a\n"), ("other/b.txt", "b\n")]);
-    let mut w = home.open(&["a.txt"]);
-    w.w().outside.open(vec![home.0.join("other/b.txt")]);
-    w.until("it is open too", |w| w.tabs.len() == 2 && w.active_path().is_some_and(|p| p.ends_with("b.txt")));
-    w.w().outside.open(vec![home.0.join("other")]);
-    w.until("the folder is another", |w| w.folder.as_ref().is_some_and(|f| f.ends_with("other")));
 }

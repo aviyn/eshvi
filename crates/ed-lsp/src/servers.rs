@@ -37,6 +37,8 @@ pub enum Question {
     Definition(Pos),
     References(Pos),
     Implementation(Pos),
+    TypeDefinition(Pos),
+    Declaration(Pos),
     /// `typed`: the character that brought it up; `again`: there was one already.
     Signature { at: Pos, typed: Option<char>, again: bool },
     Complete { at: Pos, typed: Option<char> },
@@ -447,6 +449,8 @@ impl Servers {
             Question::Definition(_) => ("definitionProvider", "textDocument/definition", What::Places),
             Question::References(_) => ("referencesProvider", "textDocument/references", What::Places),
             Question::Implementation(_) => ("implementationProvider", "textDocument/implementation", What::Places),
+            Question::TypeDefinition(_) => ("typeDefinitionProvider", "textDocument/typeDefinition", What::Places),
+            Question::Declaration(_) => ("declarationProvider", "textDocument/declaration", What::Places),
             Question::Signature { .. } => ("signatureHelpProvider", "textDocument/signatureHelp", What::Signature),
             Question::Complete { at, .. } => ("completionProvider", "textDocument/completion", What::Complete(*at)),
             Question::Symbols => ("documentSymbolProvider", "textDocument/documentSymbol", What::Symbols),
@@ -483,7 +487,7 @@ impl Servers {
             let place = |pos: Pos| position::to_server(&doc.text, pos, encoding);
             let mut params = json!({ "textDocument": { "uri": doc.uri } });
             match question {
-                Question::Hover(at) | Question::Definition(at) | Question::Implementation(at) => params["position"] = place(*at),
+                Question::Hover(at) | Question::Definition(at) | Question::Implementation(at) | Question::TypeDefinition(at) | Question::Declaration(at) => params["position"] = place(*at),
                 Question::References(at) => (params["position"], params["context"]) = (place(*at), json!({ "includeDeclaration": true })),
                 Question::Signature { at, typed, again } => {
                     params["position"] = place(*at);

@@ -12,9 +12,11 @@ use vimlet::{
 use crate::cursors::shift;
 use crate::file::{File, Selected};
 use crate::keys::Did;
+use crate::pairs::CLOSED;
 use crate::registers::Name;
 use crate::scripts::Call;
 use crate::search::{self, Case, Pattern};
+use crate::surround::SURROUND;
 use crate::text::Text;
 use crate::{objects, Core, Out, Search};
 
@@ -28,6 +30,11 @@ pub const NEW_LINE: u64 = 5;
 /// `J` and `gJ`
 pub const JOIN: u64 = 6;
 pub const JOIN_PLAIN: u64 = 7;
+/// Backspace between two that go together, and Enter between brackets.
+pub const UNPAIR: u64 = 8;
+pub const OPEN_BETWEEN: u64 = 9;
+/// Two numbers for each of `pairs::CLOSED`: both of them, and a step over the closing one.
+pub const PAIR: u64 = 1 << 8;
 
 /// Places and text objects that the core finds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +72,9 @@ pub enum Target {
     /// `aw` and `aW` on an empty line.
     AroundEmpty,
     AroundEmptyBig,
+    /// Where `s` in an operator goes, and the next such place, for `.`.
+    Leap,
+    LeapAgain,
     /// A text object of a plugin's, whichever.
     Plugins,
 }
@@ -77,7 +87,7 @@ fn target_of(id: u64) -> Target {
     if id >= OBJECTS { Target::Plugins } else { TARGETS[id as usize] }
 }
 
-const TARGETS: [Target; 23] = [
+const TARGETS: [Target; 25] = [
     Target::Place,
     Target::RowDown,
     Target::RowUp,
@@ -101,6 +111,8 @@ const TARGETS: [Target; 23] = [
     Target::InAngle,
     Target::AroundEmpty,
     Target::AroundEmptyBig,
+    Target::Leap,
+    Target::LeapAgain,
 ];
 
 pub fn key(key: Key) -> vimlet::Key {
@@ -138,7 +150,7 @@ fn version(file: &File) -> DocumentVersion {
 pub struct Written(u64);
 
 /// What to replace, and by what.
-type Changes = Vec<(Range<usize>, String)>;
+pub(crate) type Changes = Vec<(Range<usize>, String)>;
 
 impl Core {
     // Registers. vimlet pastes its unnamed one, and writes what it yanks and deletes there.
@@ -273,6 +285,9 @@ impl Core {
             return;
         }
         let active = self.active;
+        if self.view().file == id {
+            edits.iter().for_each(|edit| self.keys.edited(edit));
+        }
         for (view_id, view) in &mut self.views {
             for edit in &edits {
                 view.jumps.edited(id, edit);
@@ -408,6 +423,9 @@ impl Core {
     fn plugins_operator(&mut self, id: u64, range: &ResolvedRange) -> HostOutcome {
         self.note_register();
         self.keys.note_operator(id);
+        if id & SURROUND != 0 {
+            self.note_around(range);
+        }
         let text = &self.file().text;
         let end = text.len();
         let from = range.ranges.iter().map(|r| r.start.0).min().unwrap_or(0).min(end);
@@ -658,6 +676,8 @@ impl Core {
                     }
                 }
                 if transaction == Transaction::Begin {
+                    self.keys.repeats = matches!(command, Some(c) if c.count > 1 && matches!(c.action, Action::Insert(_)));
+                    self.keys.unclosed.clear();
                     self.keys.indented = false;
                     self.keys.opened = None;
                     self.keys.in_block = self.view().selection.is_some_and(|s| matches!(s.shape, Shape::Block { .. }));
@@ -685,10 +705,15 @@ impl Core {
                 }
             }
             Transaction::Continue => {
-                self.keys.indented = matches!(&changes[..], [(_, text)] if text.starts_with('\n') && text.len() > 1 && text[1..].trim_matches([' ', '\t']).is_empty())
-                    && self.view().cursor == self.file().text.end(self.pos().line as usize);
+                let blank = |text: &str| text.starts_with('\n') && text.len() > 1 && text[1..].trim_matches([' ', '\t']).is_empty();
+                self.keys.indented = match &changes[..] {
+                    // (Between brackets: the closing one is in a line of its own.)
+                    [(range, text)] if cursor < range.start + text.len() => blank(&text[..cursor.saturating_sub(range.start)]),
+                    [(_, text)] => blank(text) && self.view().cursor == self.file().text.end(self.pos().line as usize),
+                    _ => false,
+                };
             }
-            Transaction::BreakInsert => self.keys.indented = false,
+            Transaction::BreakInsert => (self.keys.indented, self.keys.repeats) = (false, false),
             Transaction::End => {
                 let at = self.view().cursor;
                 let (mut end, mut empty_lines) = (at, 0);
@@ -821,6 +846,10 @@ impl Core {
 
     /// Enter in insert mode: the new line starts where the line does.
     pub(crate) fn new_line(&mut self) -> Did {
+        if self.pairs() && self.between(true).is_some() {
+            self.keys.exact = true;
+            return self.host_edit(OPEN_BETWEEN);
+        }
         let Some((changes, _)) = self.own_edit(NEW_LINE, 1) else { return Did::Failed };
         match &changes[..] {
             // (vimlet knows this as typed text, which `3i` repeats.)
@@ -891,6 +920,28 @@ impl Core {
                 let before = if self.keys.indented { start } else { cursor };
                 let indent = &indent[..indent.len().min(cursor - start)];
                 Some((vec![(before..cursor + after, format!("\n{indent}"))], before + 1 + indent.len()))
+            }
+            OPEN_BETWEEN if self.between(true).is_some() => {
+                let indent = self.indentation(cursor);
+                let of = self.file().indent;
+                let inner = of.blanks(of.cells(&indent) + of.width());
+                Some((vec![(cursor..cursor, format!("\n{inner}\n{indent}"))], cursor + 1 + inner.len()))
+            }
+            OPEN_BETWEEN => self.own_edit(NEW_LINE, count),
+            UNPAIR if cursor == 0 => Some((Vec::new(), 0)),
+            UNPAIR => {
+                let at = vimlet::TextSource::prev_grapheme(text, cursor);
+                Some((vec![(at..self.between(false).unwrap_or(cursor), String::new())], at))
+            }
+            _ if id & SURROUND != 0 => self.change_around(id, count),
+            _ if id >= PAIR => {
+                let (open, close) = *CLOSED.get((id - PAIR) as usize / 2)?;
+                if (id - PAIR).is_multiple_of(2) {
+                    return Some((vec![(cursor..cursor, format!("{open}{close}"))], cursor + open.len_utf8()));
+                }
+                // (It becomes what it is, as only an edit is repeated.)
+                let after = cursor + close.len_utf8();
+                Some((vec![(cursor..if text.chars_from(cursor).next() == Some(close) { after } else { cursor }, close.to_string())], after))
             }
             _ => None,
         }
@@ -1024,6 +1075,11 @@ impl Core {
                 let to = self.keys.to;
                 HostOutcome::Target(ResolvedRange::character(to, to))
             }
+            Target::Leap => match self.place_target(self.keys.to) {
+                HostOutcome::Target(range) => HostOutcome::RememberedTarget { range, replay: Target::LeapAgain.request() },
+                outcome => outcome,
+            },
+            Target::LeapAgain => self.leap_again(count),
             Target::RowDown | Target::RowUp => self.at(|core| core.rows_away(target == Target::RowUp, count)),
             Target::Top | Target::Middle | Target::Bottom => {
                 let line = self.screen_line(match target { Target::Top => 'H', Target::Middle => 'M', _ => 'L' }, count);
@@ -1134,7 +1190,7 @@ impl Core {
         }
     }
 
-    fn place_target(&mut self, at: usize) -> HostOutcome {
+    pub(crate) fn place_target(&mut self, at: usize) -> HostOutcome {
         if !self.keys.operating {
             return HostOutcome::Target(ResolvedRange::character(at, at));
         }

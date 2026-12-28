@@ -11,6 +11,7 @@ mod files;
 mod frame;
 mod headings;
 mod keymaps;
+mod memory;
 mod recovery;
 mod scripts;
 
@@ -32,6 +33,8 @@ pub struct Start {
     pub folder: PathBuf,
     /// Where copies of unsaved text go.
     pub recovery: PathBuf,
+    /// A file of its own: which files were open last, and where the cursor was in each.
+    pub files: PathBuf,
     /// Where each language server's log is.
     pub logs: PathBuf,
     /// The plugins that the app has: the files' names, and what is in them. One of the same name

@@ -14,14 +14,12 @@ use ui::fonts::GridFonts;
 use ui::links::{self, Target};
 use ui::popup::PopupTheme;
 use ui::problems::{self, Scope};
-use ui::quit_confirm::{self, Busy, Program};
 use ui::renderer::{rgb, GridRenderer};
 use ui::scrollbar;
 use ui::style::Chrome;
 use ui::terminal_view::{self, TerminalView};
 use ui::{side_bar, tree_view};
 
-use super::dialogs::Question;
 use super::Window;
 use crate::config;
 use crate::menu::Act;
@@ -407,26 +405,6 @@ impl Window {
         }
     }
 
-    /// Close everything, unless there is something to be asked first.
-    pub(super) fn quit(&mut self) {
-        if !self.typing_done() {
-            return;
-        }
-        match self.what_ends() {
-            Some(what) => self.ask(Question::Quit(format!("{what}."))),
-            None => self.send(Command::Quit(ed_proto::Unsaved::Ask)),
-        }
-    }
-
-    /// What runs and would end with the window, if that is to be asked about.
-    pub(super) fn what_ends(&self) -> Option<String> {
-        let busy = |view: &&TerminalView| view.terminal().is_running() && !view.terminal().at_shell_prompt();
-        let views = self.bottom.panel.tabs.tabs.iter().filter_map(|t| self.bottom.panel.views.get(&t.id));
-        let terminals = views.filter(busy).map(|v| Program { name: v.foreground_process().unwrap_or_default(), folder: None }).collect();
-        let busy = Busy { agents: self.agents.panel.busy(), terminals };
-        quit_confirm::what_ends(&busy, self.config.agent.confirm_quit, self.config.terminal.confirm_quit)
-    }
-
     // Problems.
 
     pub(super) fn set_problems(&mut self, files: &[(PathBuf, Vec<Diagnostic>)]) {
@@ -624,7 +602,7 @@ mod tests {
     fn the_keyboard_comes_in_at_the_nearest_split() {
         let at = |n, x: f32, y: f32| {
             let rect = Rect::from_min_size(Pos2::new(x, y), egui::Vec2::splat(100.0));
-            Placed { view: ViewId(n), text: rect, header: rect }
+            Placed { view: ViewId(n), text: rect, header: rect, edge: rect.max.x }
         };
         // 1 | 2
         // 1 | 3

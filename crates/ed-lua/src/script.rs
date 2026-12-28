@@ -10,7 +10,7 @@ use mlua::{Function, Lua, Value};
 
 use crate::ed::{Desk, Ed};
 use crate::sandbox::{wrong, Sandbox};
-use crate::{fields, strings, text};
+use crate::{desc, fields, strings, text};
 
 /// A file in `plugins`, and what it adds. Everything is known by its place in its list.
 pub struct Plugin {
@@ -24,12 +24,14 @@ pub struct Plugin {
 /// What a plugin adds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Adds {
-    pub commands: Vec<(String, Lines)>,
-    pub operators: Vec<String>,
-    /// `i` or `a`, and another key.
-    pub objects: Vec<String>,
-    /// The modes, and the keys.
-    pub keymaps: Vec<(String, String)>,
+    /// The name, the lines it is for when none are given, and what it does.
+    pub commands: Vec<(String, Lines, String)>,
+    /// The keys, and what it does.
+    pub operators: Vec<(String, String)>,
+    /// The same: `i` or `a`, and another key.
+    pub objects: Vec<(String, String)>,
+    /// The modes, the keys, and what it does.
+    pub keymaps: Vec<(String, String, String)>,
     /// How many `before_save` there are.
     pub saves: usize,
 }
@@ -120,49 +122,57 @@ fn register(lua: &Lua, made: &Rc<RefCell<Option<(Adds, Functions)>>>) -> mlua::R
         let (Some(name), Some(function)) = (text(&name), function.as_function()) else {
             return Err(wrong(lua, "command takes a name, options, and a function, as in command(\"SortLines\", { range = \"whole file\" }, function(ed, args) … end)"));
         };
-        let mut lines = Lines::None;
+        let (mut lines, mut what) = (Lines::None, String::new());
         for (key, value) in if options.is_nil() { Vec::new() } else { fields(&options).ok_or_else(|| wrong(lua, "command: the options are a table, such as { range = \"line\" }"))? } {
             lines = match (key.as_str(), text(&value).as_deref()) {
+                ("desc", Some(text)) => {
+                    what = text.to_owned();
+                    continue;
+                }
+                ("desc", _) => return Err(wrong(lua, "command: desc says what it does, in a few words")),
                 ("range", Some("whole file")) => Lines::All,
                 ("range", Some("line")) => Lines::Cursor,
                 ("range", _) => return Err(wrong(lua, "command: range is \"whole file\" or \"line\", the lines it is for when none are given")),
-                _ => return Err(wrong(lua, &format!("command: there is no option {key} (but range)"))),
+                _ => return Err(wrong(lua, &format!("command: there is no option {key} (but range and desc)"))),
             };
         }
         add(lua, &to, |adds, functions| {
-            adds.commands.push((name, lines));
+            adds.commands.push((name, lines, what));
             functions.commands.push(function.clone());
         })
     })?)?;
     let to = made.clone();
-    globals.set("operator", lua.create_function(move |lua, (keys, function): (Value, Value)| {
+    globals.set("operator", lua.create_function(move |lua, (keys, function, options): (Value, Value, Value)| {
+        let what = desc(&options).map_err(|what| wrong(lua, &format!("operator: {what}")))?;
         let (Some(keys), Some(function)) = (text(&keys), function.as_function()) else {
             return Err(wrong(lua, "operator takes its keys and a function, as in operator(\"gc\", function(ed, range) … end)"));
         };
         add(lua, &to, |adds, functions| {
-            adds.operators.push(keys);
+            adds.operators.push((keys, what));
             functions.operators.push(function.clone());
         })
     })?)?;
     let to = made.clone();
-    globals.set("textobject", lua.create_function(move |lua, (object, function): (Value, Value)| {
+    globals.set("textobject", lua.create_function(move |lua, (object, function, options): (Value, Value, Value)| {
+        let what = desc(&options).map_err(|what| wrong(lua, &format!("textobject: {what}")))?;
         let object = text(&object).filter(|o| matches!(&keys(o)[..], [Key::Char('i' | 'a'), other] if !matches!(other, Key::Esc)));
         let (Some(object), Some(function)) = (object, function.as_function()) else {
             return Err(wrong(lua, "textobject takes i or a with another key, and a function, as in textobject(\"il\", function(ed) … return range end)"));
         };
         add(lua, &to, |adds, functions| {
-            adds.objects.push(object);
+            adds.objects.push((object, what));
             functions.objects.push(function.clone());
         })
     })?)?;
     let to = made.clone();
-    globals.set("keymap", lua.create_function(move |lua, (modes, keys, function): (Value, Value, Value)| {
+    globals.set("keymap", lua.create_function(move |lua, (modes, keys, function, options): (Value, Value, Value, Value)| {
+        let what = desc(&options).map_err(|what| wrong(lua, &format!("keymap: {what}")))?;
         let modes = crate::modes(&modes);
         let (Some(modes), Some(keys), Some(function)) = (modes, text(&keys), function.as_function()) else {
             return Err(wrong(lua, "a plugin's keymap takes the modes (n, i, v), the keys, and a function (init.lua's are for keys that stand for others)"));
         };
         add(lua, &to, |adds, functions| {
-            adds.keymaps.push((modes.replace('x', "v"), keys));
+            adds.keymaps.push((modes.replace('x', "v"), keys, what));
             functions.keymaps.push(function.clone());
         })
     })?)?;

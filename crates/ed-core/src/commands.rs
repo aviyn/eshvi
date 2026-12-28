@@ -2,98 +2,140 @@
 
 use std::ops::Range;
 
-use ed_proto::{Design, Key, Lines, Pane, Pos, Signal};
+use ed_proto::{Design, Key, Lines, List, Pane, Pos, Signal};
 use vimlet::{Register, Shape};
 
 use crate::ex::{self, Address, Base};
 use crate::file::Selected;
 use crate::registers::Name;
 use crate::scripts::Call;
-use ed_proto::Side;
 use crate::{search, Ask, Core, Grep, Languages, Macro, OnChange, Out, Panel};
 
-/// The names, and the shortest way to write each.
-const NAMES: &[(&str, &str)] = &[
-    ("write", "w"),
-    ("wall", "wa"),
-    ("wq", "wq"),
-    ("xit", "x"),
-    ("quit", "q"),
-    ("close", "clo"),
-    ("qall", "qa"),
-    ("quitall", "quita"),
-    ("edit", "e"),
-    ("bnext", "bn"),
-    ("bprevious", "bp"),
-    ("split", "sp"),
-    ("vsplit", "vs"),
-    ("only", "on"),
-    ("substitute", "s"),
-    ("delete", "d"),
-    ("move", "m"),
-    ("copy", "co"),
-    ("t", "t"),
-    ("sort", "sor"),
-    ("normal", "norm"),
-    ("nohlsearch", "noh"),
-    ("set", "se"),
-    ("PickFiles", "PickFiles"),
-    ("PickGrep", "PickGrep"),
-    ("PickGrepWord", "PickGrepWord"),
-    ("PickGrepOpen", "PickGrepOpen"),
-    ("PickSymbols", "PickSymbols"),
-    ("PickProjectSymbols", "PickProjectSymbols"),
-    ("PickProblems", "PickProblems"),
-    ("Explorer", "Explorer"),
-    ("Outline", "Outline"),
-    ("Preview", "Preview"),
-    ("SourceControl", "SourceControl"),
-    ("Panel", "Panel"),
-    ("Terminal", "Terminal"),
-    ("TerminalNew", "TerminalNew"),
-    ("Problems", "Problems"),
-    ("GitOutput", "GitOutput"),
-    ("Agent", "Agent"),
-    ("AgentNew", "AgentNew"),
-    ("AgentMaximize", "AgentMaximize"),
-    ("AgentSend", "AgentSend"),
-    ("AgentDiff", "AgentDiff"),
-    ("NextChange", "NextChange"),
-    ("PreviousChange", "PreviousChange"),
-    ("StageChange", "StageChange"),
-    ("UndoChange", "UndoChange"),
-    ("Rename", "Rename"),
-    ("Format", "Format"),
-    ("CodeActions", "CodeActions"),
-    ("LspInfo", "LspInfo"),
-    ("LspRestart", "LspRestart"),
-    ("LspLog", "LspLog"),
-    ("Hierarchy", "Hierarchy"),
-    ("DesignSearch", "DesignSearch"),
-    ("TraceDrivers", "TraceDrivers"),
-    ("TraceLoads", "TraceLoads"),
-    ("DriverEndpoints", "DriverEndpoints"),
-    ("LoadEndpoints", "LoadEndpoints"),
-    ("DesignUp", "DesignUp"),
-    ("DesignSelect", "DesignSelect"),
-    ("DesignTop", "DesignTop"),
-    ("DesignBuild", "DesignBuild"),
-    ("AddToWaves", "AddToWaves"),
-    ("OpenWaveform", "OpenWaveform"),
-    ("TSInstall", "TSInstall"),
-    ("TSUpdate", "TSUpdate"),
-    ("TSUninstall", "TSUninstall"),
-    ("lua", "lua"),
-    ("macro", "mac"),
-    ("ConfigReload", "ConfigReload"),
+/// Whether a command takes something after its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Takes {
+    Nothing,
+    Maybe,
+    /// It does nothing without.
+    Something,
+}
+
+/// A `:` command, for a list of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct About {
+    pub name: String,
+    pub takes: Takes,
+    /// It can be given lines, such as those selected.
+    pub lines: bool,
+    pub what: String,
+}
+
+use Takes::{Maybe, Nothing, Something};
+
+/// The names, the shortest way to write each, and what they do.
+pub const NAMES: &[(&str, &str, Takes, &str)] = &[
+    ("write", "w", Maybe, "Save the file"),
+    ("wall", "wa", Nothing, "Save all files"),
+    ("wq", "wq", Maybe, "Save the file and close it"),
+    ("xit", "x", Maybe, "Save the file if it was changed, and close it"),
+    ("quit", "q", Nothing, "Close the split, or the file if it is its last"),
+    ("close", "clo", Nothing, "Close the split; its file stays open"),
+    ("qall", "qa", Nothing, "Quit"),
+    ("quitall", "quita", Nothing, "Quit"),
+    ("edit", "e", Maybe, "Open a file, or read this one again"),
+    ("bnext", "bn", Nothing, "The next tab"),
+    ("bprevious", "bp", Nothing, "The previous tab"),
+    ("bdelete", "bd", Nothing, "Close the file, in all splits"),
+    ("split", "sp", Maybe, "A split below, with this file or another"),
+    ("vsplit", "vs", Maybe, "A split beside this one, with this file or another"),
+    ("only", "on", Nothing, "Close the other splits"),
+    ("substitute", "s", Something, "Replace what a pattern matches: s/old/new/g"),
+    ("delete", "d", Maybe, "Delete lines"),
+    ("move", "m", Something, "Move lines to after a line"),
+    ("copy", "co", Something, "Copy lines to after a line"),
+    ("t", "t", Something, "Copy lines to after a line"),
+    ("sort", "sor", Maybe, "Sort lines"),
+    ("normal", "norm", Something, "Type keys, on each of the lines given"),
+    ("nohlsearch", "noh", Nothing, "Don't mark what was searched for any more"),
+    ("set", "se", Something, "Change an option: set number"),
+    ("PickFiles", "PickFiles", Nothing, "Go to a file"),
+    ("PickOpen", "PickOpen", Nothing, "Go to an open file"),
+    ("PickRecent", "PickRecent", Nothing, "Go to a file that was open before"),
+    ("PickFolders", "PickFolders", Nothing, "Open a folder that was open before"),
+    ("PickGitFiles", "PickGitFiles", Nothing, "Go to a file that git knows"),
+    ("PickGrep", "PickGrep", Maybe, "Search in files"),
+    ("PickGrepWord", "PickGrepWord", Nothing, "Search in files for the word or the selection"),
+    ("PickGrepOpen", "PickGrepOpen", Nothing, "Search in the open files"),
+    ("PickLines", "PickLines", Nothing, "Go to a line of the file"),
+    ("PickSymbols", "PickSymbols", Nothing, "Go to a name in the file"),
+    ("PickProjectSymbols", "PickProjectSymbols", Nothing, "Go to a name in the project"),
+    ("PickProblems", "PickProblems", Nothing, "Go to a problem"),
+    ("PickMarks", "PickMarks", Nothing, "Go to a mark"),
+    ("PickJumps", "PickJumps", Nothing, "Go back to a place"),
+    ("PickRegisters", "PickRegisters", Nothing, "Paste a register"),
+    ("PickKeymaps", "PickKeymaps", Nothing, "The keymaps, and what they do"),
+    ("PickUndo", "PickUndo", Nothing, "Go back to before a change, or after one again"),
+    ("PickCommands", "PickCommands", Nothing, "Everything that can be done"),
+    ("PickCommandHistory", "PickCommandHistory", Nothing, "Do a : command again"),
+    ("PickSearchHistory", "PickSearchHistory", Nothing, "Search for something again"),
+    ("PickFileHistory", "PickFileHistory", Nothing, "The commits that changed the file"),
+    ("PickLineHistory", "PickLineHistory", Nothing, "The commits that changed the line"),
+    ("PickThemes", "PickThemes", Nothing, "Choose the colors"),
+    ("PickAgain", "PickAgain", Nothing, "The last list again, as it was left"),
+    ("Keys", "Keys", Nothing, "Show what can be typed"),
+    ("Explorer", "Explorer", Nothing, "Show the explorer, or hide it"),
+    ("Outline", "Outline", Maybe, "Show what the file defines, or hide it"),
+    ("Preview", "Preview", Maybe, "Show Markdown as a page, or as text"),
+    ("SourceControl", "SourceControl", Nothing, "Show Source Control, or hide it"),
+    ("Panel", "Panel", Nothing, "Show the panel at the bottom, or hide it"),
+    ("Terminal", "Terminal", Nothing, "Show the terminals, or hide them"),
+    ("TerminalNew", "TerminalNew", Nothing, "Another terminal"),
+    ("Problems", "Problems", Nothing, "Show the problems, or hide them"),
+    ("GitOutput", "GitOutput", Nothing, "Show what git said, or hide it"),
+    ("Agent", "Agent", Nothing, "Show the agent, or hide it"),
+    ("AgentNew", "AgentNew", Nothing, "Another agent"),
+    ("AgentMaximize", "AgentMaximize", Nothing, "Give the agent the splits' room, or take it back"),
+    ("AgentSend", "AgentSend", Nothing, "Send the file or the selection to the agent"),
+    ("AgentDiff", "AgentDiff", Nothing, "Show the edit that the agent waits for an answer about"),
+    ("NextChange", "NextChange", Nothing, "The next change since the last commit"),
+    ("PreviousChange", "PreviousChange", Nothing, "The previous change since the last commit"),
+    ("StageChange", "StageChange", Nothing, "Stage the change at the cursor"),
+    ("UndoChange", "UndoChange", Nothing, "Undo the change at the cursor"),
+    ("Rename", "Rename", Something, "Rename what is at the cursor, wherever it is used"),
+    ("Format", "Format", Nothing, "Format the file"),
+    ("CodeActions", "CodeActions", Nothing, "What can be done about the cursor's place"),
+    ("LspInfo", "LspInfo", Nothing, "The language servers for this file"),
+    ("LspRestart", "LspRestart", Nothing, "Start this file's language servers again"),
+    ("LspLog", "LspLog", Nothing, "Open what the language servers said"),
+    ("Hierarchy", "Hierarchy", Nothing, "Show the design's hierarchy, or hide it"),
+    ("DesignSearch", "DesignSearch", Nothing, "Go to something in the design"),
+    ("TraceDrivers", "TraceDrivers", Nothing, "What drives the signal at the cursor"),
+    ("TraceLoads", "TraceLoads", Nothing, "What the signal at the cursor drives"),
+    ("DriverEndpoints", "DriverEndpoints", Nothing, "Where what drives the signal starts"),
+    ("LoadEndpoints", "LoadEndpoints", Nothing, "Where what the signal drives ends"),
+    ("DesignUp", "DesignUp", Nothing, "Where this module is used"),
+    ("DesignSelect", "DesignSelect", Nothing, "Choose which instance of this module is meant"),
+    ("DesignTop", "DesignTop", Maybe, "Choose the design's top module"),
+    ("DesignBuild", "DesignBuild", Something, "Read the design from a build file"),
+    ("AddToWaves", "AddToWaves", Nothing, "Add the signal at the cursor to the waveforms"),
+    ("OpenWaveform", "OpenWaveform", Something, "Open a file with waveforms"),
+    ("TSInstall", "TSInstall", Something, "Get the colors of a language"),
+    ("TSUpdate", "TSUpdate", Maybe, "Get newer colors for languages"),
+    ("TSUninstall", "TSUninstall", Something, "Remove the colors of a language"),
+    ("lua", "lua", Something, "Run Lua"),
+    ("macro", "mac", Something, "save, run, edit or list macros"),
+    ("ConfigReload", "ConfigReload", Nothing, "Read the settings and plugins again"),
 ];
+
+/// Those that lines can be given to.
+pub const OF_LINES: &[&str] = &["substitute", "delete", "move", "copy", "t", "sort", "normal", "PickGrepWord", "AgentSend", "CodeActions"];
 
 /// Those that only change the file's text, which is all that a plugin may do.
 const OF_TEXT: &[&str] = &["substitute", "delete", "move", "copy", "t", "sort", "normal", "nohlsearch"];
 
 /// The command that `name` is, or is short for.
-fn built_in(name: &str) -> Option<&'static str> {
-    NAMES.iter().find(|(long, short)| long.starts_with(name) && name.len() >= short.len()).map(|(long, _)| *long)
+pub fn built_in(name: &str) -> Option<&'static str> {
+    NAMES.iter().find(|(long, short, ..)| long.starts_with(name) && name.len() >= short.len()).map(|(long, ..)| *long)
 }
 
 /// Whether a plugin's command or a macro can have this name, or why not.
@@ -142,7 +184,7 @@ impl Core {
             Some((from, to)) => from.saturating_sub(1)..to.max(1),
             None => here..here + 1,
         };
-        if lines.is_some() && !matches!(*name, "substitute" | "delete" | "move" | "copy" | "t" | "sort" | "normal" | "PickGrepWord" | "AgentSend" | "CodeActions") {
+        if lines.is_some() && !OF_LINES.contains(name) {
             return Err(format!(":{name} takes no lines"));
         }
         // (A closed fold is all of its lines.)
@@ -181,8 +223,14 @@ impl Core {
             },
             "bnext" => drop(self.go_to_tab(None, 1)),
             "bprevious" => drop(self.go_to_tab(None, -1)),
+            "bdelete" => {
+                if !command.bang {
+                    self.keep_changes(file)?;
+                }
+                self.close_file(file);
+            }
             "split" | "vsplit" => {
-                let side = if *name == "split" { Side::Up } else { Side::Left };
+                let side = self.options.side(*name == "vsplit");
                 match path() {
                     Some(path) => self.ask_for(Out::Open { path, split: Some(side), at: None }),
                     None => self.split(side),
@@ -225,6 +273,24 @@ impl Core {
             "PickSymbols" => drop(self.ask(Ask::Symbols)),
             "PickProjectSymbols" => drop(self.ask(Ask::ProjectSymbols)),
             "PickProblems" => drop(self.ask(Ask::Problems)),
+            "PickOpen" => self.out.push(Out::List(List::OpenFiles)),
+            "PickRecent" => self.out.push(Out::List(List::RecentFiles)),
+            "PickFolders" => self.out.push(Out::List(List::RecentFolders)),
+            "PickGitFiles" => self.out.push(Out::List(List::GitFiles)),
+            "PickLines" => self.out.push(Out::List(List::Lines)),
+            "PickMarks" => self.out.push(Out::List(List::Marks)),
+            "PickJumps" => self.out.push(Out::List(List::Jumps)),
+            "PickRegisters" => self.out.push(Out::List(List::Registers)),
+            "PickKeymaps" => self.out.push(Out::List(List::Keymaps)),
+            "PickUndo" => self.out.push(Out::List(List::Undo)),
+            "PickCommands" => self.out.push(Out::List(List::Commands)),
+            "PickCommandHistory" => self.out.push(Out::List(List::CommandHistory)),
+            "PickSearchHistory" => self.out.push(Out::List(List::SearchHistory)),
+            "PickFileHistory" => self.out.push(Out::List(List::FileHistory)),
+            "PickLineHistory" => self.out.push(Out::List(List::LineHistory)),
+            "PickThemes" => self.out.push(Out::List(List::Themes)),
+            "PickAgain" => self.out.push(Out::List(List::Again)),
+            "Keys" => self.out.push(Out::NextKeys),
             "Explorer" => self.out.push(Out::Panel(Panel::Explorer)),
             "Outline" => {
                 let what = match words {
@@ -609,6 +675,7 @@ impl Core {
             }
             (options.indent, options.look) = (self.options.indent, self.options.look);
             self.options = options;
+            self.registers.shared = options.clipboard;
             message.into_iter().for_each(|m| self.say(m));
         }
         Ok(())

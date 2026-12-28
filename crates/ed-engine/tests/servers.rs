@@ -143,6 +143,10 @@ fn places_one_or_several() {
     app.until("it says so", |a| message(a, "No definition found"));
     app.keys("gI");
     app.until("it says so", |a| message(a, "No implementation found"));
+    app.keys("gy");
+    app.until("it says so", |a| message(a, "No type definition found"));
+    app.keys("gD");
+    app.until("it says so", |a| message(a, "No declaration found"));
 }
 
 #[test]

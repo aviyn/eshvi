@@ -1,18 +1,15 @@
-//! What is around the text: the explorer, the tabs, the status bar and the file picker.
+//! What is around the text: the explorer, the tabs, and the status bar.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use ed_proto::{Command, Do, FileId, Grep, Mode, Pos, Side, Tab, Unsaved};
+use ed_proto::{Command, Do, FileId, Mode, Side, Tab, Unsaved};
 use egui::{Pos2, Rect, Sense, Vec2};
-use lists::{PickerItem, PickerOpen};
 use ui::decorations::DecoColors;
 use ui::explorer_view::{self, ExplorerColors, ExplorerView};
 use ui::file_dialog::Purpose;
 use ui::focus::Focus;
 use ui::icons::IconTheme;
-use ui::picker::{self, CodeTheme, Look, Subject};
 use ui::popup::PopupTheme;
-use ui::renderer::CellMetrics;
 use ui::scm_view::ScmView;
 use ui::side_bar::{self, SideView};
 use ui::status_bar::{self, Palette};
@@ -20,8 +17,8 @@ use ui::style::{self, Chrome, Glyph};
 use ui::tab_strip::{cut_title, paint_tab, show_strip_tooltip, tab_width, TabLook};
 
 use super::editing::Drag;
-use super::help::query_id;
 use super::{Window, NO_NAME};
+use crate::menu::Act;
 
 /// What a tab says: the file's name, and the folder it is in where two have the same.
 fn labels(tabs: &[Tab]) -> Vec<String> {
@@ -140,7 +137,7 @@ impl Window {
                 self.open_beside(path, Side::Right);
             }
             Action::FocusEditor => self.set_focus(Focus::Editor),
-            Action::OpenFolder(path) | Action::ParentFolder(path) => self.show_folder(ctx, path),
+            Action::OpenFolder(path) | Action::ParentFolder(path) => self.open_folder(ctx, path),
             Action::PickFolder => self.wanted = Some(Purpose::OpenFolder),
             Action::PickAddFolder => self.wanted = Some(Purpose::AddFolder),
             Action::AddFolder(path) => self.add_folder(ctx, &path),
@@ -283,7 +280,12 @@ impl Window {
             position: format!("{line}:{column}"),
             held: self.held.1,
         };
-        let hits = status_bar::paint(&painter, rect, &bar, &Palette::of(chrome), &font, &mut self.icons);
+        let pal = Palette::of(chrome);
+        // At the right end is the button for the keys.
+        let button = Rect::from_min_max(Pos2::new(rect.max.x - rect.height() - 4.0, rect.min.y), rect.max);
+        painter.rect_filled(rect, 0.0, pal.bg);
+        painter.hline(rect.x_range(), rect.min.y + 0.5, egui::Stroke::new(ui::style::HAIRLINE, pal.border));
+        let hits = status_bar::paint(&painter, Rect::from_min_max(rect.min, Pos2::new(button.min.x, rect.max.y)), &bar, &pal, &font, &mut self.icons);
         self.held.1 = hits.held;
         // (Its buttons are over this.)
         self.drags_panel(ui, rect, "status");
@@ -306,159 +308,21 @@ impl Window {
                 show_strip_tooltip(ui.ctx(), counts, "Problems (⇧⌘M)");
             }
         }
+        let resp = ui.interact(button, egui::Id::unique("eshvi-next-keys-button"), Sense::CLICK);
+        let fill = Rect::from_center_size(button.center() - Vec2::new(2.0, 0.0), Vec2::splat(rect.height() - 4.0));
+        ui::style::paint_button_fill(&painter, fill, &chrome, pal.bg, resp.hovered(), self.next_keys.is_some());
+        ui::style::paint_icon(&painter, ui::style::Icon::Keyboard, fill.center(), (font.size * 1.05).round(), chrome.fg);
+        if resp.clicked() {
+            self.act(&ui.ctx().clone(), Act::NextKeys);
+        }
+        if resp.hovered() {
+            show_strip_tooltip(ui.ctx(), button, "Keys (⇧⌘K)");
+        }
         // What the language servers are at, where there is room between the two sides.
         if let Some(work) = self.help.progress.first().filter(|_| hits.right_start - hits.left_end > 100.0) {
             let at = Pos2::new(hits.left_end + 18.0, rect.center().y);
             let text = format!("{}: {}", work.server, work.task);
             status_bar::paint_work(&painter, at, hits.right_start - 60.0, chrome.fg, &chrome, font, work.percent, &text);
-        }
-    }
-
-    // The pickers of files, and of what is in them.
-
-    pub(super) fn pick_files(&mut self, ctx: &egui::Context) {
-        let Some(cwd) = self.folder_to_search() else { return };
-        self.pickers += 1;
-        self.help.unsaved.clear();
-        let folders = self.explorer.folders();
-        // The open files come first, but not the one that shows.
-        let current = self.active_tab().and_then(|t| t.path.clone());
-        self.offered = self.tabs.iter().filter_map(|t| t.path.clone()).filter(|p| Some(p) != current.as_ref()).collect();
-        let items = self.offered.iter().map(|p| PickerItem {
-            text: ui::folders::shown(p, &cwd, &folders).unwrap_or_else(|| p.display().to_string()),
-            path: Some(p.to_string_lossy().into_owned()),
-            group: Some("buffer".into()),
-            ..PickerItem::default()
-        });
-        let open = PickerOpen {
-            id: self.pickers,
-            title: "Go to file".into(),
-            source: "smart".into(),
-            items: items.collect(),
-            folders: folders.into_iter().filter(|(_, f)| *f != cwd).collect(),
-            cwd: cwd.to_string_lossy().into_owned(),
-            files: true,
-            multi: true,
-            exclude: current.map(|p| p.to_string_lossy().into_owned()),
-            preview: true,
-            ..PickerOpen::default()
-        };
-        self.picker.open_gated(ctx, open, &|_| true);
-    }
-
-    /// The folder that the pickers look in; without one, that is said.
-    fn folder_to_search(&mut self) -> Option<PathBuf> {
-        let cwd = self.folder.clone().or_else(|| self.explorer.active().map(Path::to_path_buf));
-        if cwd.is_none() {
-            self.editor.push_message("wmsg", "There is no folder to look for files in. File › Open Folder… opens one.");
-        }
-        cwd
-    }
-
-    /// Search in files. (What is unsaved in them isn't searched.)
-    pub(super) fn grep(&mut self, ctx: &egui::Context, what: Grep) {
-        let (title, query, literal, open_only) = match what {
-            Grep::Pattern(pattern) => ("Grep", pattern, false, false),
-            Grep::Text(text) => ("Grep word", text, true, false),
-            Grep::OpenFiles => ("Grep open files", String::new(), false, true),
-        };
-        let only: Option<Vec<String>> = open_only.then(|| self.tabs.iter().filter_map(|t| t.path.as_ref()).map(|p| p.to_string_lossy().into_owned()).collect());
-        let cwd = match &only {
-            Some(files) if files.is_empty() => return self.editor.push_message("wmsg", "No open file has a name yet"),
-            // (They are known without a folder.)
-            Some(_) => self.folder.clone().unwrap_or_else(|| self.folders.home().to_owned()),
-            None => match self.folder_to_search() {
-                Some(cwd) => cwd,
-                None => return,
-            },
-        };
-        self.pickers += 1;
-        self.help.unsaved.clear();
-        self.offered.clear();
-        let open = PickerOpen {
-            id: self.pickers,
-            title: title.into(),
-            source: "grep".into(),
-            folders: self.explorer.folders().into_iter().filter(|(_, f)| *f != cwd).collect(),
-            cwd: cwd.to_string_lossy().into_owned(),
-            multi: true,
-            preview: true,
-            query,
-            literal,
-            grep_files: only,
-            ..PickerOpen::default()
-        };
-        self.picker.open_gated(ctx, open, &|_| true);
-    }
-
-    pub(super) fn show_picker(&mut self, ctx: &egui::Context, metrics: CellMetrics) {
-        // (A question comes first.)
-        if !self.picker.is_open() || !self.questions.is_empty() {
-            return;
-        }
-        let theme = PopupTheme::from_editor(&self.editor);
-        let deco = DecoColors::from_editor(&self.editor);
-        let colors = self.colors();
-        let look = Look {
-            theme: &theme,
-            chrome: &Chrome::from_editor(&self.editor),
-            fonts: &self.fonts,
-            metrics,
-            area: self.room,
-            code: &CodeTheme::from_editor(&self.editor, theme.accent),
-            problems: [deco.error, deco.warning, deco.info],
-            preview: self.config.picker.preview,
-            syntax: Some(&colors),
-        };
-        for action in self.picker.show(ctx, &look, &mut self.icons) {
-            self.picked(ctx, action);
-        }
-    }
-
-    fn picked(&mut self, ctx: &egui::Context, action: picker::Action) {
-        use picker::Action;
-        match action {
-            Action::Opened(id) => self.picker.typed(ctx, id, &[]),
-            Action::Preview { request, .. } => {
-                if let Subject::Path(path) = request.key {
-                    let text = self.help.unsaved.iter().find(|(p, _)| p.as_os_str() == path.as_str()).map(|(_, text)| text.clone());
-                    self.previews.ask(request.req, path, text, request.lnum, self.theme.clone());
-                }
-            }
-            Action::Cancel(_) => self.picker.close(),
-            Action::Accept { id, chosen, .. } if self.picker.id() == Some(id) && self.design_picker == Some(id) => {
-                self.picker.close();
-                self.design_picker = None;
-                self.design.chosen(chosen.first().and_then(|c| c.idx?.checked_sub(1)));
-            }
-            Action::Accept { id, chosen, .. } if self.picker.id() == Some(id) && self.action_picker.is_some_and(|(p, _)| p == id) => {
-                self.picker.close();
-                self.go_to_text();
-                let chosen = chosen.first().and_then(|c| c.idx?.checked_sub(1));
-                if let (Some((_, id)), Some(index)) = (self.action_picker.take(), chosen) {
-                    self.send(Command::RunAction { id, index });
-                }
-            }
-            Action::Accept { id, chosen, how } if self.picker.id() == Some(id) => {
-                self.picker.close();
-                self.go_to_text();
-                // (Several, "quickfix", are opened: there is no such list yet.)
-                for file in chosen {
-                    let own = file.idx.and_then(|i| self.offered.get(i.checked_sub(1)?).cloned());
-                    let Some(path) = file.path.map(Into::into).or(own) else { continue };
-                    let at = file.lnum.map(|l| Pos::new(l.saturating_sub(1) as u32, file.col.unwrap_or(1).saturating_sub(1) as u32));
-                    let beside = match how {
-                        "vsplit" => Some(Side::Right),
-                        "split" => Some(Side::Down),
-                        _ => None,
-                    };
-                    let beside = beside.zip(self.frame.as_ref()).map(|(side, f)| (f.active, side));
-                    self.send(Command::Open { path, at, beside });
-                }
-            }
-            Action::Query { id, gen, text } if self.design_picker == Some(id) => self.design.query(gen, &text),
-            Action::Query { id, gen, text } => self.send(Command::PickerQuery { id: query_id(id, gen), text }),
-            Action::Accept { .. } | Action::Selected { .. } => {}
         }
     }
 }
