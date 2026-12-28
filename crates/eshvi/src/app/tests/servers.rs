@@ -79,10 +79,9 @@ fn until_shown(w: &mut Win, part: &str) {
     }
 }
 
-/// For a picture: the cursor doesn't blink, and the bars are gone.
+/// For a picture: the bars are gone.
 pub(super) fn quiet(w: &mut Win) {
     let window = w.h.state_mut().as_mut().unwrap();
-    window.blink.enabled = false;
     window.scrollbars.mode = ui::scrollbar::Mode::Never;
     w.settle();
     std::thread::sleep(std::time::Duration::from_millis(200));

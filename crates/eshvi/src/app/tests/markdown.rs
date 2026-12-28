@@ -141,7 +141,9 @@ fn a_long_page_scrolls_by_itself_and_with_the_cursor() {
     w.event(Ev::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.0, -300.0), modifiers: Modifiers::NONE, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel });
     w.until("scrolled", |w| top(w) > 200);
     assert_eq!(w.w().active().unwrap().cursors[0].pos, Pos::default());
+    // (The engine's answer is there while the wheel still turns the page.)
     w.typed("G");
+    std::thread::sleep(std::time::Duration::from_millis(100));
     w.until("at the end", |w| top(w) > 1000 && w.outline_lines().len() == 3);
     assert!(shows(&w, "End"));
 }

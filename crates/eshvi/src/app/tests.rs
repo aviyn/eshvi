@@ -57,7 +57,10 @@ impl Home {
         let h = Harness::builder().with_size(Vec2::new(900.0, 500.0)).build_ui_state(
             move |ui, window: &mut Option<Window>| {
                 let ctx = ui.ctx().clone();
-                window.get_or_insert_with(|| Window::new(&ctx, Folders::under(&folders), opening.clone(), Box::new(Private::default()))).show(ui, None);
+                let window = window.get_or_insert_with(|| Window::new(&ctx, Folders::under(&folders), opening.clone(), Box::new(Private::default())));
+                // (A picture taken while it is off would differ.)
+                window.blink.enabled = false;
+                window.show(ui, None);
             },
             None,
         );
@@ -808,9 +811,8 @@ fn pictures() {
     let home = Home::new(&[("work/src/main.rs", rust), ("work/src/lib.rs", "pub mod a;\npub mod b;\n"), ("work/README.md", "# Eshvi\n\nSome text.\n"), ("work/Cargo.toml", "[package]\nname = \"work\"\n")]);
     let mut w = home.open(&["src/main.rs", "README.md"]);
     let quiet = |w: &mut Win| {
-        // (The cursor doesn't blink, and the bars are gone.)
+        // (The bars are gone.)
         let window = w.h.state_mut().as_mut().unwrap();
-        window.blink.enabled = false;
         window.scrollbars.mode = ui::scrollbar::Mode::Never;
         w.h.input_mut().events.push(Ev::PointerGone);
         w.settle();

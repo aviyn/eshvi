@@ -6,7 +6,7 @@
 //! rendered by egui_commonmark, code as in LSP hovers (`markdown.rs`),
 //! tables here (egui_commonmark's don't wrap: they scroll sideways).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -929,6 +929,14 @@ fn hidden(blocks: &[Block], open: &[bool], i: usize) -> bool {
     false
 }
 
+/// Whether the wheel only goes on by itself: nobody turned it in this frame, nor moved
+/// their fingers on a trackpad.
+fn coasts(input: &egui::InputState) -> bool {
+    !input.events.iter().any(|e| {
+        matches!(e, egui::Event::MouseWheel { phase: egui::TouchPhase::Move, source, .. } if *source != egui::MouseWheelSource::Momentum)
+    })
+}
+
 #[derive(Default)]
 pub struct Previews {
     /// This tab page's preview windows.
@@ -936,6 +944,9 @@ pub struct Previews {
     docs: HashMap<i64, Doc>,
     /// The source line each window last scrolled to.
     scrolled: HashMap<i64, usize>,
+    /// The windows that went after the cursor since the wheel was last turned: what is
+    /// left of that turn no longer moves them (`coasts`).
+    followed: HashSet<i64>,
     /// What each window shows, as the scroll bar wants it (`viewport`).
     views: HashMap<i64, (i64, i64, i64)>,
     /// Where the scroll bar was dragged to, for the next draw.
@@ -956,6 +967,7 @@ impl Previews {
     /// (Texts stay: Neovim sends one again only when it changed.)
     pub fn set_wins(&mut self, wins: Vec<PreviewWin>) {
         self.scrolled.retain(|w, _| wins.iter().any(|p| p.win == *w));
+        self.followed.retain(|w| wins.iter().any(|p| p.win == *w));
         self.views.retain(|w, _| wins.iter().any(|p| p.win == *w));
         self.drawn.retain(|w, _| wins.iter().any(|p| p.win == *w));
         self.wins = wins;
@@ -1043,7 +1055,18 @@ impl Previews {
             .scroll_source(if scrolls { egui::scroll_area::ScrollSource::MOUSE_WHEEL } else { egui::scroll_area::ScrollSource::NONE })
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
         // The wheel over it, or the scroll bar dragged: the user's scroll.
-        let mut by_user = scrolls && ui.input(|i| i.smooth_scroll_delta.y != 0.0) && ui.rect_contains_pointer(ui.max_rect());
+        let hovered = scrolls && ui.rect_contains_pointer(ui.max_rect());
+        // (egui gives up going to a block when the wheel moves the page in any frame of it,
+        // and a turn of the wheel lasts for several.)
+        if follow {
+            self.followed.insert(win);
+        } else if hovered && !ui.input(coasts) {
+            self.followed.remove(&win);
+        }
+        if hovered && self.followed.contains(&win) {
+            ui.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
+        }
+        let mut by_user = hovered && ui.input(|i| i.smooth_scroll_delta.y != 0.0);
         if let Some(top) = self.goto.remove(&win) {
             area = area.vertical_scroll_offset(top);
             by_user = true;
@@ -1527,6 +1550,68 @@ mod tests {
         }
         assert_eq!(seen[0], 1, "the top of the page");
         assert!(seen.windows(2).all(|w| w[0] < w[1]), "further down, further on: {seen:?}");
+    }
+
+    #[test]
+    fn a_page_follows_the_cursor_while_the_wheel_coasts() {
+        use egui::{MouseWheelSource as From, TouchPhase as Phase};
+        use egui_kittest::Harness;
+        let md: String = (0..200).map(|i| format!("Paragraph {i}\n\n")).collect();
+        let at = |line| vec![PreviewWin { win: 1, buf: 7, line, side: false, path: "/x/n.md".into(), search: None }];
+        let mut previews = Previews::default();
+        previews.set_wins(at(1));
+        previews.set_text(7, &md);
+        let fonts = ui::fonts::install(&egui::Context::default(), &ui::fonts::FontSpec::default_with_size(13.0), None, None, None, None);
+        let chrome = ui::style::Chrome::new(Color32::BLACK, Color32::WHITE, Color32::BLUE);
+        let mut icons = ui::icons::IconTextures::default();
+        let mut h = Harness::builder().with_size(Vec2::new(420.0, 300.0)).with_step_dt(1.0 / 60.0).with_accessibility_check(false).build_ui_state(
+            move |ui, p: &mut Previews| p.show(ui, 1, None, &fonts, Color32::WHITE, true, &chrome, &mut icons),
+            previews,
+        );
+        // (As in the app: the harness has none.)
+        h.ctx.all_styles_mut(|s| s.scroll_animation = egui::style::ScrollAnimation::default());
+        let wheel = |y: f32, phase, source| egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.0, y), modifiers: egui::Modifiers::NONE, phase, source };
+        let top = |h: &Harness<Previews>| h.state().viewport(1).unwrap().0;
+        h.event(egui::Event::PointerMoved(Pos2::new(200.0, 150.0)));
+        h.run();
+        // Where the page is with the cursor in the middle, with no wheel.
+        h.state_mut().set_wins(at(201));
+        h.run_steps(60);
+        let middle = top(&h);
+        assert!(middle > 1000, "{middle}");
+        for source in [From::Wheel, From::Momentum] {
+            h.state_mut().set_wins(at(1));
+            h.run_steps(60);
+            assert_eq!(top(&h), 0);
+            h.event(wheel(-300.0, Phase::Move, From::Wheel));
+            h.step();
+            assert!((1..300).contains(&top(&h)), "it still turns: {}", top(&h));
+            // The cursor goes there now, with the rest of the turn to come.
+            h.state_mut().set_wins(at(201));
+            h.step();
+            h.state_mut().take_scrolled();
+            for phase in [Phase::Start].into_iter().chain([Phase::Move; 40]).chain([Phase::End]) {
+                if source == From::Momentum {
+                    h.event(wheel(-5.0, phase, source));
+                }
+                h.step();
+            }
+            h.run_steps(20);
+            assert_eq!(top(&h), middle, "{source:?}");
+            assert_eq!(h.state_mut().take_scrolled(), None);
+        }
+        // Turned again, it goes by the wheel, on the way to the cursor too.
+        h.event(wheel(-100.0, Phase::Move, From::Wheel));
+        h.run_steps(40);
+        assert!((middle + 90..=middle + 110).contains(&top(&h)), "{} after {middle}", top(&h));
+        assert!(h.state_mut().take_scrolled().is_some());
+        h.state_mut().set_wins(at(1));
+        h.run_steps(4);
+        let on_the_way = top(&h);
+        assert!(on_the_way > 200 && on_the_way < middle, "{on_the_way}");
+        h.event(wheel(-100.0, Phase::Move, From::Wheel));
+        h.run_steps(40);
+        assert!(top(&h) > 200, "{}", top(&h));
     }
 
     #[test]
