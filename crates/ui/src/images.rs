@@ -149,6 +149,10 @@ fn decode(cmd: &GraphicsCommand) -> Result<ColorImage, String> {
         "d" => payload,
         "f" | "t" => {
             let path = String::from_utf8_lossy(&payload).into_owned();
+            // (Reading a pipe might never end.)
+            if !std::path::Path::new(&path).is_file() {
+                return Err("ENOENT:no such file".into());
+            }
             let data = std::fs::read(&path).map_err(|e| format!("ENOENT:{e}"))?;
             if cmd.get("t") == Some("t") && path.contains("tty-graphics-protocol") {
                 let _ = std::fs::remove_file(&path);
@@ -191,8 +195,8 @@ fn decode_png(data: &[u8]) -> Result<ColorImage, String> {
     let px = &buf[..info.buffer_size()];
     let rgba: Vec<u8> = match info.color_type {
         png::ColorType::Rgba => px.to_vec(),
-        png::ColorType::Rgb => px.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
-        png::ColorType::GrayscaleAlpha => px.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
+        png::ColorType::Rgb => px.as_chunks::<3>().0.iter().flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+        png::ColorType::GrayscaleAlpha => px.as_chunks::<2>().0.iter().flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
         png::ColorType::Grayscale => px.iter().flat_map(|&g| [g, g, g, 255]).collect(),
         png::ColorType::Indexed => return Err("EBADPNG:palette not expanded".into()),
     };

@@ -239,7 +239,7 @@ pub const NEW: &str = r##"# Eshvi's settings. What is commented out is the defau
 #   if executable("fish") then config.terminal.shell = "fish" end
 #   keymap("n", "<Space>x", function(ed) ed.message("Hello") end)
 
-# "night", "day", or a file of your own: themes/mine.toml here is "mine".
+# "night", "day", "nordfox", or a file of your own: themes/mine.toml here is "mine".
 # theme = "night"
 
 # font = "JetBrains Mono:h14"
@@ -253,6 +253,7 @@ pub const NEW: &str = r##"# Eshvi's settings. What is commented out is the defau
 # cursorline = false            # a background for the line you are in
 # wrap = true
 # scrolloff = 0                 # rows kept above and below the cursor
+# textwidth = 0                 # how wide gq and gw make lines; 0 is 79
 # tabstop = 8                   # these three: for languages that say nothing of it
 # shiftwidth = 8
 # expandtab = false
@@ -260,6 +261,7 @@ pub const NEW: &str = r##"# Eshvi's settings. What is commented out is the defau
 # smartcase = false
 # hlsearch = true
 # matchparen = true
+# cursorword = true             # the word at the cursor is marked where else it is
 # autopairs = true              # typing a bracket puts the closing one too
 # jumplabels = true             # s and S jump by letters
 # keyhints = true               # what can be typed next, shown after a pause
@@ -269,6 +271,7 @@ pub const NEW: &str = r##"# Eshvi's settings. What is commented out is the defau
 # splitbelow = false
 # clipboard = ""                # "unnamed": yank to the system's clipboard
 # plugintimeout = 1000          # milliseconds
+# makeprg = "make"              # what :make runs, such as "cargo build"
 # cursor_blink = true
 # smooth_scroll = true
 # scrollbar = "auto"            # or "always", "never"
@@ -284,6 +287,7 @@ pub const NEW: &str = r##"# Eshvi's settings. What is commented out is the defau
 
 [plugins]                       # Lua files in the folder plugins beside this file
 # disabled = ["align"]         # Eshvi has align (:Align, gA), comment (gc), sort (:SortLines)
+# programs = ["verible-verilog-format"]                    # what plugins may run (ed.run)
 
 # Snippets are in the folder snippets beside this file, as VS Code has them: rust.json for a
 # language, all.json for all. :Snippets opens the one for the file you are in.
@@ -369,7 +373,7 @@ pub const NEW: &str = r##"# Eshvi's settings. What is commented out is the defau
 /// Make `theme` the one in the file at `path`, and leave the rest of that as it is.
 pub fn keep_theme(path: &Path, theme: &str) -> std::io::Result<()> {
     let old = std::fs::read_to_string(path)?;
-    std::fs::write(path, with_theme(&old, theme))
+    ui::state_file::write_atomic(path, &with_theme(&old, theme))
 }
 
 pub fn with_theme(old: &str, theme: &str) -> String {

@@ -75,6 +75,13 @@ pub enum Target {
     /// Where `s` in an operator goes, and the next such place, for `.`.
     Leap,
     LeapAgain,
+    /// `g*` and `g#`
+    PartWord,
+    PartWordBefore,
+    /// `+`, `-` and `_`
+    LineBelow,
+    LineAbove,
+    LineHere,
     /// A text object of a plugin's, whichever.
     Plugins,
 }
@@ -87,7 +94,7 @@ fn target_of(id: u64) -> Target {
     if id >= OBJECTS { Target::Plugins } else { TARGETS[id as usize] }
 }
 
-const TARGETS: [Target; 25] = [
+const TARGETS: [Target; 30] = [
     Target::Place,
     Target::RowDown,
     Target::RowUp,
@@ -113,6 +120,11 @@ const TARGETS: [Target; 25] = [
     Target::AroundEmptyBig,
     Target::Leap,
     Target::LeapAgain,
+    Target::PartWord,
+    Target::PartWordBefore,
+    Target::LineBelow,
+    Target::LineAbove,
+    Target::LineHere,
 ];
 
 pub fn key(key: Key) -> vimlet::Key {
@@ -209,7 +221,7 @@ impl Core {
         if yanked {
             self.registers.yank(name, text);
         } else {
-            self.registers.delete(name, text);
+            self.registers.delete(name, text, self.keys.far);
         }
     }
 
@@ -1108,9 +1120,19 @@ impl Core {
                     HostOutcome::Target(ResolvedRange::character(at, at))
                 }
             }
-            Target::Word | Target::WordBefore => self.at(|core| {
-                let (source, at) = search::word_at(&core.file().text, core.view().cursor)?;
-                let backward = target == Target::WordBefore;
+            Target::LineBelow | Target::LineAbove | Target::LineHere => {
+                let (line, last) = (self.pos().line as usize, self.file().text.last_line());
+                let count = count.max(1) - usize::from(target == Target::LineHere);
+                let to = self.view().closed.away(line, count, target == Target::LineAbove, last);
+                if count > 0 && to == line {
+                    return Some(HostOutcome::Rejected);
+                }
+                self.line_target(to)
+            }
+            Target::Word | Target::WordBefore | Target::PartWord | Target::PartWordBefore => self.at(|core| {
+                let whole = matches!(target, Target::Word | Target::WordBefore);
+                let (source, at) = search::word_at(&core.file().text, core.view().cursor, whole)?;
+                let backward = matches!(target, Target::WordBefore | Target::PartWordBefore);
                 let history = &mut core.lines[1];
                 history.retain(|h| *h != source);
                 history.push(source.clone());
@@ -1362,7 +1384,7 @@ fn by_characters(target: EditTarget) -> bool {
             !matches!(motion, Motion::Down | Motion::Up | Motion::FirstLine | Motion::LastLine | Motion::Percent | Motion::NextLineFirstNonBlank)
         }
         EditTarget::Host(TargetRequest::Mark { linewise, .. }) => !linewise,
-        EditTarget::Host(TargetRequest::Syntax { id }) => !matches!(target_of(id), Target::Top | Target::Middle | Target::Bottom),
+        EditTarget::Host(TargetRequest::Syntax { id }) => !matches!(target_of(id), Target::Top | Target::Middle | Target::Bottom | Target::LineBelow | Target::LineAbove | Target::LineHere),
         _ => true,
     }
 }

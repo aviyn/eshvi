@@ -59,9 +59,9 @@ fn the_names_of_the_file_follow_the_cursor_and_are_gone_to() {
     w.key(Key::Enter, Modifiers::NONE);
     w.until("no names", |w| w.outline_lines().is_empty() && w.names()[1] == "c.txt");
     assert!(drawn(&w).iter().any(|t| t.starts_with("There is no language server for")), "{:?}", drawn(&w));
-    w.act(Act::Outline);
+    w.act(Act::Panel(Panel::Outline(Pane::Toggle)));
     assert!(!w.w().explorer.outline_open);
-    w.act(Act::Outline);
+    w.act(Act::Panel(Panel::Outline(Pane::Toggle)));
     assert!(w.w().explorer.outline_open);
 }
 
@@ -85,6 +85,6 @@ fn markdown_has_its_headings() {
     w.until("the header has it", |w| w.active().unwrap().within == ["One", "Two b"]);
     quiet(&mut w);
     w.h.snapshot("outline");
-    w.act(Act::Symbols);
+    w.act(Act::Do(Do::Symbols));
     w.until("the list has them too", |w| w.picker.is_open());
 }

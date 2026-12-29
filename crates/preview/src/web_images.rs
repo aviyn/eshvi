@@ -37,7 +37,7 @@ fn fetch(uri: &str) -> Result<Vec<u8>, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .https_only(true)
         .timeout_global(Some(TIMEOUT))
-        .user_agent(concat!("Eshvi-n/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("Eshvi/", env!("CARGO_PKG_VERSION")))
         .build()
         .into();
     let resp = agent.get(uri).call().map_err(|e| e.to_string())?;
@@ -59,12 +59,14 @@ pub struct WebImageLoader {
     running: Arc<AtomicUsize>,
 }
 
-impl WebImageLoader {
-    /// The loader the app uses, switched by `set_enabled`.
-    pub fn new() -> Self {
+/// The loader the app uses, switched by `set_enabled`.
+impl Default for WebImageLoader {
+    fn default() -> Self {
         Self::with_switch(&ENABLED)
     }
+}
 
+impl WebImageLoader {
     fn with_switch(enabled: &'static AtomicBool) -> Self {
         Self { enabled, cache: Default::default(), running: Default::default() }
     }
@@ -105,7 +107,7 @@ impl egui::load::BytesLoader for WebImageLoader {
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }
-                let result = fetch(&uri).map(Arc::from);
+                let result = guard::job("loading a picture", || fetch(&uri)).unwrap_or_else(|| Err("it could not be loaded".into())).map(Arc::from);
                 running.fetch_sub(1, Ordering::AcqRel);
                 cache.lock().unwrap_or_else(|e| e.into_inner()).insert(uri, Slot::Done(result));
                 ctx.request_repaint();

@@ -14,10 +14,14 @@ mod cursors;
 mod ex;
 mod fields;
 mod file;
+mod fill;
 mod folds;
+mod global;
 mod following;
+mod indent;
 mod keys;
 mod leap;
+mod links;
 mod line;
 mod lists;
 mod marks;
@@ -37,6 +41,7 @@ mod splits;
 mod substitute;
 mod surround;
 mod text;
+mod tidy;
 mod undo;
 mod view;
 
@@ -44,7 +49,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::rc::Rc;
 
-use ed_proto::{Area, Arrangement, Cursor, Design, Edit, FileId, Fold, Hint, Layout, List, Mode, OneView, OpenFile, Pos, Selection, Shape, ViewId};
+use ed_proto::{Area, Arrangement, Cursor, Design, Edit, FileId, Fold, Hint, Jump, Layout, List, Mode, OneView, OpenFile, Pos, Selection, Shape, ViewId};
 
 pub use cells::{places, Cells, Place, Shows};
 pub use commands::{built_in, new_name, About, Takes};
@@ -54,6 +59,7 @@ pub use options::{Indent, Look, Options, Setting};
 pub use registers::{Clipboard, Private};
 pub use scripts::{Bound, Call, Kind, Scripts};
 pub use search::Style;
+pub use substitute::Replacement;
 pub use ed_proto::{Covered, Grep, Languages, Lines, Panel, Side, Step, Stopped};
 
 use file::File;
@@ -74,6 +80,10 @@ pub enum Out {
     Write { file: FileId, path: Option<String>, force: bool },
     /// Open a file (`Core::open`), in a new split at `split` of this one if that is given.
     Open { path: String, split: Option<Side>, at: Option<Pos> },
+    /// `gf`: open the file with this name, which is in `from`.
+    GoToFile { name: String, line: Option<u32>, split: Option<Side>, from: FileId },
+    /// `gx`
+    OpenLink(String),
     /// Read the file again (`Core::reload`).
     Read { file: FileId },
     /// `Scripts::do_now` did one of these three already: this is where that was, by its own number.
@@ -84,6 +94,15 @@ pub enum Out {
     Change { what: OnChange, file: FileId, pos: Pos },
     /// `:TSInstall` and its like, with the languages it names.
     Languages { what: Languages, names: Vec<String> },
+    /// `:g/pattern/`: the lines that have it, or with `:v` those that don't.
+    Found { title: String, file: FileId, at: Vec<Pos> },
+    /// `]q` and its like: go through what was found.
+    GoToFound(Jump),
+    /// `:make`, with what is after it, and `:MakeStop`.
+    Make(String),
+    StopMake,
+    /// `:Replace/old/new/`
+    Replace { old: String, new: String },
     /// `:PickFiles`
     PickFiles,
     /// `:PickMarks` and its like
@@ -203,7 +222,10 @@ pub struct Core {
     leapt: Option<Search>,
     /// `:noh` was given since the last search.
     unlit: bool,
+    /// What `gsh` marks.
+    around_shown: Vec<std::ops::Range<Pos>>,
     confirm: Option<substitute::Confirm>,
+    substituted: Option<substitute::Substituted>,
     /// Splits to close once their file is written (`:wq`).
     closing: HashMap<FileId, ViewId>,
     out: Vec<Out>,
@@ -252,7 +274,9 @@ impl Core {
             asked_for: None,
             leapt: None,
             unlit: false,
+            around_shown: Vec::new(),
             confirm: None,
+            substituted: None,
             closing: HashMap::new(),
             out: Vec::new(),
             for_files: false,
@@ -821,7 +845,7 @@ impl Core {
 
     /// `:set`, for all files and splits there are and will be.
     pub fn configure(&mut self, arg: &str) -> Result<(), String> {
-        let before = self.options;
+        let before = self.options.clone();
         self.options.set(arg)?;
         let Options { indent, look, .. } = self.options;
         self.registers.shared = self.options.clipboard;

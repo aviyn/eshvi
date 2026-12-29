@@ -276,3 +276,83 @@ x1\nx2\nx3\nx4|qa<C-v>jIab<Esc>jq@a
 x1\nx2\nx3\nx4|qaddpq@a
 a\nb\n|<C-v>jxG.
 ab\ncd\nef\n|<C-v>jlxG.
+one two\nthree\nfour|"ayyj"Ayyj"ap
+one two\nthree\nfour|"ayiwj"Ayyj"ap
+one two\nthree\nfour|"ayyj"Ayiwj"ap
+one two\nthree\nfour|"ayiww"Ayiw$"ap
+a\nb\nc\nd|dddddd"1p"2p"3p
+a\nb\nc\nd|dddddd"1pu.u.
+a\nb\nc\nd|dddddd"1p..
+one two\nthree\nfour|dwjdd"-p
+one two\nthree\nfour|"adwjdd"-p
+one two\nthree\nfour|"addj"1p
+(one) two\nthree|d%$"1p
+(one) two\nthree|x$"-p
+one two one\nthree|d/one<CR>$"1p
+a foo\nfoobar\nxfoo\nfoo|wg*x
+a foo\nfoobar\nxfoo\nfoo|wg*nx
+a foo\nfoobar\nxfoo\nfoo|wg#x
+a foo\nfoobar\nxfoo\nfoo|wdg*
+a foo\nfoobar\nxfoo\nfoo|w*x
+one\n  two\n\tthree\nfour|+x
+one\n  two\n\tthree\nfour|2+x
+one\n  two\n\tthree\nfour|<CR>x
+one\n  two\n\tthree\nfour|9+x
+one\n  two\n\tthree\nfour|G-x
+one\n  two\n\tthree\nfour|G2-x
+one\n  two\n\tthree\nfour|j$_x
+one\n  two\n\tthree\nfour|2_x
+one\n  two\n\tthree\nfour|d+
+one\n  two\n\tthree\nfour|jd-
+one\n  two\n\tthree\nfour|jd_
+one\n  two\n\tthree\nfour|d2_p
+one\n  two\n\tthree\nfour|v+d
+one\n  two\n\tthree\nfour|Gd+
+one\n  two\n\tthree\nfour|-x
+a b a\nb a b\na a a|:s/a/x/<CR>j&
+a b a\nb a b\na a a|:s/a/x/g<CR>j&
+a b a\nb a b\na a a|:s/a/x/g<CR>j:&&<CR>
+a b a\nb a b\na a a|:s/a/x/<CR>j2&
+a b a\nb a b\na a a|:s/a/x/<CR>g&
+a b a\nb a b\na a a|:s/a/x/g<CR>/b<CR>g&
+a b a\nb a b\na a a|:s/a/x/<CR>j:s<CR>
+one\ntwo\nthree\nfour|AX<Esc>jjAY<Esc>ggg;rZ
+one\ntwo\nthree\nfour|AX<Esc>jjAY<Esc>gg2g;rZ
+one\ntwo\nthree\nfour|AX<Esc>jjAY<Esc>gg2g;g,rZ
+one\ntwo\nthree\nfour|AX<Esc>jjAY<Esc>gg9g;9g,rZ
+one\ntwo\nthree\nfour|jddGg;rZ
+one\ntwo\nthree\nfour|jwxAb<Esc>gg`.rZ
+one\ntwo\nthree\nfour|jiab<Esc>gg'.rZ
+one\ntwo\nthree\nfour|jiab<Esc>gg`^rZ
+one\ntwo\nthree\nfour|jg;rZ
+one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen\nseventeen|gqq
+one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen\nseventeen|gqj
+one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen\nseventeen|$gww
+one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen\nseventeen|$gwip
+one two three\n  four\n\nfive\nsix|gqG
+one two three\n  four\n\nfive\nsix|gqap.
+one two three\n  four\n\nfive\nsix|jVGgwrZ
+one a\ntwo\nthree a\nfour a\nfive|:g/a/d<CR>
+one a\ntwo\nthree a\nfour a\nfive|:g/a/d<CR>u
+one a\ntwo\nthree a\nfour a\nfive|:g/a/d<CR>p
+one a\ntwo\nthree a\nfour a\nfive|:v/a/d<CR>
+one a\ntwo\nthree a\nfour a\nfive|:g!/a/d<CR>
+one a\ntwo\nthree a\nfour a\nfive|jj:g/a/d<CR>``
+one a\ntwo\nthree a\nfour a\nfive|:g/a/s//b/<CR>
+one a\ntwo\nthree a\nfour a\nfive|:g/o/s/a/b/<CR>
+one a\ntwo\nthree a\nfour a\nfive|:g/a/normal Ax<CR>
+one a\ntwo\nthree a\nfour a\nfive|:g/a/normal J<CR>
+one a\ntwo\nthree a\nfour a\nfive|:g/a/m0<CR>
+one a\ntwo\nthree a\nfour a\nfive|:g/^/m0<CR>
+one a\ntwo\nthree a\nfour a\nfive|:g/a/t.<CR>
+one a\ntwo\nthree a\nfour a\nfive|:g/a/t$<CR>
+one a\ntwo\nthree a\nfour a\nfive|:2,3g/a/d<CR>
+one a\ntwo\nthree a\nfour a\nfive|:g/a/+1d<CR>
+one a\ntwo\nthree a\nfour a\nfive|:g/a/normal ddp<CR>
+one a\ntwo\nthree a\nfour a\nfive|:g#t#s#$# x#<CR>
+one a\ntwo\nthree a\nfour a\nfive|:g/five/d<CR>
+one a\ntwo\nthree a\nfour a\nfive|:g/./d<CR>
+one a\ntwo\nthree a\nfour a\nfive|:g/two/.,+1d<CR>
+one a\ntwo\nthree a\nfour a\nfive|/f<CR>:g//d<CR>
+one a\ntwo\nthree a\nfour a\nfive|:g/a/normal dw<CR>j.
+one a\ntwo\nthree a\nfour a\nfive|:g/three/normal ggdd<CR>

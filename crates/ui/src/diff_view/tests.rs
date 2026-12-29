@@ -1274,7 +1274,6 @@ fn colon_asks_for_neovims_command_line() {
 // Searching.
 
 #[test]
-#[allow(clippy::single_range_in_vec_init)]
 fn a_find_is_case_blind_unless_it_has_capitals() {
     assert_eq!(find::occurrences("Foo foo FOO", "foo"), [0..3, 4..7, 8..11]);
     assert_eq!(find::occurrences("Foo foo FOO", "Foo"), [0..3]);
@@ -1333,7 +1332,6 @@ impl DiffView {
 }
 
 #[test]
-#[allow(clippy::single_range_in_vec_init)]
 fn a_find_goes_to_the_first_match_and_steps_across_files_and_around() {
     let r = needle_repo("find", 3, false);
     let mut v = find_view(&r, 3, "needle");

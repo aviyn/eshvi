@@ -13,7 +13,7 @@ use crate::menu::{Act, ItemState, MenuBar};
 
 pub type Seat = host::open_windows::Seat<Opening>;
 
-pub const USAGE: &str = "usage: eshvi [--version] [--new-instance] [folder] [file ...]";
+pub const USAGE: &str = "usage: eshvi [--version] [--new-instance] [folder] [file ...]\n\nIt ends when the window closes, or in one of Eshvi's own terminals when the files' tabs do.";
 
 /// What a window opens with, and where.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -54,6 +54,10 @@ impl host::Request for Opening {
         if self.files.is_empty() { On::Folder(folder) } else { On::Files(folder) }
     }
 
+    fn files(&self) -> &[PathBuf] {
+        &self.files
+    }
+
     fn place(&self) -> Place {
         self.place
     }
@@ -75,6 +79,8 @@ impl host::Request for Opening {
 /// The app, for `host::run`.
 pub struct Eshvi {
     pub folders: Folders,
+    /// What later starts find it by, unless it is on its own.
+    pub name: Option<String>,
 }
 
 impl host::App for Eshvi {
@@ -87,6 +93,10 @@ impl host::App for Eshvi {
 
     fn icon(&self) -> egui::IconData {
         egui::IconData::default()
+    }
+
+    fn listens_as(&self) -> Option<String> {
+        self.name.clone()
     }
 
     fn ready(&self, opening: Opening) -> Opening {

@@ -242,25 +242,40 @@ fn read(id: u64, mut live: Live, mut version: u64, shared: Shared, wake: Arc<dyn
             }
         };
         while let Ok(job) = inbox.recv() {
-            let mut wanted = None;
-            // (Of several questions only the last is still one.)
-            for job in std::iter::once(job).chain(inbox.try_iter()) {
-                match job {
-                    Job::Edited { edits, version: new, text } => {
-                        live.edit(&edits, text);
-                        version = new;
+            let mut asking = None;
+            // (A grammar's code, and what is made of it, can go wrong.)
+            let done = guard::job("coloring a file", || {
+                let mut wanted = None;
+                // (Of several questions only the last is still one.)
+                for job in std::iter::once(job).chain(inbox.try_iter()) {
+                    match job {
+                        Job::Edited { edits, version: new, text } => {
+                            live.edit(&edits, text);
+                            version = new;
+                        }
+                        Job::Show { asked, lines } => {
+                            asking = Some(asked);
+                            wanted = Some((asked, lines));
+                        }
                     }
-                    Job::Show { asked, lines } => wanted = Some((asked, lines)),
                 }
+                let Some((asked, lines)) = wanted else { return true };
+                let Some(lines) = live.colors(&lines, &stopped) else { return false };
+                let span = |s: ed_syntax::Span| Span { start: s.start as u32, end: s.end as u32, name: s.name };
+                let lines = lines.into_iter().map(|(line, spans)| (line, spans.into_iter().map(span).collect())).collect();
+                answer(version, What::Colors { asked, lines });
+                // (Nobody waits for these.)
+                if let Some(folds) = live.folds(&stopped) {
+                    answer(version, What::Folds(folds));
+                }
+                true
+            });
+            // (The file is plain from now on.)
+            if let (None, Some(asked)) = (done, asking) {
+                answer(version, What::Colors { asked, lines: Lines::new() });
             }
-            let Some((asked, lines)) = wanted else { continue };
-            let Some(lines) = live.colors(&lines, &stopped) else { return };
-            let span = |s: ed_syntax::Span| Span { start: s.start as u32, end: s.end as u32, name: s.name };
-            let lines = lines.into_iter().map(|(line, spans)| (line, spans.into_iter().map(span).collect())).collect();
-            answer(version, What::Colors { asked, lines });
-            // (Nobody waits for these.)
-            if let Some(folds) = live.folds(&stopped) {
-                answer(version, What::Folds(folds));
+            if done != Some(true) {
+                return;
             }
         }
     };

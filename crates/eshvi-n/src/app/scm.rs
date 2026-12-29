@@ -179,6 +179,7 @@ impl VimApp {
             Action::Focus => self.set_focus(Focus::Side),
             Action::FocusEditor => self.set_focus(Focus::Editor),
             Action::Refresh => self.git_force = true,
+            Action::CancelGit => self.git_ops.cancel(),
             Action::ShowGitOutput => self.panel_command(ctx, "git_output", &["show".into()]),
             Action::CommitFiles(commit) => {
                 if let Some(top) = self.scm.top() {
@@ -252,10 +253,7 @@ impl VimApp {
                 OpDone::Stats(oid, stats) => self.scm.set_stats(oid, stats),
             }
         }
-        self.scm.set_running(self.git_ops.running.clone());
-        if !self.git_ops.running.is_empty() {
-            ctx.request_repaint();
-        }
+        self.scm.set_running(self.git_ops.running.clone(), self.git_ops.long().is_some());
     }
 }
 

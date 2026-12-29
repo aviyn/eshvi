@@ -185,9 +185,10 @@ fn state() -> &'static Mutex<State> {
             .name("eshvi-mermaid".into())
             .spawn(move || {
                 while let Ok((key, ctx)) = jobs.recv() {
-                    let done = match render(&key) {
-                        Ok(r) => Poll::Ready(r),
-                        Err(e) => Poll::Failed(e),
+                    let done = match guard::job("a diagram", || render(&key)) {
+                        Some(Ok(r)) => Poll::Ready(r),
+                        Some(Err(e)) => Poll::Failed(e),
+                        None => Poll::Failed("this diagram could not be drawn".to_owned()),
                     };
                     if let Ok(mut s) = state().lock() {
                         s.results.insert(key, done);

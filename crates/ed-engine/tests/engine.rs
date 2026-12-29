@@ -204,11 +204,31 @@ fn keys_from_init_lua() {
     let map = |keys: &str, to: &str| Keymap { modes: "n".into(), keys: keys.into(), to: to.into(), ..Keymap::default() };
     app.engine.send(Command::Configure { set: vec!["nu".into(), "ts=3".into()], keymaps: vec![map("<Space>f", ":PickFiles"), map("<Space>", "x")] });
     app.engine.send(Command::Keys("<Space>f".into()));
-    app.until("the picker", |a| a.news.iter().any(|e| matches!(e, Event::PickFiles(_))));
+    app.until("the picker", |a| a.news.iter().any(|e| matches!(e, Event::PickFiles { .. })));
     assert!(app.view().number && app.view().tab == 3);
     // `<Space>` alone waits a while for the `f`.
     app.engine.send(Command::Keys("<Space>".into()));
     app.until("the space", |a| a.text() == "ne two");
+}
+
+#[test]
+fn the_file_and_the_link_at_the_cursor() {
+    let folder = Folder::new();
+    std::fs::create_dir(folder.0.join("work/rtl")).unwrap();
+    folder.file("rtl/top.sv", "`include \"defs.svh\"\nrtl/sub.sv:3: no\nsee https://a.org/x, gone.sv\n");
+    let sub = folder.file("rtl/sub.sv", "1\n2\n3\n");
+    let defs = folder.file("rtl/defs.svh", "x\n");
+    let mut app = App::new(&folder);
+    app.open(Path::new("rtl/top.sv"));
+    let shown = |app: &App| app.tabs.iter().find(|t| t.file == app.view().file).unwrap().path.clone().unwrap();
+    app.keys("2wgf");
+    assert_eq!(shown(&app), defs, "beside the file");
+    app.keys("gTjgF");
+    assert_eq!((shown(&app), app.view().cursors[0].pos), (sub, Pos::new(2, 0)), "from the folder, and the line");
+    app.keys("1gt0jgf");
+    app.until("the picker", |a| a.news.iter().any(|e| matches!(e, Event::PickFiles { query, .. } if query == "see")));
+    app.keys("gx");
+    app.until("the link", |a| a.news.contains(&Event::OpenLink("https://a.org/x".into())));
 }
 
 #[test]
@@ -217,7 +237,7 @@ fn what_can_follow_the_keys_typed() {
     folder.file("a", "one two\n(three)\n");
     let mut app = App::new(&folder);
     app.open(Path::new("a"));
-    app.send(Command::Plugins { disabled: vec![], init: None });
+    app.send(Command::Plugins { disabled: vec![], programs: vec![], init: None });
     let map = |keys: &str, to: &str| Keymap { modes: "n".into(), keys: keys.into(), to: to.into(), ..Keymap::default() };
     app.engine.send(Command::Configure { set: vec![], keymaps: vec![map("<Space>fx", "ddp"), map("<Space>x", ":wa"), map("gd", "x"), map("dz", "x"), Keymap { desc: "Twice".into(), ..map("<Space>vd", "yyp") }, Keymap { desc: "Verilog".into(), ..map("<Space>v", "") }] });
     let last = |a: &App| a.news.iter().rev().find_map(|e| if let Event::NextKeys(next) = e { Some(next.clone()) } else { None }).flatten();
@@ -528,6 +548,18 @@ fn text_is_colored_as_it_is_typed() {
     folder.file("a.rs", "struct A;\n");
     app.send(Command::CheckFiles);
     app.colored(0, "struct", "keyword");
+}
+
+#[test]
+fn what_is_to_do_and_the_word_at_the_cursor() {
+    let folder = Folder::new();
+    folder.file("a.rs", "// TODO: one\nlet one = one;\n");
+    let mut app = App::new(&folder);
+    app.open(Path::new("a.rs"));
+    app.colored(0, "TODO", "comment.todo");
+    app.keys("jw");
+    app.colored(0, "one", WORD);
+    assert_eq!(app.view().lines[1].spans.iter().filter(|s| &*s.name == WORD).count(), 2);
 }
 
 #[test]
@@ -863,4 +895,40 @@ fn line_breaks_that_others_changed_are_kept() {
         app.keys("ix<Esc>:w<CR>");
         assert_eq!(folder.read("a"), format!("x{new}"), "{old:?}");
     }
+}
+
+/// Until the window heard that something takes the keyboard, keys come back.
+#[test]
+fn keys_after_something_that_opens_are_given_back() {
+    let folder = Folder::new();
+    folder.file("a.txt", "one\n");
+    let mut app = App::new(&folder);
+    app.open(Path::new("a.txt"));
+    // (All before the window hears anything.)
+    for keys in [":Terminal<CR>dd<lt>", "x<Esc>", "<C-w>l"] {
+        app.engine.send(Command::Keys(keys.into()));
+    }
+    app.settle();
+    let ahead: String = app.news.iter().filter_map(|e| if let Event::TypedAhead(keys) = e { Some(keys.as_str()) } else { None }).collect();
+    assert_eq!((app.text().as_str(), ahead.as_str()), ("one", "dd<lt>x<Esc><C-w>l"));
+    // It has heard of it now.
+    app.keys("x");
+    assert_eq!(app.text(), "ne");
+    // `Leave` too, and what is played by a macro or a keymap is one thing.
+    app.send(Command::Configure { set: vec![], keymaps: vec![Keymap { modes: "n".into(), keys: "Q".into(), to: ":Explorer<CR>x".into(), desc: String::new() }] });
+    app.keys("Qx");
+    assert_eq!(app.text(), "e");
+}
+
+#[test]
+fn what_could_not_be_written_is_said_as_such() {
+    let folder = Folder::new();
+    let path = folder.file("a.txt", "one\n");
+    let mut app = App::new(&folder);
+    app.open(Path::new("a.txt"));
+    app.keys("x");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    app.send(Command::Do(Do::Save));
+    assert!(app.news.iter().any(|e| matches!(e, Event::NotSaved { path: Some(p), why } if *p == path && !why.is_empty())), "{:?}", app.news);
 }

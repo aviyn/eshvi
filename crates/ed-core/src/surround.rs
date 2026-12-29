@@ -1,8 +1,8 @@
-//! What goes around a text: `gsa`, `gsd` and `gsr`, as in mini.surround.
+//! What goes around a text: `gsa`, `gsd`, `gsr`, `gsf`, `gsF` and `gsh`, as in mini.surround.
 
 use std::ops::Range;
 
-use ed_proto::Key;
+use ed_proto::{Key, Pos};
 use vimlet::Shape;
 
 use crate::keys::Did;
@@ -24,6 +24,10 @@ pub enum Surround {
     Add,
     Delete,
     Replace(Option<char>),
+    /// Go to where it is, or back.
+    Find { back: bool },
+    /// Mark it until the next key.
+    Show,
 }
 
 fn number(c: char) -> u64 {
@@ -108,8 +112,11 @@ impl Core {
             (Surround::Which, 'a') => return self.begin_operator(SURROUND, Key::Named("gsa".into())),
             (Surround::Which, 'd') if self.view().selection.is_none() => Surround::Delete,
             (Surround::Which, 'r') if self.view().selection.is_none() => Surround::Replace(None),
+            (Surround::Which, 'f' | 'F') if self.view().selection.is_none() => Surround::Find { back: c == 'F' },
+            (Surround::Which, 'h') if self.view().selection.is_none() => Surround::Show,
             (Surround::Which, _) => return Did::Failed,
             (Surround::Replace(None), c) => Surround::Replace(Some(c)),
+            (Surround::Find { .. } | Surround::Show, c) => return self.find_around(so_far, c),
             (Surround::Delete, c) => return self.surround_edit(DELETE | number(c)),
             (Surround::Replace(Some(old)), new) => return self.surround_edit(REPLACE | number(old) << 21 | number(new)),
             (Surround::Add, c) => {
@@ -129,6 +136,37 @@ impl Core {
         let count = self.keys.count().unwrap_or(0);
         self.view_mut().state.set_count(count);
         self.host_edit(SURROUND | id)
+    }
+
+    /// `gsf`, `gsF` and `gsh`
+    fn find_around(&mut self, how: Surround, name: char) -> Did {
+        let count = self.keys.count().unwrap_or(1).max(1);
+        let (text, cursor) = (&self.file().text, self.view().cursor);
+        let around = around(text, cursor, name, if how == Surround::Show { count } else { 1 });
+        let Some((left, right)) = around.filter(|(a, b)| !a.is_empty() && !b.is_empty()) else {
+            self.complain(format!("There is no {name} around this"));
+            return Did::Failed;
+        };
+        let Surround::Find { back } = how else {
+            self.around_shown = vec![text.pos(left.start)..text.pos(left.end), text.pos(right.start)..text.pos(right.end)];
+            return Did::Done;
+        };
+        // The first and the last character of each part, round and round.
+        let last = |r: &Range<usize>| r.end - text.chars_before(r.end).next().map_or(0, char::len_utf8);
+        let mut stops = vec![left.start, last(&left), right.start, last(&right)];
+        stops.dedup();
+        let mut at = cursor;
+        for _ in 0..count.min(stops.len() * 2) {
+            let next = if back { stops.iter().rev().find(|s| **s < at).or(stops.last()) } else { stops.iter().find(|s| **s > at).or(stops.first()) };
+            at = *next.expect("there are some");
+        }
+        self.move_to(at);
+        Did::Done
+    }
+
+    /// What `gsh` marks, until the next key.
+    pub fn shown_around(&self) -> &[Range<Pos>] {
+        &self.around_shown
     }
 
     /// Note what the operator covered.

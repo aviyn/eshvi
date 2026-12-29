@@ -207,6 +207,8 @@ pub enum Icon {
     ChevronUp,
     /// Lines stacked: the diff view's unified layout.
     Unified,
+    /// Lines, each with a dot before it: places to go to.
+    List,
     /// Two columns: the diff view's side by side layout.
     Split,
     /// A keyboard (what can be typed).
@@ -338,6 +340,12 @@ pub fn paint_icon(p: &Painter, icon: Icon, c: Pos2, s: f32, color: Color32) {
         Icon::Unified => {
             for y in [-0.28, 0.0, 0.28] {
                 line(vec![at(-0.34, y), at(0.34, y)]);
+            }
+        }
+        Icon::List => {
+            for y in [-0.28, 0.0, 0.28] {
+                p.circle_filled(at(-0.32, y), (s * 0.06).max(0.8), color);
+                line(vec![at(-0.12, y), at(0.36, y)]);
             }
         }
         Icon::Split => {

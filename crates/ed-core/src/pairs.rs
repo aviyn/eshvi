@@ -1,10 +1,12 @@
 //! Brackets and what goes with each, and the closing ones that come as one types.
 
+use std::ops::Range;
+
 use ed_proto::{Key, Mode, Pos, ViewId};
 
 use crate::keys::Did;
 use crate::text::Text;
-use crate::{ops, Core};
+use crate::{ops, search, Core};
 
 /// `( )`, `[ ]` and `{ }`.
 pub const BRACKETS: [(char, char); 3] = [('(', ')'), ('[', ']'), ('{', '}')];
@@ -117,5 +119,29 @@ impl Core {
         let before = || self.is_inserting().then(|| text.chars_before(view.cursor).next().map(|c| view.cursor - c.len_utf8())).flatten();
         let at = Some(view.cursor).filter(is_one).or_else(|| before().filter(is_one))?;
         Some([at, other(text, at, within)?].map(|at| text.pos(at)))
+    }
+
+    /// The word that the cursor of `view` is on, wherever it shows, if that is more than once
+    /// (`:set cursorword`).
+    pub fn cursor_words(&self, id: ViewId) -> Vec<Range<Pos>> {
+        let wanted = self.options.cursorword && id == self.active && self.mode() == Mode::Normal;
+        let Some(view) = self.views.get(&id).filter(|_| wanted) else { return vec![] };
+        let Some(text) = self.get(view.file).map(|f| &f.text) else { return vec![] };
+        let part = |c: char| c.is_alphanumeric() || c == '_';
+        if !text.chars_from(view.cursor).next().is_some_and(part) {
+            return vec![];
+        }
+        let Some((word, _)) = search::word_under(text, view.cursor) else { return vec![] };
+        let mut found = Vec::new();
+        for n in self.shown(id).into_iter().flatten() {
+            let line = text.line(n);
+            let whole = |at: usize| !line[..at].ends_with(part) && !line[at + word.len()..].starts_with(part);
+            let places = line.match_indices(&word).map(|(at, _)| at).filter(|at| whole(*at));
+            found.extend(places.map(|at| Pos::new(n as u32, at as u32)..Pos::new(n as u32, (at + word.len()) as u32)));
+        }
+        if found.len() < 2 {
+            found.clear();
+        }
+        found
     }
 }

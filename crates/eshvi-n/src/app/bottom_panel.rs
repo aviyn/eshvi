@@ -413,12 +413,12 @@ impl VimApp {
             }
             "severity" => {
                 if let Some(s) = rest.and_then(|k| k.chars().next()).and_then(Severity::from_letter) {
-                    self.bottom.problems.toggle(s);
+                    self.bottom.problems.model.toggle(s);
                     self.bottom.mark_dirty();
                 }
             }
             "filter" => {
-                self.bottom.problems.filter = args[1..].join(" ");
+                self.bottom.problems.model.filter = args[1..].join(" ");
                 self.bottom.mark_dirty();
             }
             other => self.editor.push_message("emsg", &format!("EshviProblems: unknown action {other}")),
@@ -427,7 +427,7 @@ impl VimApp {
     }
 
     pub(super) fn set_scope(&mut self, scope: problems::Scope) {
-        self.bottom.problems.scope = scope;
+        self.bottom.problems.model.scope = scope;
         self.bottom.mark_dirty();
     }
 
@@ -558,13 +558,13 @@ impl VimApp {
             source: p.source.clone(),
             code: p.code.clone(),
         };
-        self.bottom.problems.set(items.iter().map(item).collect());
+        self.bottom.problems.model.set(items.iter().map(item).collect());
         self.bottom.mark_dirty();
     }
 
     /// The file being edited and the root, for the file scope and the folders shown.
     fn sync_problem_context(&mut self) {
-        let m = &mut self.bottom.problems;
+        let m = &mut self.bottom.problems.model;
         let root = self.explorer.active().map(std::path::Path::to_path_buf);
         let folders = self.explorer.folders();
         if m.current != self.active_file || m.root != root || m.folders != folders {
@@ -577,8 +577,7 @@ impl VimApp {
 
     /// Open problem `id` of the list: the file at that place, in the editor window.
     fn open_problem(&mut self, id: &str) {
-        let Some(&i) = self.bottom.rows_index().get(id) else { return };
-        let Some(item) = self.bottom.problems.items().get(i) else { return };
+        let Some((_, item)) = self.bottom.problems.item(id) else { return };
         let (file, line, col) = (item.file.clone(), item.lnum, item.col);
         self.open_file_at(&file, line, col);
         self.set_focus(Focus::Editor);
@@ -604,7 +603,7 @@ impl VimApp {
             self.bottom.focus_filter = true;
             return true;
         }
-        let actions = self.bottom.tree.key(key, modifiers);
+        let actions = self.bottom.problems.tree.key(key, modifiers);
         for action in actions {
             self.problems_action(action);
         }
@@ -718,14 +717,14 @@ impl VimApp {
             Some(Hit::Split) if primary => self.split_terminal(ctx),
             Some(Hit::Close) if primary => self.hide_panel(),
             Some(Hit::Scope) if primary => {
-                let scope = match self.bottom.problems.scope {
+                let scope = match self.bottom.problems.model.scope {
                     problems::Scope::File => problems::Scope::Workspace,
                     problems::Scope::Workspace => problems::Scope::File,
                 };
                 self.set_scope(scope);
             }
             Some(Hit::Severity(s)) if primary => {
-                self.bottom.problems.toggle(s);
+                self.bottom.problems.model.toggle(s);
                 self.bottom.mark_dirty();
             }
             // Clicked into: egui focuses the field.
@@ -737,7 +736,7 @@ impl VimApp {
                     (View::Terminals, false) => self.bottom.terminal_at(pos).map_or_else(|| self.bottom.focus(), Focus::Terminal),
                     (View::Terminals, true) => self.bottom.focus(),
                     (View::Git, _) => self.bottom.focus(),
-                    (View::Problems, _) => Focus::Problems,
+                    (View::Problems | View::Found, _) => Focus::Problems,
                 };
                 self.set_focus(focus);
             }
@@ -780,7 +779,7 @@ impl VimApp {
             chrome: &chrome,
             font,
             strip_height: self.tab_height(),
-            badge: self.bottom.problems.badge(),
+            badge: self.bottom.problems.model.badge(),
             colors: self.problem_colors(),
             field: [rgb(self.editor.default_colors.bg), theme.fg, theme.accent],
             list,
@@ -876,7 +875,7 @@ impl VimApp {
             shown: self.bottom.shown,
             height: self.bottom.rect.map_or_else(|| self.bottom.height.unwrap_or(0.0), |r| r.height()).round(),
             view: match self.bottom.view {
-                View::Problems => "problems",
+                View::Problems | View::Found => "problems",
                 View::Git => "git",
                 View::Terminals => "terminal",
             }

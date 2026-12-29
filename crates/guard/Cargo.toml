@@ -1,0 +1,17 @@
+[package]
+name = "guard"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish = false
+
+# What goes wrong in the app itself: caught, noted and said. Every crate may use it, so it uses
+# next to nothing.
+[dependencies]
+log.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

@@ -28,6 +28,10 @@ use open_windows::On;
 pub trait Request: Clone + Debug + PartialEq + Serialize + DeserializeOwned + Send + 'static {
     /// What the window is on.
     fn on(&self) -> On<'_>;
+    /// The files that a window which is there already could open instead.
+    fn files(&self) -> &[PathBuf] {
+        &[]
+    }
     /// A named session of the folder, to load instead of its usual one.
     fn session(&self) -> Option<&str> {
         None

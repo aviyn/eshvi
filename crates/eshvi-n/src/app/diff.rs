@@ -135,6 +135,8 @@ impl VimApp {
             }
             // (Neovim's window doesn't let the view be typed in.)
             Action::Typing { .. } => {}
+            // (It has no view of what is replaced.)
+            Action::ReplaceAll => {}
             Action::Command => {
                 // Neovim's command line: the keyboard is Neovim's for it (not
                 // `set_focus`, which would give it back to the view).

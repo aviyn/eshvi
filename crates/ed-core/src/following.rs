@@ -34,9 +34,22 @@ pub const FOLLOWING: &[(&str, &str, &str)] = &[
     ("nv", "g.", "What can be done here"),
     ("nv", "gt", "The next tab"),
     ("nv", "gT", "The tab before"),
+    ("nvo", "g*", "The next with this in it"),
+    ("nvo", "g#", "The last with this in it"),
+    ("nv", "g;", "Where the text was changed before"),
+    ("nv", "g,", "The change after that"),
+    ("nv", "gf", "The file named here"),
+    ("nv", "gF", "The same, and the line after its name"),
+    ("nv", "gx", "Open the link here"),
+    ("n", "g&", "The last :s again, in all lines"),
+    ("nv", "gq", "Fill lines to the width of the text"),
+    ("nv", "gw", "The same, and stay here"),
     ("nv", "gsa", "Put something around"),
     ("n", "gsd", "Delete what is around"),
     ("n", "gsr", "Replace what is around"),
+    ("n", "gsf", "Go to what is around"),
+    ("n", "gsF", "Go back to what is around"),
+    ("n", "gsh", "Mark what is around"),
     ("nv", "zz", "This line to the middle"),
     ("nv", "zt", "This line to the top"),
     ("nv", "zb", "This line to the bottom"),
@@ -61,6 +74,8 @@ pub const FOLLOWING: &[(&str, &str, &str)] = &[
     ("nv", "<C-w>L", "Move the split to the right"),
     ("nv", "<C-w>q", "Close the split, or its file"),
     ("nv", "<C-w>c", "Close the split"),
+    ("nv", "<C-w>f", "The file named here, in a split"),
+    ("nv", "<C-w>F", "The same, and the line after its name"),
     ("nv", "<C-w>o", "Close the other splits"),
     ("nv", "<C-w>z", "Only this split, and back"),
     ("nv", "<C-w>=", "Equal sizes"),
@@ -68,10 +83,16 @@ pub const FOLLOWING: &[(&str, &str, &str)] = &[
     ("nv", "<C-w>>", "Wider"),
     ("nv", "<C-w>+", "Higher"),
     ("nv", "<C-w>-", "Lower"),
+    ("nv", "ZZ", "Save and close"),
+    ("nv", "ZQ", "Close without saving"),
     ("nv", "[c", "The change before"),
     ("nv", "[d", "The problem before"),
+    ("nv", "[q", "The place found before"),
+    ("nv", "[Q", "The first place found"),
     ("nv", "]c", "The next change"),
     ("nv", "]d", "The next problem"),
+    ("nv", "]q", "The next place found"),
+    ("nv", "]Q", "The last place found"),
 ];
 
 /// After `i` and `a`, for an operator or a selection.
@@ -95,7 +116,7 @@ pub const OBJECTS: &[(&str, &str)] = &[
 /// Whether a command of the core's own goes on after this key, so that any other can follow.
 pub fn goes_on(key: &Key, selecting: bool) -> bool {
     match key {
-        Key::Char(c) => "dcy<>gzfFtTrmq\"@'`[]sS".contains(*c) || (selecting && matches!(c, 'i' | 'a')),
+        Key::Char(c) => "dcy<>=gzfFtTrmq\"@'`[]sSZ".contains(*c) || (selecting && matches!(c, 'i' | 'a')),
         key => *key == Key::Ctrl('w'),
     }
 }
@@ -126,6 +147,7 @@ impl Core {
                 Prefix::G => vec![Key::Char('g')],
                 Prefix::Window(_) => vec![Key::Ctrl('w')],
                 Prefix::Bracket { back } => vec![Key::Char(if back { '[' } else { ']' })],
+                Prefix::Quit => vec![Key::Char('Z')],
                 Prefix::Surround(Surround::Which) => vec![Key::Char('g'), Key::Char('s')],
                 Prefix::Surround(_) | Prefix::Mark | Prefix::Record => return None,
             };
@@ -153,13 +175,13 @@ mod tests {
     }
 
     /// They do nothing where there is nothing to do it with, as in the test.
-    const IDLE: &[&str] = &["gk", "gv", "gn", "gN", "gT", "gt", "gJ", "za", "zA", "zo", "zO", "zc", "zC", "<C-w>h", "<C-w>j", "<C-w>k", "<C-w>l", "<C-w>q", "<C-w>c"];
+    const IDLE: &[&str] = &["g&", "g;", "g,", "gx", "gk", "gv", "gn", "gN", "gT", "gt", "gJ", "za", "zA", "zo", "zO", "zc", "zC", "<C-w>h", "<C-w>j", "<C-w>k", "<C-w>l", "<C-w>q", "<C-w>c"];
 
     #[test]
     fn every_key_that_does_something_is_said() {
         let said = |mode: char, all: &[Key]| FOLLOWING.iter().any(|(modes, k, _)| modes.contains(mode) && keys(k).starts_with(all));
         let mut wrong = Vec::new();
-        for first in ["g", "z", "<C-w>", "[", "]", "gs"] {
+        for first in ["g", "z", "<C-w>", "[", "]", "gs", "Z"] {
             for (mode, select) in [('n', ""), ('v', "v")] {
                 for c in ' '..='~' {
                     if first == "<C-w>" && c.is_ascii_digit() {

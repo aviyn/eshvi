@@ -847,14 +847,9 @@ fn a_big_tree_walks_and_ranks_fast_enough_to_type_into() {
     let walk = Walk::files(vec![dir.clone()], || {});
     let mut first = None;
     let mut files = Vec::new();
-    loop {
-        match walk.found.recv_timeout(Duration::from_secs(60)) {
-            Ok(Found::Files(batch)) => {
-                first.get_or_insert(started.elapsed());
-                files.extend(batch);
-            }
-            Ok(Found::Done) | Err(_) => break,
-        }
+    while let Ok(Found::Files(batch)) = walk.found.recv_timeout(Duration::from_secs(60)) {
+        first.get_or_insert(started.elapsed());
+        files.extend(batch);
     }
     eprintln!("walk: {} files of {made}, first batch after {:?}, all after {:?}", files.len(), first.unwrap(), started.elapsed());
     let items: Vec<RankItem> = files.iter().map(|t| RankItem { text: t.clone(), bonus: 0, path: true }).collect();

@@ -205,8 +205,8 @@ impl Snippets {
 /// typed word that starts at `start`: so many bytes.
 pub fn typed_before(line: &str, start: usize, word: &str) -> usize {
     let before = &line[..start];
-    let parts = word.char_indices().filter(|(at, c)| *at > 0 && is_word(*c)).map(|(at, _)| at).chain([word.len()]);
-    parts.filter(|at| !word[..*at].ends_with(is_word) && before.ends_with(&word[..*at])).last().unwrap_or(0)
+    let mut parts = word.char_indices().filter(|(at, c)| *at > 0 && is_word(*c)).map(|(at, _)| at).chain([word.len()]);
+    parts.rfind(|at| !word[..*at].ends_with(is_word) && before.ends_with(&word[..*at])).unwrap_or(0)
 }
 
 /// What a snippet's variable is, unless it is about the text. `None`: there is none of that name.

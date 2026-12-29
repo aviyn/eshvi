@@ -1,4 +1,4 @@
-Made from Cargo.lock bcee7e114b586747 by scripts/rust-notices.sh.
+Made from Cargo.lock 4649592dd531236d by scripts/rust-notices.sh.
 
 The Rust crates built into Eshvi-n (eshvi-n and svtrace), grouped by the license
 Eshvi-n uses them under, with the text of each license. Each crate's source is
@@ -6677,17 +6677,17 @@ Used by:
   lsp-server 0.7.9 (https://github.com/rust-lang/rust-analyzer/tree/master/lib/lsp-server)
   once_cell 1.21.4 (https://github.com/matklad/once_cell)
   pastey 0.1.1 (https://github.com/as1100k/pastey)
-  pin-project-lite 0.2.17 (https://github.com/taiki-e/pin-project-lite)
+  pin-project-lite 0.2.19 (https://github.com/taiki-e/pin-project-lite)
   polling 3.11.0 (https://github.com/smol-rs/polling)
   proc-macro2 1.0.107 (https://github.com/dtolnay/proc-macro2)
   quote 1.0.47 (https://github.com/dtolnay/quote)
   rustc-hash 1.1.0 (https://github.com/rust-lang-nursery/rustc-hash)
   rustix-openpty 0.2.0 (https://github.com/sunfishcode/rustix-openpty)
   rustix 1.1.5 (https://github.com/bytecodealliance/rustix)
-  serde 1.0.229 (https://github.com/serde-rs/serde)
-  serde_core 1.0.229 (https://github.com/serde-rs/serde)
-  serde_derive 1.0.229 (https://github.com/serde-rs/serde)
-  serde_json 1.0.154 (https://github.com/serde-rs/json)
+  serde 1.0.230 (https://github.com/serde-rs/serde)
+  serde_core 1.0.230 (https://github.com/serde-rs/serde)
+  serde_derive 1.0.230 (https://github.com/serde-rs/serde)
+  serde_json 1.0.157 (https://github.com/serde-rs/json)
   serde_path_to_error 0.1.20 (https://github.com/dtolnay/path-to-error)
   serde_stacker 0.1.14 (https://github.com/dtolnay/serde-stacker)
   smol_str 0.2.2 (https://github.com/rust-analyzer/smol_str)

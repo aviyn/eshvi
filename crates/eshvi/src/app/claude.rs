@@ -86,12 +86,20 @@ impl Claude {
         true
     }
 
-    /// `path` was saved, or (`Err`) something wasn't.
-    pub fn saved(&mut self, result: Result<&Path, &str>) {
-        let is = |path: &Path| result.is_err() || result.is_ok_and(|p| same(p, path));
-        for (ask, path, _) in self.saves.extract_if(.., |(_, path, _)| is(path)) {
+    pub fn saved(&mut self, path: &Path) {
+        self.save_ended(path, Ok(()));
+    }
+
+    pub fn not_saved(&mut self, path: Option<&Path>, why: &str) {
+        if let Some(path) = path {
+            self.save_ended(path, Err(why));
+        }
+    }
+
+    fn save_ended(&mut self, saved: &Path, result: Result<(), &str>) {
+        for (ask, path, _) in self.saves.extract_if(.., |(_, path, _)| same(saved, path)) {
             ask.answer(Ok(match result {
-                Ok(_) => json!({ "success": true, "filePath": path, "saved": true, "message": "Saved" }),
+                Ok(()) => json!({ "success": true, "filePath": path, "saved": true, "message": "Saved" }),
                 Err(why) => json!({ "success": false, "filePath": path, "saved": false, "message": why }),
             }));
         }

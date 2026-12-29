@@ -102,7 +102,7 @@ fn a_keymaps_function_can_put_one_in() {
     std::fs::create_dir_all(folder.0.join("plugins")).unwrap();
     std::fs::write(folder.0.join("plugins/p.lua"), "keymap('i', ';s', function(ed) ed.snippet('(${1|one,two|})$0') end) local function f(ed) ed.snippet('f($1)') end command('Call', f) keymap('n', ';f', f)").unwrap();
     let mut app = App::new(&folder);
-    app.send(Command::Plugins { disabled: vec![], init: None });
+    app.send(Command::Plugins { disabled: vec![], programs: vec![], init: None });
     app.open(Path::new("a.txt"));
     app.keys("A;s");
     assert_eq!((app.text().as_str(), items(&app).as_str(), app.said().as_str()), ("a(one)", ">one two", ""));

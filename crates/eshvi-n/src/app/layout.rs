@@ -438,7 +438,6 @@ impl VimApp {
 /// which would show through as patches); else its edge cell's on that row
 /// (the last column's if `last`, the first's), so a cursorline reaches the
 /// line, and failing that `window`'s.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn half_color(
     editor: &Editor,
     w: &grid::Window,

@@ -84,6 +84,8 @@ impl Reading<'_> {
             &chunk[byte - start..]
         };
         let mut go_on = |_: &_| if self.stop.load(Ordering::Relaxed) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) };
+        // (Its scanner is native code, which nothing can check.)
+        let _at = guard::crash::at(grammar.at);
         parser.parse_with_options(&mut read, old, Some(ParseOptions::new().progress_callback(&mut go_on)))
     }
 

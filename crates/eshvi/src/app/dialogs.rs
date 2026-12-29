@@ -22,6 +22,8 @@ pub enum Question {
     /// Agents work, or programs run in terminals, as `ends` says: close the window, or `all`,
     /// all the same?
     Quit { ends: String, all: bool },
+    /// The engine hangs, so it can't say what isn't saved: close the window all the same?
+    Stuck,
 }
 
 /// Files that are saved so that something can close.
@@ -58,6 +60,7 @@ impl Window {
         match question {
             Question::Unsaved { .. } => self.questions.retain(|q| !matches!(q, Question::Unsaved { .. })),
             Question::Quit { .. } => self.questions.retain(|q| !matches!(q, Question::Quit { .. })),
+            Question::Stuck => self.questions.retain(|q| !matches!(q, Question::Stuck)),
             _ => {}
         }
         self.questions.push_back(question);
@@ -98,8 +101,16 @@ impl Window {
             Question::Macro { from, to } => (format!("Replace the macro {to}?"), format!("The macro {from} is stored in its place."), "Replace", "Keep", false),
             Question::Quit { ends, all } if *all || self.seat.alone() => ("Quit Eshvi?".into(), ends.clone(), "Quit", "Cancel", false),
             Question::Quit { ends, .. } => ("Close the window?".into(), ends.clone(), "Close", "Cancel", false),
+            Question::Stuck => (
+                "Close the window without saving?".into(),
+                "The editor doesn't answer. What you typed until a few seconds before that is offered again when you open the files.".into(),
+                "Close",
+                "Cancel",
+                false,
+            ),
         };
-        let shown = dialog(ctx, egui::Id::unique("eshvi-question"), &theme, 380.0, |ui| {
+        // (Each question has its own: egui keeps a dialog as high as it once was.)
+        let shown = dialog(ctx, egui::Id::unique(("eshvi-question", &title, &text)), &theme, 380.0, |ui| {
             dialog_title(ui, &theme, &title);
             ui.add_space(6.0);
             ui.label(egui::RichText::new(text).color(theme.fg));
@@ -123,7 +134,7 @@ impl Window {
             Some(answer) => answer,
             None if pressed(egui::Key::Enter) => Answer::Yes,
             // (Unsaved text isn't thrown away by a key that closes things.)
-            None if (cancel || matches!(question, Question::Macro { .. } | Question::Quit { .. })) && pressed(egui::Key::Escape) => Answer::Cancel,
+            None if (cancel || matches!(question, Question::Macro { .. } | Question::Quit { .. } | Question::Stuck)) && pressed(egui::Key::Escape) => Answer::Cancel,
             None => return,
         };
         let question = self.questions.pop_front().expect("it was shown");
@@ -151,6 +162,8 @@ impl Window {
             }
             (Question::Quit { all, .. }, Answer::Yes) => self.close_windows(ctx, all),
             (Question::Quit { .. }, _) => {}
+            (Question::Stuck, Answer::Yes) => self.leave(ctx),
+            (Question::Stuck, _) => self.seat.stop_quit(),
             (Question::Unsaved { closing, .. }, Answer::No) => self.close(ctx, closing, Unsaved::Discard),
             (Question::Unsaved { files, closing }, Answer::Yes) => {
                 let nameless = files.iter().filter(|t| t.path.is_none()).map(|t| t.file).collect();

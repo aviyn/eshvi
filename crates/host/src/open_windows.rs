@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use ui::agent_status::AgentState;
 use ui::quit_confirm::{Busy, Program};
 
+use crate::join::{window_env, Caller, WINDOW};
 use crate::last_windows::{Place, Window};
 use crate::Request;
 
@@ -34,6 +35,8 @@ pub enum On<'a> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Task {
     OpenFile(PathBuf),
+    /// Those that a program in one of the window's terminals asked for, and waits for.
+    OpenFiles(Vec<PathBuf>, Caller),
     /// Ask for a folder, as New Window does.
     NewWindow,
     /// Show one of the window's added folders and make it the active one.
@@ -80,6 +83,8 @@ struct Windows<R> {
     wanted: Vec<R>,
     /// How many more windows can be opened before a restart.
     spares: usize,
+    /// What later starts find this app by (`join::identity`), if they do.
+    name: Option<String>,
     quit: Option<Quit>,
     /// Windows to go to full screen, one after another: macOS refuses a second one meanwhile.
     fill: VecDeque<No>,
@@ -100,7 +105,7 @@ impl Open {
 
 impl<R> Default for Windows<R> {
     fn default() -> Self {
-        Self { open: Vec::new(), last: 0, uses: 0, front: None, wanted: Vec::new(), spares: 0, quit: None, fill: VecDeque::new(), fill_front: None, quit_wanted: false }
+        Self { open: Vec::new(), last: 0, uses: 0, front: None, wanted: Vec::new(), spares: 0, name: None, quit: None, fill: VecDeque::new(), fill_front: None, quit_wanted: false }
     }
 }
 
@@ -257,6 +262,10 @@ impl<R: Request> Shared<R> {
         self.0.borrow_mut().spares = n;
     }
 
+    pub fn set_name(&self, name: Option<String>) {
+        self.0.borrow_mut().name = name;
+    }
+
     /// Bring forward the window that has the folder that is asked for; `false`: none has it.
     /// A window that has it added shows it; one that is to load a session does.
     pub fn show_folder(&self, request: &R) -> bool {
@@ -312,6 +321,20 @@ impl<R: Request> Shared<R> {
         true
     }
 
+    /// Have window `no` do something, and bring it forward. `false`: it is gone.
+    pub fn give_to(&self, no: No, task: Task) -> bool {
+        let mut w = self.0.borrow_mut();
+        let Some(open) = w.open.iter_mut().find(|w| w.no == no) else { return false };
+        open.tasks.push(task);
+        open.show();
+        true
+    }
+
+    /// Whether files can be opened in window `no`.
+    pub fn takes_files(&self, no: No) -> bool {
+        self.0.borrow().get(no).is_some_and(|w| w.edits)
+    }
+
     /// Where to put a window that isn't asked for in another: offset from the front one, so it
     /// doesn't land exactly on top.
     pub fn beside_front(&self) -> Option<[f32; 2]> {
@@ -325,7 +348,7 @@ impl<R: Request> Shared<R> {
     /// Whether quitting now would lose something: what the windows ask about.
     pub fn would_lose(&self) -> bool {
         self.0.borrow().open.iter().any(|w| {
-            w.unsaved || !w.busy.terminals.is_empty() || w.busy.agents.iter().any(|(_, s)| *s != AgentState::Idle)
+            w.unsaved || !w.busy.terminals.is_empty() || !w.busy.git.is_empty() || w.busy.agents.iter().any(|(_, s)| *s != AgentState::Idle)
         })
     }
 
@@ -390,6 +413,13 @@ impl<R: Request> Drop for Seat<R> {
 impl<R: Request> Seat<R> {
     pub fn no(&self) -> No {
         self.no
+    }
+
+    /// What tells a program in a terminal of this window where files are to open. (Nothing, if
+    /// no later start finds this app: then also not the window that it was started from.)
+    pub fn env(&self) -> (String, String) {
+        let name = &self.shared.0.borrow().name;
+        (WINDOW.to_owned(), name.as_ref().map(|name| window_env(name, self.no)).unwrap_or_default())
     }
 
     /// Each frame: the window that has the keyboard is the front one, and where it is on the
@@ -547,6 +577,7 @@ impl<R: Request> Seat<R> {
             let folder = other.folder.file_name().map_or_else(|| other.folder.to_string_lossy(), |n| n.to_string_lossy());
             all.agents.extend(other.busy.agents.iter().map(|(name, s)| (format!("{name} in {folder}"), *s)));
             all.terminals.extend(other.busy.terminals.iter().map(|p| Program { folder: Some(folder.to_string()), ..p.clone() }));
+            all.git.extend(other.busy.git.iter().map(|what| format!("{what} in {folder}")));
         }
         all
     }
@@ -867,7 +898,7 @@ mod tests {
     fn what_the_others_run_is_named_by_their_folder() {
         let (shared, a, b, _c) = three();
         assert!(!shared.would_lose());
-        let run = |name: &str, state| Busy { agents: vec![(name.into(), state)], terminals: vec![] };
+        let run = |name: &str, state| Busy { agents: vec![(name.into(), state)], ..Busy::default() };
         b.report(None, vec![], run("Claude", AgentState::Idle), false);
         assert!(!shared.would_lose(), "an idle agent");
         b.report(None, vec![], Busy { terminals: vec![Program { name: "make".into(), folder: None }], ..run("Claude", AgentState::Running) }, false);
@@ -875,6 +906,8 @@ mod tests {
         let all = a.all_busy(run("Codex", AgentState::Running));
         let names: Vec<&str> = all.agents.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!((names, all.terminals), (vec!["Codex", "Claude in b"], vec![Program { name: "make".into(), folder: Some("b".into()) }]));
+        b.report(None, vec![], Busy { git: vec!["Pushing".into()], ..Busy::default() }, false);
+        assert!(shared.would_lose() && a.all_busy(Busy::default()).git == ["Pushing in b"]);
         b.report(None, vec![], Busy::default(), true);
         assert!(shared.would_lose(), "unsaved changes");
     }

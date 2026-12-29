@@ -89,6 +89,10 @@ pub fn parse(text: &str) -> Result<Command<'_>, String> {
         }
     };
     let rest = rest.trim_start();
+    // (`:&` is `:s` again.)
+    if let Some(args) = rest.strip_prefix('&') {
+        return Ok(Command { from, to, name: "s", bang: false, args: args.trim_start(), long: None });
+    }
     let end = rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len());
     let long = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
     let long = (end > 0 && long > end).then(|| {
@@ -144,6 +148,7 @@ mod tests {
         assert_eq!(read("s#a/b#c#g"), ("s", false, "#a/b#c#g"));
         assert_eq!(read("s!a!b!"), ("s", false, "!a!b!"));
         assert_eq!(read("m$"), ("m", false, "$"));
+        assert_eq!((read("&"), read("%&&")), (("s", false, ""), ("s", false, "&")));
         assert_eq!(read("normal Ax "), ("normal", false, "Ax "));
         assert_eq!(parse("2let_line2! 3").unwrap().long, Some(("let_line2", true, "3")));
         assert_eq!((parse("d3").unwrap().long, parse("d 3").unwrap().long, parse("3").unwrap().long), (Some(("d3", false, "")), None, None));

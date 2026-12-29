@@ -58,6 +58,57 @@ pub struct Jumps {
 
 const JUMPS: usize = 100;
 
+/// Where a file was changed, for `g;` and `g,`.
+#[derive(Clone, Debug, Default)]
+pub struct Changed {
+    places: Vec<Pos>,
+    /// The one it is at; `places.len()` after a change.
+    at: usize,
+}
+
+/// Changes in a line that are closer than this are one place.
+const NEAR: u32 = 79;
+
+impl Changed {
+    pub fn last(&self) -> Option<Pos> {
+        self.places.last().copied()
+    }
+
+    /// Move those there are along with `edit`, and note where that is itself.
+    pub fn edited(&mut self, edit: &Edit) {
+        for pos in &mut self.places {
+            *pos = moved(*pos, edit).unwrap_or(edit.start);
+        }
+        // (Typed text: its last character.)
+        let typed = !edit.inserted.is_empty() && !edit.inserted.contains('\n') && !edit.removed.contains('\n');
+        let last = edit.inserted.chars().next_back().map_or(0, char::len_utf8) as u32;
+        let new = if typed { Pos::new(edit.new_end.line, edit.new_end.byte - last) } else { edit.start };
+        let same = |p: &&mut Pos| p.line == new.line && p.byte.abs_diff(new.byte) <= NEAR;
+        match self.places.last_mut().filter(same) {
+            Some(last) => *last = new,
+            None => self.places.push(new),
+        }
+        if self.places.len() > JUMPS {
+            self.places.remove(0);
+        }
+        self.at = self.places.len();
+    }
+
+    /// The place that is `by` further, or the first or last if there are fewer.
+    pub fn go(&mut self, by: isize) -> Result<Pos, &'static str> {
+        let last = self.places.len().checked_sub(1).ok_or("Nothing was changed yet")?;
+        let to = self.at.saturating_add_signed(by);
+        if by < 0 && self.at == 0 {
+            return Err("This is the first change");
+        }
+        if by > 0 && self.at >= last {
+            return Err("This is the last change");
+        }
+        self.at = to.min(last);
+        Ok(self.places[self.at])
+    }
+}
+
 impl Jumps {
     /// Something jumps away from `place`.
     pub fn leave(&mut self, place: Place) {

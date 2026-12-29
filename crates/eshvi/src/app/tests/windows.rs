@@ -101,6 +101,51 @@ fn files_from_the_finder_go_to_the_window_of_their_folder() {
     assert!(!has("e.txt")(a.w()) && !has("b.txt")(b.w()));
 }
 
+/// As `git commit` in a terminal of the window, with `EDITOR=eshvi`.
+#[test]
+fn a_program_in_a_terminal_waits_until_its_file_is_closed() {
+    use host::join::{Caller, Door, Joined, Message};
+    let home = Home::new(FILES);
+    let app = App::new(&home);
+    app.shared.set_name(Some("me".into()));
+    let mut a = app.window(Some("work"), &["work/a.txt"]);
+    assert_eq!(a.w().seat.env().1, format!("me:{}", a.w().seat.no()));
+    // (Short: a socket's path has a limit of 104 bytes.)
+    let dir = PathBuf::from(format!("/tmp/eshvi-caller-{}", std::process::id()));
+    let door = Door::<Opening>::default();
+    let opening = Opening { files: vec![home.0.join("e.txt")], ..Opening::default() };
+    let message = move || Message { request: opening.clone(), only_show: false, window: Some(1) };
+    let Joined::Own(Some(_listener)) = host::join::join(&dir, "me", &message(), true, &door) else { panic!("the first is it") };
+    let ask = |door: &Door<Opening>| {
+        let (dir, message) = (dir.clone(), message());
+        let program = std::thread::spawn(move || host::join::through_app(&dir, "me", &message, || Err(std::io::Error::other("it runs"))));
+        assert!(door.wait(std::time::Duration::from_secs(5)));
+        let Some(host::join::Asked::Joined(message, mut ticket)) = door.take().pop() else { panic!("a file") };
+        assert!(ticket.opening());
+        assert!(app.shared.give_to(1, Task::OpenFiles(message.request.files, Caller::new(ticket))));
+        program
+    };
+    let has = |w: &Window| w.active_path().is_some_and(|p| p.ends_with("e.txt"));
+    a.act(Act::Panel(Panel::Terminal));
+    let terminal = a.w().focus;
+    assert!(matches!(terminal, Focus::Terminal(_)));
+    let program = ask(&door);
+    a.until("it is open, with the keyboard", |w| has(w) && w.focus == Focus::Editor);
+    a.settle();
+    assert!(!program.is_finished());
+    a.typed(":wq\r");
+    a.until("it is closed", |w| !has(w));
+    assert_eq!(program.join().unwrap(), Some(0));
+    a.until("the terminal has the keyboard again", |w| w.focus == terminal);
+    // Closing the window ends the waiting too.
+    let program = ask(&door);
+    a.until("it is open", has);
+    drop(a);
+    assert_eq!(program.join().unwrap(), Some(0));
+    assert!(!app.shared.give_to(1, Task::NewWindow) && !app.shared.takes_files(1));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn quitting_asks_each_window_in_turn() {
     let home = Home::new(FILES);
@@ -192,4 +237,65 @@ fn folders_that_were_open_can_be_chosen() {
     w.key(Key::Enter, Modifiers::NONE);
     w.settle();
     assert_eq!(app.wanted(), [home.0.join("work")]);
+}
+
+/// A clipboard that doesn't answer until it is let: what a file on a dead disk is too.
+struct Dead(std::sync::Arc<std::sync::Mutex<()>>);
+
+impl Clipboard for Dead {
+    fn get(&mut self) -> Option<String> {
+        drop(self.0.lock());
+        Some("late".into())
+    }
+
+    fn set(&mut self, _: &str) {}
+}
+
+/// An engine that hangs doesn't hang the window, which says so, and closes if that is wanted.
+#[test]
+fn an_engine_that_hangs_is_said() {
+    let home = Home::new(FILES);
+    let answers = std::sync::Arc::new(std::sync::Mutex::new(()));
+    let theirs = answers.clone();
+    let opening = Opening { folder: Some(home.0.join("work")), files: vec![home.0.join("work/a.txt")], ..Opening::default() };
+    let mut w = home.with_clipboard(&Shared::default(), opening, move || Dead(theirs.clone()));
+    let hold = answers.lock().unwrap();
+    w.typed("\"+P");
+    w.until("it is said", |w| w.stuck_engine);
+    assert!(w.all().contains("The editor doesn't answer"), "{}", w.all());
+    w.typed("x");
+    w.act(Act::Quit);
+    w.until("it asks", |w| w.questions.iter().any(|q| matches!(q, dialogs::Question::Stuck)));
+    w.key(Key::Escape, Modifiers::NONE);
+    assert!(!w.w().leaving && w.w().questions.is_empty());
+    // What was typed meanwhile is done.
+    drop(hold);
+    w.until("it goes on", |w| !w.stuck_engine);
+    w.settle();
+    assert!(w.all().contains("lata"), "{}", w.all());
+    // Closing leaves it behind.
+    let hold = answers.lock().unwrap();
+    w.typed("\"+P");
+    w.until("it hangs again", |w| w.stuck_engine);
+    w.act(Act::Quit);
+    w.until("it asks again", |w| !w.questions.is_empty());
+    w.key(Key::Enter, Modifiers::NONE);
+    w.until("it closes", |w| w.leaving);
+    let start = Instant::now();
+    drop(w);
+    assert!(start.elapsed() < std::time::Duration::from_secs(5), "{:?}", start.elapsed());
+    drop(hold);
+}
+
+/// `:Log`, and what goes wrong on a thread.
+#[test]
+fn what_goes_wrong_is_said_and_written_down() {
+    let home = Home::new(FILES);
+    let mut w = home.open(&["a.txt"]);
+    w.command("Log");
+    assert!(w.all().contains("There is nothing in ~/.local/state/eshvi/eshvi.log yet"), "{}", w.all());
+    home.write(".local/state/eshvi/eshvi.log", "something\n");
+    w.command("Log");
+    w.until("it is open", |w| w.tabs.len() == 2);
+    assert_eq!(w.names(), ["a.txt", "eshvi.log"]);
 }

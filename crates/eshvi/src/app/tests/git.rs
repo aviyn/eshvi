@@ -111,6 +111,29 @@ fn a_file_s_changes_are_looked_at_staged_and_discarded() {
     assert_eq!(w.text(0), "fn main() {\n    two();\n}");
 }
 
+/// A commit hook that doesn't end: quitting asks, and `:GitCancel` stops it.
+#[test]
+fn a_commit_that_hangs_is_cancelled() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::repository();
+    home.write("work/.git/hooks/pre-commit", "#!/bin/sh\nsleep 60\n");
+    std::fs::set_permissions(home.0.join("work/.git/hooks/pre-commit"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut w = home.open(&["a.rs"]);
+    w.until("git was asked", |w| changed(w, 0, 3));
+    w.h.state_mut().as_mut().unwrap().run_git(ui::git::Op::Commit { message: "never".into(), amend: false, stage_all: true, then: Default::default() });
+    w.until("it takes long", |w| w.scm.ops.long() == Some("Committing"));
+    w.act(Act::Quit);
+    assert!(matches!(w.w().questions.front(), Some(dialogs::Question::Quit { ends, .. }) if ends == "git isn't done yet (Committing)."));
+    w.key(Key::Escape, Modifiers::NONE);
+    w.typed(":GitCancel");
+    w.key(Key::Enter, Modifiers::NONE);
+    w.until("it is over", |w| w.scm.ops.running.is_empty());
+    assert!(w.message().contains("Commit was cancelled."), "{}", w.message());
+    assert_eq!(home.git(&["log", "--format=%s"]), "first");
+    w.act(Act::Quit);
+    w.until("nothing is asked", |w| w.leaving);
+}
+
 #[test]
 fn what_is_not_saved_is_not_discarded() {
     let home = Home::repository();
@@ -125,7 +148,7 @@ fn what_is_not_saved_is_not_discarded() {
     w.settle();
     assert!(home.read("work/a.rs").contains("two"));
     // Undone, it can be, and shows what git has.
-    w.act(Act::Undo);
+    w.act(Act::Do(Do::Undo));
     w.until("there is none", |w| !w.tabs[0].modified);
     w.h.state_mut().as_mut().unwrap().run_git(discard);
     w.until("it is discarded", |w| changed(w, 0, 2));
@@ -157,12 +180,12 @@ fn a_change_in_the_text_is_staged_and_undone() {
     w.typed("]c");
     w.settle();
     assert_eq!(line(&w), 25);
-    w.act(Act::StageChange);
+    w.act(Act::Do(Do::StageChange));
     w.until("Source Control knows", |w| changed(w, 1, 3));
     assert_eq!(home.git(&["diff", "--cached", "--numstat"]), "1\t0\tb.txt");
     w.key(Key::F5, Modifiers::ALT | Modifiers::SHIFT);
     w.settle();
-    w.act(Act::UndoChange);
+    w.act(Act::Do(Do::UndoChange));
     w.until("the line is as it was", |w| w.tabs[0].modified);
     w.typed("gg");
     w.settle();
@@ -204,7 +227,7 @@ fn the_new_side_of_a_diff_is_typed_in() {
     w.typed("_more");
     w.key(Key::Q, Modifiers::NONE);
     w.typed("q");
-    w.act(Act::Undo);
+    w.act(Act::Do(Do::Undo));
     w.typed("_a");
     assert_eq!(home.read("work/a.rs"), "fn main() {\n    two();\n}\n", "not written yet");
     w.key(Key::Escape, Modifiers::NONE);
@@ -236,5 +259,5 @@ fn a_file_that_is_not_saved_is_not_typed_in_the_diff() {
     w.key(Key::C, Modifiers::NONE);
     w.key(Key::I, Modifiers::NONE);
     assert!(!typing(w.w()) && w.message().contains("aren't saved"), "{}", w.message());
-    w.act(Act::Undo);
+    w.act(Act::Do(Do::Undo));
 }

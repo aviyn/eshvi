@@ -6,7 +6,8 @@ use std::ops::Range;
 use ed_proto::{Edit, FileId, Fold, Hint, Line, Pos, Room};
 
 use crate::folds::{self, Closed};
-use crate::marks::moved;
+use crate::global::Marked;
+use crate::marks::{moved, Changed};
 use crate::options::Indent;
 use crate::text::Text;
 use crate::undo::{Change, History, Mark};
@@ -43,6 +44,8 @@ pub struct File {
     pub selected: Option<Selected>,
     /// Where the last insertion ended, for `gi`.
     pub inserted: Option<Pos>,
+    /// Where it was changed, for `g;`.
+    pub changed: Changed,
     /// Where the cursor was when no split showed it any more.
     pub cursor: Pos,
     /// And what was folded there.
@@ -52,6 +55,8 @@ pub struct File {
     /// What is shown between its characters, in the order of the text.
     pub hints: Vec<Hint>,
     pub indent: Indent,
+    /// The lines that `:g` hasn't come to yet.
+    pub marked: Marked,
     /// The state being written, until the engine says how that went.
     pub writing: Option<u64>,
 }
@@ -71,11 +76,13 @@ impl File {
             marks: BTreeMap::new(),
             selected: None,
             inserted: None,
+            changed: Changed::default(),
             cursor: Pos::default(),
             closed: Closed::default(),
             folds: None,
             hints: Vec::new(),
             indent,
+            marked: Marked::default(),
             writing: None,
         }
     }
@@ -186,6 +193,8 @@ impl File {
         }
         self.inserted.iter_mut().for_each(near);
         near(&mut self.cursor);
+        self.changed.edited(edit);
+        self.marked.edited(edit);
         self.closed.edited(edit);
         if let Some(known) = &mut self.folds {
             *known = folds::moved(known, edit);
@@ -255,7 +264,7 @@ impl File {
 
 /// The text of a file that has `contents`, whether its last line has a line break, and whether
 /// they are Windows'.
-fn split(contents: &str) -> (Text, bool, bool) {
+pub fn split(contents: &str) -> (Text, bool, bool) {
     let crlf = contents.contains("\r\n") && contents.bytes().filter(|b| *b == b'\n').count() == contents.matches("\r\n").count();
     let contents = if crlf { contents.replace("\r\n", "\n").into() } else { std::borrow::Cow::Borrowed(contents) };
     match contents.strip_suffix('\n') {

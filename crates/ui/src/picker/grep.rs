@@ -327,7 +327,7 @@ impl Grep {
         std::thread::Builder::new()
             .name("picker-grep".into())
             .spawn(move || {
-                run(&scope, &shared);
+                guard::job("the search in files", || run(&scope, &shared));
                 let capped = shared.count.load(Ordering::Relaxed) >= MAX_MATCHES;
                 let _ = shared.out.send(Msg::Done { capped });
                 (shared.wake)();

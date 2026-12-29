@@ -87,34 +87,41 @@ impl ChangesWorker {
                         queue.clear();
                         continue;
                     }
-                    let now = now_ms();
-                    let mut ended = Vec::new();
-                    let mut replies = Vec::new();
-                    for req in queue.drain(..) {
-                        match req {
-                            Request::Agents(specs) => model.agents(&specs, now),
-                            Request::TurnEnded(id) => ended.push(id),
-                            Request::Saved(path) => model.saved(&path),
-                            Request::Accept { top, paths } => {
-                                model.accept(&top, &paths);
+                    let done = guard::job("following the agents' changes", || {
+                        let now = now_ms();
+                        let mut ended = Vec::new();
+                        let mut replies = Vec::new();
+                        for req in queue.drain(..) {
+                            match req {
+                                Request::Agents(specs) => model.agents(&specs, now),
+                                Request::TurnEnded(id) => ended.push(id),
+                                Request::Saved(path) => model.saved(&path),
+                                Request::Accept { top, paths } => {
+                                    model.accept(&top, &paths);
+                                }
+                                Request::Reject { top, path } => {
+                                    let result = model.reject(&top, &path);
+                                    replies.push(Reply::Rejected { path, result });
+                                }
+                                Request::HooksWrote | Request::DiskChanged | Request::GitRead => {}
                             }
-                            Request::Reject { top, path } => {
-                                let result = model.reject(&top, &path);
-                                replies.push(Reply::Rejected { path, result });
+                        }
+                        let view = model.pass(now, &ended);
+                        last_pass = Some(std::time::Instant::now());
+                        replies.extend(model.take_notes().into_iter().map(Reply::Note));
+                        replies.push(Reply::View(view));
+                        for reply in replies {
+                            if res_tx.send(reply).is_err() {
+                                return false;
                             }
-                            Request::HooksWrote | Request::DiskChanged | Request::GitRead => {}
                         }
+                        wake();
+                        true
+                    });
+                    queue.clear();
+                    if done == Some(false) {
+                        return;
                     }
-                    let view = model.pass(now, &ended);
-                    last_pass = Some(std::time::Instant::now());
-                    replies.extend(model.take_notes().into_iter().map(Reply::Note));
-                    replies.push(Reply::View(view));
-                    for reply in replies {
-                        if res_tx.send(reply).is_err() {
-                            return;
-                        }
-                    }
-                    wake();
                 }
             })
             .expect("changes thread");

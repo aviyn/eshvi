@@ -3,7 +3,9 @@
 //! what they say while something is typed.
 
 mod following;
+mod found;
 mod lists;
+mod replace;
 pub mod servers;
 mod typing;
 
@@ -16,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ed_core::{Ask, Core, Indent, Macro, OnChange, Options, Out};
-use ed_proto::{keys, Arrangement, Command, CommandLine, Cursor, Do, Event, FileId, Frame, Grep, Key, Listed, Mode, OpenFile, PickerItem, Pos, Selected, Side, Tab, Unsaved};
+use ed_proto::{keys, Arrangement, Command, CommandLine, Cursor, Do, Event, FileId, Frame, Grep, Jump, Key, Listed, Mode, OpenFile, Pane, Panel, PickerItem, Pos, Selected, Side, Tab, Unsaved};
 
 use ed_syntax::Languages;
 
@@ -28,9 +30,10 @@ use crate::frame;
 use crate::keymaps::Keymaps;
 use crate::memory::Memory;
 use crate::recovery::{Found, Store};
-use crate::scripts::Lua;
+use crate::scripts::{Ended, Lua};
 use crate::snippets::{self, Snippets};
-use crate::{In, Start};
+use crate::{Busy, In, Start};
+pub use found::Made;
 use servers::Help;
 
 /// Unsaved text is copied this long after the last change...
@@ -122,17 +125,27 @@ struct State {
     /// The files whose texts it wants, with the version that it was told, and when.
     texts: HashMap<FileId, Option<(u64, Instant)>>,
     offered: lists::Offered,
+    found: found::Places,
+    /// For what ends later.
+    itself: Sender<In>,
     /// When something went wrong in Eshvi itself.
     failed: Option<Instant>,
+    /// How often the GUI was told of something that takes the keyboard, and hasn't heard it yet.
+    away: usize,
     ended: bool,
 }
 
-pub fn run(start: Start, itself: Sender<In>, inbox: Receiver<In>, outbox: Sender<Vec<Event>>) {
+pub fn run(start: Start, itself: Sender<In>, inbox: Receiver<In>, outbox: Sender<Vec<Event>>, busy: &Busy) {
     let mut core = Core::with(Options::default(), start.clipboard, start.layout);
     let store = Rc::new(RefCell::new(Store::new(start.recovery)));
-    let lua = Rc::new(Lua::new(start.shipped, start.plugins, start.macros, store.clone()));
+    let programs = itself.clone();
+    let ended = move || -> Box<dyn FnOnce(Ended) + Send> {
+        let programs = programs.clone();
+        Box::new(move |ended| drop(programs.send(In::Program(ended))))
+    };
+    let lua = Rc::new(Lua::new(start.shipped, start.plugins, start.macros, store.clone(), Rc::new(ended)));
     core.set_scripts(lua.clone());
-    let (waker, changed) = (itself.clone(), itself.clone());
+    let (waker, changed, own) = (itself.clone(), itself.clone(), itself.clone());
     let mut state = State {
         core,
         languages: start.languages.clone(),
@@ -158,11 +171,14 @@ pub fn run(start: Start, itself: Sender<In>, inbox: Receiver<In>, outbox: Sender
         arranged: None,
         texts: HashMap::new(),
         offered: lists::Offered::default(),
+        found: Default::default(),
+        itself: own,
         failed: None,
+        away: 0,
         ended: false,
     };
     state.guarded(State::say_what_was_left);
-    if caught(|| state.work(&inbox, &outbox, &start.wake)).is_none() {
+    if caught(|| state.work(&inbox, &outbox, &start.wake, busy)).is_none() {
         state.leave();
     }
     // (The window sees then that nobody is here any more.)
@@ -172,14 +188,16 @@ pub fn run(start: Start, itself: Sender<In>, inbox: Receiver<In>, outbox: Sender
 
 /// What `f` returns; `None` if it panicked.
 fn caught<T>(f: impl FnOnce() -> T) -> Option<T> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok()
+    guard::caught(f).inspect_err(|why| log::error!("the engine failed: {}", why.replace('\n', " at "))).ok()
 }
 
 impl State {
-    fn work(&mut self, inbox: &Receiver<In>, outbox: &Sender<Vec<Event>>, wake: &dyn Fn()) {
+    fn work(&mut self, inbox: &Receiver<In>, outbox: &Sender<Vec<Event>>, wake: &dyn Fn(), busy: &Busy) {
         loop {
+            busy.begin();
             self.caught(State::show);
             if !self.events.is_empty() {
+                self.away += usize::from(self.keyboard_goes());
                 if outbox.send(std::mem::take(&mut self.events)).is_err() {
                     break;
                 }
@@ -191,12 +209,18 @@ impl State {
             let next = self.caught(|s| s.next()).unwrap_or_else(Instant::now);
             // (What there is to do then can be what went wrong.)
             let next = self.failed.map_or(next, |t| next.max(t + PAUSE));
-            match inbox.recv_timeout(next.saturating_duration_since(Instant::now())) {
+            busy.end();
+            let came = inbox.recv_timeout(next.saturating_duration_since(Instant::now()));
+            busy.begin();
+            match came {
                 Ok(first) => {
                     // (Keys can come faster than frames are of use.)
                     for next in std::iter::once(first).chain(inbox.try_iter()) {
                         match next {
                             In::Command(command) => self.guarded(|s| s.command(command)),
+                            In::Heard(times) => self.away = self.away.saturating_sub(times),
+                            In::Program(ended) => self.guarded(|s| s.lua.clone().ended(&mut s.core, ended)),
+                            In::Made(made) => self.guarded(|s| s.made(made)),
                             In::Colors | In::Servers | In::Changes => {}
                             // The window is gone, and nobody said what to do with what isn't saved.
                             In::Gone => return self.leave(),
@@ -289,6 +313,7 @@ impl State {
             self.events.push(Event::CommandLine(line));
         }
         self.show_help();
+        self.show_found();
         self.say_following();
         self.colors.look(&mut self.core);
         for staged in self.changes.look(&self.core) {
@@ -440,7 +465,7 @@ impl State {
         }
         self.close_help(&command);
         match command {
-            Command::Keys(notation) => keys(&notation).into_iter().for_each(|k| self.key(k)),
+            Command::Keys(notation) => self.keys(&notation),
             Command::Paste(text) => self.type_key(Key::Text(text)),
             Command::Do(what) => self.act(what),
             Command::Pointer { view, pos, press } => self.core.pointer(view, pos, press),
@@ -491,14 +516,22 @@ impl State {
             // (The servers' languages can have other names now.)
             Command::LanguagesChanged => self.set_servers(None),
             Command::Servers(servers) => self.set_servers(Some(servers)),
-            Command::Plugins { disabled, init } => {
+            Command::Plugins { disabled, programs, init } => {
                 let time = Duration::from_millis(self.core.options().plugintimeout.into());
-                let (bound, wrong) = self.lua.load(&disabled, init.as_ref(), time);
+                let (bound, wrong) = self.lua.load(&disabled, programs, init.as_ref(), time);
                 self.core.bind(bound);
                 wrong.into_iter().for_each(|w| self.complain(w));
             }
             Command::SaveMacro { from, to } => self.save_macro(from, &to),
             Command::Complete(item) => self.complete(item),
+            Command::Found { title, places } => {
+                self.set_found(title, places);
+                self.events.push(Event::Panel(Panel::Found(Pane::Show)));
+                self.go_to_found(Jump::First);
+            }
+            Command::GoToFound(jump) => self.go_to_found(jump),
+            Command::PlanReplace { old, new, files } => self.plan_replace(old, new, files),
+            Command::Replace(swaps) => self.replace(swaps),
             Command::AskServer { id, server, method, params, cursor } => self.ask_server(id, &server, &method, params, cursor),
             Command::PickerQuery { id, text } => self.look_for_symbols(id, text),
             Command::RunAction { id, index } => self.run_action(id, index),
@@ -521,6 +554,27 @@ impl State {
                     self.end();
                 }
             }
+        }
+    }
+
+    /// Whether something was asked for that takes the keyboard from the text.
+    fn keyboard_goes(&self) -> bool {
+        self.events.iter().any(Event::takes_keyboard)
+    }
+
+    /// Keys that were typed. Those after one that opens something else are for that.
+    fn keys(&mut self, notation: &str) {
+        let mut keys = keys(notation).into_iter();
+        while self.away == 0 && !self.keyboard_goes() {
+            let Some(key) = keys.next() else { return };
+            self.key(key);
+            if keys.len() > 0 {
+                self.carry_out();
+            }
+        }
+        let ahead = ed_proto::notation(keys.as_slice());
+        if !ahead.is_empty() {
+            self.events.push(Event::TypedAhead(ahead));
         }
     }
 
@@ -660,6 +714,8 @@ impl State {
             }
             Do::NextProblem => self.asked(Ask::NextDiagnostic, view, file, self.cursor()),
             Do::PreviousProblem => self.asked(Ask::PreviousDiagnostic, view, file, self.cursor()),
+            Do::NextFound => self.go_to_found(Jump::Next(1)),
+            Do::PreviousFound => self.go_to_found(Jump::Previous(1)),
             Do::NextChange | Do::PreviousChange | Do::StageChange | Do::UndoChange => {
                 let what = match what {
                     Do::NextChange => OnChange::Next,
@@ -674,7 +730,7 @@ impl State {
             Do::Grep if selecting => self.core.keys(":PickGrepWord<CR>"),
             Do::Grep => self.events.push(Event::Grep(Grep::Pattern(String::new()))),
             Do::Problems => self.asked(Ask::Problems, view, file, self.cursor()),
-            Do::Files => self.events.push(Event::PickFiles(self.memory.files())),
+            Do::Files => self.pick_files(String::new()),
             Do::List(what) => self.list(what),
         }
     }
@@ -728,6 +784,7 @@ impl State {
                     Out::Edited { file, version, edits } => {
                         self.help.edited(file, version, &edits);
                         self.changes.edited(file, &edits);
+                        self.move_found(file, &edits);
                         self.colors.edited(file, version, edits);
                         let now = Instant::now();
                         let disk = self.disk.entry(file).or_default();
@@ -736,6 +793,9 @@ impl State {
                     Out::Message { error, text } => self.message(error, text),
                     Out::Write { file, path, force } => {
                         let result = self.write(file, path.as_deref(), force);
+                        if let Err(why) = &result {
+                            self.not_saved(file, why.clone());
+                        }
                         self.core.written(file, result.as_deref().map_err(Clone::clone));
                     }
                     Out::Open { path, split, at } => self.open(Path::new(&path), split, at),
@@ -744,6 +804,11 @@ impl State {
                         self.note(did);
                     }
                     // (A macro's; it said why, where it couldn't be done.)
+                    Out::Found { title, file, at } => self.found_lines(title, file, at),
+                    Out::GoToFound(jump) => self.go_to_found(jump),
+                    Out::Make(args) => self.make(&args),
+                    Out::StopMake => self.stop_make(),
+                    Out::Replace { old, new } => self.events.push(Event::Replace { old, new }),
                     Out::Did(number) => {
                         let did = self.lua.did(number);
                         self.note(Ok(did));
@@ -751,7 +816,9 @@ impl State {
                     Out::Ask { what, view, file, pos } => self.asked(what, view, file, pos),
                     Out::Change { what, file, pos } => self.on_change(what, file, pos.line as usize),
                     Out::Languages { what, names } => self.events.push(Event::Languages { what, names }),
-                    Out::PickFiles => self.events.push(Event::PickFiles(self.memory.files())),
+                    Out::PickFiles => self.pick_files(String::new()),
+                    Out::GoToFile { name, line, split, from } => self.go_to_file(&name, line, split, from),
+                    Out::OpenLink(link) => self.events.push(Event::OpenLink(link)),
                     Out::List(what) => self.list(what),
                     Out::NextKeys => self.toggle_next_keys(),
                     Out::Grep(what) => self.events.push(Event::Grep(what)),
@@ -848,6 +915,27 @@ impl State {
         }
     }
 
+    fn pick_files(&mut self, query: String) {
+        self.events.push(Event::PickFiles { recent: self.memory.files(), query });
+    }
+
+    /// `gf`: a file by the name that `from` has for it: beside that, or in one of the folders. If
+    /// there is none, the picker has those that are like it.
+    fn go_to_file(&mut self, name: &str, line: Option<u32>, split: Option<Side>, from: FileId) {
+        let beside = self.path(from).and_then(|p| p.parent().map(Path::to_owned));
+        // (As git writes them in a diff.)
+        let short = name.strip_prefix("a/").or(name.strip_prefix("b/"));
+        let places = || beside.iter().chain(&self.folders);
+        let found = [Some(name), short].into_iter().flatten().find_map(|name| places().map(|f| disk::absolute(Path::new(name), f)).find(|p| p.is_file()));
+        match found {
+            Some(path) => self.open(&path, split, line.map(|l| Pos::new(l - 1, 0))),
+            None => {
+                self.message(false, format!("There is no {name} here. These are like it."));
+                self.pick_files(short.unwrap_or(name).trim_start_matches(['.', '/']).to_owned());
+            }
+        }
+    }
+
     /// Open what was open once, if nothing is. What is gone is left out.
     fn arrange(&mut self, kept: &Arrangement) {
         if !self.is_blank() {
@@ -910,6 +998,7 @@ impl State {
                 Out::Edited { file, version, edits } => {
                     self.help.edited(file, version, &edits);
                     self.changes.edited(file, &edits);
+                    self.move_found(file, &edits);
                     self.colors.edited(file, version, edits);
                 }
                 Out::Message { error, text } => self.message(error, text),
@@ -933,14 +1022,25 @@ impl State {
         Ok(name)
     }
 
+    fn not_saved(&mut self, file: FileId, why: String) {
+        let path = self.path(file);
+        self.events.push(Event::NotSaved { path, why });
+    }
+
     /// From a dialog, which asked whether to write over a file.
     fn save_as(&mut self, path: &Path) {
         let file = self.file();
         let path = disk::absolute(path, self.folder());
         if self.opened(&path).is_some_and(|f| f != file) {
-            return self.complain(format!("{} is open in another tab", path.display()));
+            let why = format!("{} is open in another tab", path.display());
+            self.not_saved(file, why.clone());
+            return self.complain(why);
         }
-        let Some(name) = path.to_str() else { return self.complain("The name isn't text in UTF-8") };
+        let Some(name) = path.to_str() else {
+            let why = "The name isn't text in UTF-8";
+            self.not_saved(file, why.into());
+            return self.complain(why);
+        };
         let before = self.core.path(file).map(str::to_owned);
         self.core.rename(file, Some(name));
         self.core.save(file, None, true);
@@ -952,6 +1052,7 @@ impl State {
     }
 
     fn renamed(&mut self, from: &Path, to: &Path) {
+        self.found.renamed(from, to);
         for file in self.core.files() {
             let new = self.path(file).and_then(|p| p.strip_prefix(from).ok().map(|rest| if rest.as_os_str().is_empty() { to.to_owned() } else { to.join(rest) }));
             if let Some(new) = new.as_deref().and_then(Path::to_str) {

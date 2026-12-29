@@ -75,6 +75,8 @@ pub struct Settings {
     pub auto_install: bool,
     /// The plugins that aren't used.
     pub disabled: Vec<String>,
+    /// What plugins may run.
+    pub programs: Vec<String>,
     /// `init.lua` with the settings it was given, if keys run functions in it.
     pub init: Option<(String, Json)>,
 }
@@ -197,6 +199,7 @@ fn read(files: &Files, is_program: fn(&str) -> bool, has: fn(&str) -> bool) -> R
         grammars,
         auto_install: init.auto_install.unwrap_or(all["grammars"]["auto_install"] == true),
         disabled,
+        programs: names(&all["plugins"]["programs"]),
         init: init.functions.then(|| (files.init.clone(), given)),
     };
     Read { settings, wrong, broken }
@@ -226,7 +229,7 @@ fn defaults() -> Fields {
         }
     }
     let modes: Fields = MODES.iter().map(|(mode, _)| ((*mode).to_owned(), json!({}))).collect();
-    for (name, value) in [("keys", modes.into()), ("languages", json!({})), ("grammars", json!({ "install": [], "auto_install": true })), ("servers", known_servers().into()), ("plugins", json!({ "disabled": [] }))] {
+    for (name, value) in [("keys", modes.into()), ("languages", json!({})), ("grammars", json!({ "install": [], "auto_install": true })), ("servers", known_servers().into()), ("plugins", json!({ "disabled": [], "programs": [] }))] {
         all.insert(name.into(), value);
     }
     all
@@ -284,7 +287,7 @@ fn check(at: &[String], value: &Json) -> Result<(), String> {
             says[field] = value.clone();
             ed_lua::server(name, &says).map(drop)
         }
-        ["grammars", "install"] | ["plugins", "disabled"] => texts(value).map(drop).ok_or("it is a list of names".into()),
+        ["grammars", "install"] | ["plugins", "disabled" | "programs"] => texts(value).map(drop).ok_or("it is a list of names".into()),
         ["grammars" | "plugins", _] => Err(UNKNOWN.into()),
         ["editor", name] if !Editor::has(name) => {
             let all = Options::default().all();
@@ -452,7 +455,7 @@ mod tests {
         let is = |line: &str| line.starts_with('[') || line.split_once(" = ").is_some_and(|(name, _)| name.starts_with('"') || !name.contains(' '));
         let in_use: String = NEW.lines().map(|l| l.strip_prefix("# ").filter(|l| is(l)).unwrap_or(l)).flat_map(|l| [l, "\n"]).collect();
         right(&in_use, "");
-        let examples = ["font", "ui_font", "explorer.font_size", "preview.font_size", "terminal.font", "terminal.shell", "agent.font", "agent.commands", "plugins.disabled", "grammars.install"];
+        let examples = ["font", "ui_font", "explorer.font_size", "preview.font_size", "terminal.font", "terminal.shell", "agent.font", "agent.commands", "plugins.disabled", "plugins.programs", "grammars.install"];
         let there = defaults();
         let mut said = std::collections::HashSet::new();
         for (table, value) in parse(&in_use).tree {

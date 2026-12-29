@@ -10,6 +10,8 @@ use tree_sitter_language::LanguageFn;
 use crate::names::{capture, Capture};
 
 pub struct Grammar {
+    /// For a crash in it.
+    pub at: &'static &'static str,
     pub language: Language,
     pub highlights: Highlights,
     /// Where other languages are in this one, each a text of its own.
@@ -55,16 +57,29 @@ fn injections(language: &Language, text: &str, combined: bool) -> Result<Option<
     Ok((!wanted.is_empty()).then_some(query))
 }
 
+/// What a crash in the grammar called `name` is noted as.
+const AT: &str = "the grammar of ";
+
+fn at(name: &str) -> &'static &'static str {
+    guard::crash::name(&format!("{AT}{name}"))
+}
+
+/// The language whose grammar a crash was in, if it was in one.
+pub fn crashed(at: &str) -> Option<&str> {
+    at.strip_prefix(AT)
+}
+
 impl Grammar {
-    pub fn new(language: Language, highlights: &str, injections: &str, aliases: &[(String, String)]) -> Result<Self> {
+    pub fn new(name: &str, language: Language, highlights: &str, injections: &str, aliases: &[(String, String)]) -> Result<Self> {
         let highlights = Highlights::new(&language, highlights, aliases)?;
-        let mut grammar = Self { language, highlights, injections: None, combined: None, aliases: aliases.to_vec() };
+        let mut grammar = Self { at: at(name), language, highlights, injections: None, combined: None, aliases: aliases.to_vec() };
         grammar.set_injections(injections)?;
         Ok(grammar)
     }
 
     /// From a compiled library. It stays loaded for as long as the app runs.
-    pub fn load(library: &Path, symbol: &str, highlights: &str, injections: &str, aliases: &[(String, String)]) -> Result<Self> {
+    pub fn load(name: &str, library: &Path, symbol: &str, highlights: &str, injections: &str, aliases: &[(String, String)]) -> Result<Self> {
+        let _at = guard::crash::at(at(name));
         // SAFETY: a grammar is native code, and nothing can check it: only what the app's list
         // names (with its checksum), or the user's settings, gets compiled into this folder.
         let language = unsafe {
@@ -77,7 +92,7 @@ impl Grammar {
         if !(tree_sitter::MIN_COMPATIBLE_LANGUAGE_VERSION..=tree_sitter::LANGUAGE_VERSION).contains(&version) {
             bail!("the grammar has format {version}, which this version of Eshvi doesn't read");
         }
-        Self::new(language, highlights, injections, aliases)
+        Self::new(name, language, highlights, injections, aliases)
     }
 
     pub fn set_highlights(&mut self, query: &str) -> Result<()> {

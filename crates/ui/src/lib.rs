@@ -24,6 +24,7 @@ pub mod focus;
 pub mod folders;
 pub mod fonts;
 pub mod git;
+pub mod git_process;
 pub mod icons;
 pub mod images;
 pub mod input;

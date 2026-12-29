@@ -2,6 +2,55 @@
 
 use super::*;
 
+/// Keys that come with those that open something are for that, not Vim's.
+#[test]
+fn keys_typed_ahead_are_for_what_opens() {
+    let home = Home::new(&[("work/a.txt", "one\ntwo\nthree\n"), ("work/main.rs", "x\n")]);
+    let mut w = home.open(&["a.txt"]);
+    let at_once = |w: &mut Win, before: &str, enter: bool, then: &str| {
+        w.event(Ev::Text(before.into()));
+        if enter {
+            w.event(Ev::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+        }
+        w.event(Ev::Text(then.into()));
+        w.h.step();
+    };
+    at_once(&mut w, " ff", false, "main");
+    w.until("the files are listed", |w| w.picker.is_open() && w.picker.state().query == "main");
+    w.key(Key::Escape, Modifiers::NONE);
+    w.until("it is closed", |w| !w.picker.is_open());
+    // The explorer has the keyboard: `j` and `Enter` are its.
+    at_once(&mut w, ":Explorer", true, "j");
+    w.until("the explorer has the keyboard", |w| w.focus == Focus::Side);
+    w.settle();
+    assert_eq!(w.w().active().unwrap().cursors[0].pos, Pos::new(0, 0));
+    // What leaves the keyboard with the text does no harm to what is typed next.
+    w.key(Key::Escape, Modifiers::NONE);
+    w.until("the text has it", |w| w.focus == Focus::Editor);
+    at_once(&mut w, ":GitCancel", true, "jx");
+    w.until("the second line is changed", |w| w.tabs[0].modified);
+    assert_eq!(w.text(0), "one\nwo\nthree");
+}
+
+#[test]
+fn a_letter_shows_in_the_frame_that_it_is_typed_in() {
+    let home = Home::new(&[("work/a.txt", "one\n")]);
+    let mut w = home.open(&["a.txt"]);
+    w.typed("i");
+    w.settle();
+    let at_once = (1..=20)
+        .filter(|n| {
+            w.event(Ev::Text("x".into()));
+            w.h.step();
+            let shows = w.text(0) == format!("{}one", "x".repeat(*n));
+            w.settle();
+            shows
+        })
+        .count();
+    // (A busy machine may miss one.)
+    assert!(at_once >= 12, "only {at_once} of 20");
+}
+
 fn row(w: &Window) -> String {
     w.picker.state().row.map(|r| r.text).unwrap_or_default()
 }

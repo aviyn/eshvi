@@ -12,3 +12,6 @@ publish = false
 default = ["nvim"]
 # Neovim's redraw events. Only nvim-bridge turns it on.
 nvim = []
+
+[lints]
+workspace = true

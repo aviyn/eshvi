@@ -160,12 +160,12 @@ impl RankWorker {
                     let matches = if text.trim().is_empty() {
                         None
                     } else {
-                        let ranked = rank(&items, &text, &|| seen.load(Ordering::Relaxed) != version);
+                        let ranked = guard::job("the picker's search", || rank(&items, &text, &|| seen.load(Ordering::Relaxed) != version));
                         // (Overtaken: the newer query's answer is coming.)
                         if seen.load(Ordering::Relaxed) != version {
                             continue;
                         }
-                        Some(ranked)
+                        ranked
                     };
                     if res_tx.send(Done { version, matches }).is_err() {
                         break;

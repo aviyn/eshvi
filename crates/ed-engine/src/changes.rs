@@ -234,49 +234,51 @@ struct Known {
 fn compare(inbox: Receiver<Job>, answer: impl Fn(Answer)) {
     let mut files: HashMap<FileId, Known> = HashMap::new();
     while let Ok(job) = inbox.recv() {
-        // Those to answer about. (Of several versions only the last still matters.)
-        let mut todo: Vec<FileId> = Vec::new();
-        let mut check = false;
-        for job in std::iter::once(job).chain(inbox.try_iter()) {
-            match job {
-                Job::Compare { file, path, version, text } => {
-                    match files.get_mut(&file).filter(|k| k.path == path) {
-                        Some(known) => (known.version, known.text) = (version, text),
-                        None => {
-                            let index = Index::of(&path);
-                            let staged = index.as_ref().and_then(|_| staged(&path));
-                            files.insert(file, Known { path, index, staged, version, text });
+        guard::job("looking for changes since the last commit", || {
+            // Those to answer about. (Of several versions only the last still matters.)
+            let mut todo: Vec<FileId> = Vec::new();
+            let mut check = false;
+            for job in std::iter::once(job).chain(inbox.try_iter()) {
+                match job {
+                    Job::Compare { file, path, version, text } => {
+                        match files.get_mut(&file).filter(|k| k.path == path) {
+                            Some(known) => (known.version, known.text) = (version, text),
+                            None => {
+                                let index = Index::of(&path);
+                                let staged = index.as_ref().and_then(|_| staged(&path));
+                                files.insert(file, Known { path, index, staged, version, text });
+                            }
+                        }
+                        if !todo.contains(&file) {
+                            todo.push(file);
                         }
                     }
-                    if !todo.contains(&file) {
-                        todo.push(file);
+                    Job::Stage { path, text, line } => {
+                        answer(Answer::Staged(stage(&path, &text, line).map(|()| path)));
+                        check = true;
                     }
+                    Job::Check => check = true,
+                    Job::Forget(file) => drop(files.remove(&file)),
                 }
-                Job::Stage { path, text, line } => {
-                    answer(Answer::Staged(stage(&path, &text, line).map(|()| path)));
-                    check = true;
-                }
-                Job::Check => check = true,
-                Job::Forget(file) => drop(files.remove(&file)),
             }
-        }
-        if check {
-            for (file, known) in &mut files {
-                let index = Index::of(&known.path);
-                if index != known.index {
-                    known.staged = index.as_ref().and_then(|_| staged(&known.path));
-                    known.index = index;
-                    if !todo.contains(file) {
-                        todo.push(*file);
+            if check {
+                for (file, known) in &mut files {
+                    let index = Index::of(&known.path);
+                    if index != known.index {
+                        known.staged = index.as_ref().and_then(|_| staged(&known.path));
+                        known.index = index;
+                        if !todo.contains(file) {
+                            todo.push(*file);
+                        }
                     }
                 }
             }
-        }
-        for file in todo {
-            let Some(known) = files.get(&file) else { continue };
-            let marks = known.staged.as_deref().map_or(Vec::new(), |old| marks(old, &known.text.whole()));
-            answer(Answer::Marks { file, version: known.version, staged: known.staged.clone(), marks });
-        }
+            for file in todo {
+                let Some(known) = files.get(&file) else { continue };
+                let marks = known.staged.as_deref().map_or(Vec::new(), |old| marks(old, &known.text.whole()));
+                answer(Answer::Marks { file, version: known.version, staged: known.staged.clone(), marks });
+            }
+        });
     }
 }
 
@@ -307,7 +309,8 @@ impl Index {
 /// Git, in the folder of `path`.
 fn git(path: &Path) -> Option<Command> {
     let mut git = Command::new("git");
-    git.arg("-C").arg(path.parent()?).stdin(Stdio::null());
+    // (Looking at a file takes no lock: a `git commit` of the user's at that moment would fail.)
+    git.arg("-C").arg(path.parent()?).stdin(Stdio::null()).env("GIT_OPTIONAL_LOCKS", "0");
     // (Eshvi can be started where these are of another repository.)
     for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
         git.env_remove(name);
@@ -374,6 +377,25 @@ fn with_hunk(old: &str, new: &str, hunk: &Hunk) -> String {
         out.truncate(out.len() - if out.ends_with("\r\n") { 2 } else { 1 });
     }
     out + &rest
+}
+
+/// The changes to `old`, a text whose last line has no end but in `old` and `new`, that make it
+/// `new`.
+pub fn between(old: &str, new: &str) -> Vec<(Range<Pos>, String)> {
+    let (was, is): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let change = |hunk: Hunk| {
+        let (start, lines) = (hunk.was.start as u32, &is[hunk.is]);
+        if hunk.was.end < was.len() {
+            return (Pos::new(start, 0)..Pos::new(hunk.was.end as u32, 0), lines.iter().flat_map(|l| [*l, "\n"]).collect());
+        }
+        // (The last lines go with the line break before them.)
+        let end = Pos::new(u32::MAX, u32::MAX);
+        match start.checked_sub(1) {
+            Some(before) => (Pos::new(before, u32::MAX)..end, lines.iter().flat_map(|l| ["\n", *l]).collect()),
+            None => (Pos::new(0, 0)..end, lines.join("\n")),
+        }
+    };
+    hunks(old, new).into_iter().map(change).collect()
 }
 
 fn hunk_on(old: &str, new: &str, line: usize) -> Option<Hunk> {

@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ed_proto::{Choice, Choices, Command, Do, Grep, List, Pos, Side};
+use ed_proto::{Choice, Choices, Command, Do, FoundPlace, Grep, List, Pos, Side};
 use host::open_windows::Task;
 use lists::{PickerItem, PickerOpen, PickerState};
 use ui::decorations::DecoColors;
@@ -15,7 +15,7 @@ use ui::style::Chrome;
 
 use super::help::query_id;
 use super::history::Commit;
-use super::Window;
+use super::{replace, Window};
 use crate::menu::{Act, Item, MENUS, QUIT, SETTINGS};
 use crate::settings::Files;
 use crate::theme::{self, Theme};
@@ -164,7 +164,7 @@ impl Window {
         PickerItem { text: self.name_of(path), path: Some(path.to_string_lossy().into_owned()), group: Some(group.into()), ..PickerItem::default() }
     }
 
-    pub(super) fn pick_files(&mut self, ctx: &egui::Context, recent: Vec<PathBuf>) {
+    pub(super) fn pick_files(&mut self, ctx: &egui::Context, recent: Vec<PathBuf>, query: String) {
         let Some(cwd) = self.folder_to_search() else { return };
         self.help.unsaved.clear();
         let folders = self.explorer.folders();
@@ -179,6 +179,7 @@ impl Window {
         let items = self.offered.iter().enumerate().map(|(i, p)| self.file_row(p, if i < open { "buffer" } else { "recent" })).collect();
         let open = PickerOpen {
             title: "Go to file".into(),
+            query,
             source: "smart".into(),
             items,
             folders: folders.into_iter().filter(|(_, f)| *f != cwd).collect(),
@@ -220,7 +221,7 @@ impl Window {
     }
 
     /// The folder that the pickers look in; without one, that is said.
-    fn folder_to_search(&mut self) -> Option<PathBuf> {
+    pub(super) fn folder_to_search(&mut self) -> Option<PathBuf> {
         let cwd = self.folder.clone().or_else(|| self.explorer.active().map(Path::to_path_buf));
         if cwd.is_none() {
             self.editor.push_message("wmsg", "There is no folder to look for files in. File › Open Folder… opens one.");
@@ -351,7 +352,7 @@ impl Window {
             _ => None,
         };
         let own = [("Eshvi: Settings…", SETTINGS), ("Eshvi: Quit", QUIT)].map(|(name, (keys, act))| (PickerItem { text: name.into(), hint: keys.into(), ..PickerItem::default() }, Run::Act(act)));
-        let mut rows: Vec<(PickerItem, Run)> = MENUS.iter().flat_map(|(menu, items)| items.iter().filter_map(move |i| of(menu, i))).filter(|(_, run)| !matches!(run, Run::Act(Act::Commands))).collect();
+        let mut rows: Vec<(PickerItem, Run)> = MENUS.iter().flat_map(|(menu, items)| items.iter().filter_map(move |i| of(menu, i))).filter(|(_, run)| !matches!(run, Run::Act(Act::Do(Do::List(List::Commands))))).collect();
         rows.extend(own);
         rows.extend(commands.into_iter().enumerate().map(|(i, c)| (self.choice_row(List::Commands, i, c), Run::Command(i))));
         let run = &self.pickers.run;
@@ -441,6 +442,16 @@ impl Window {
         if !self.picker.is_open() || !self.questions.is_empty() {
             return;
         }
+        // What is looked for in the files can be replaced there.
+        let search = match &self.pickers.how {
+            Some(How::Same { open, .. }) if open.source == "grep" && open.grep_files.is_none() => Some(open.literal),
+            _ => None,
+        };
+        if let Some(literal) = search.filter(|_| ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::R))) {
+            let query = self.picker.state().query;
+            self.leave_picker();
+            return self.type_replace((!query.is_empty()).then(|| replace::as_pattern(&query, literal)));
+        }
         let theme = PopupTheme::from_editor(&self.editor);
         let deco = DecoColors::from_editor(&self.editor);
         let colors = self.colors();
@@ -472,19 +483,20 @@ impl Window {
             }
             Action::Cancel(_) => self.leave_picker(),
             Action::Accept { id, chosen, how } if self.picker.id() == Some(id) => {
+                let title = self.picked_title();
                 self.keep_picker();
                 self.picker.close();
                 let first = chosen.first().and_then(|c| c.idx?.checked_sub(1));
                 match self.pickers.chosen.take() {
                     None => {
                         self.go_to_text();
-                        // (Several, "quickfix", are opened: there is no such list yet.)
-                        for file in chosen {
-                            let own = file.idx.and_then(|i| self.offered.get(i.checked_sub(1)?).cloned());
-                            let Some(path) = file.path.map(Into::into).or(own) else { continue };
-                            let at = file.lnum.map(|l| Pos::new(l.saturating_sub(1) as u32, file.col.unwrap_or(1).saturating_sub(1) as u32));
-                            self.open_chosen(path, at, how);
-                        }
+                        let places = chosen.into_iter().filter_map(|c| {
+                            let own = c.idx.and_then(|i| self.offered.get(i.checked_sub(1)?).cloned());
+                            let at = c.lnum.map(|l| Pos::new(l.saturating_sub(1) as u32, c.col.unwrap_or(1).saturating_sub(1) as u32));
+                            Some((c.path.map(Into::into).or(own)?, at, c.text.unwrap_or_default()))
+                        });
+                        let places = places.collect();
+                        self.open_places(title, places, how);
                     }
                     Some(what) => self.do_chosen(ctx, what, chosen.iter().filter_map(|c| c.idx?.checked_sub(1)).collect(), first, how),
                 }
@@ -500,6 +512,26 @@ impl Window {
                 }
             }
             Action::Accept { .. } | Action::Selected { .. } => {}
+        }
+    }
+
+    /// What was chosen from, for the list of places found.
+    fn picked_title(&self) -> String {
+        let query = self.picker.state().query;
+        match self.picker.title() {
+            title if query.is_empty() => title.to_owned(),
+            title => format!("{title}: {query}"),
+        }
+    }
+
+    /// Open the files. Several places in them ("quickfix") are a list to go through instead.
+    fn open_places(&mut self, title: String, places: Vec<(PathBuf, Option<Pos>, String)>, how: &str) {
+        if how == "quickfix" && places.iter().any(|(_, at, _)| at.is_some()) {
+            let place = |(path, at, text): (PathBuf, Option<Pos>, String)| FoundPlace { path, pos: at.unwrap_or_default(), text, severity: None };
+            return self.send(Command::Found { title, places: places.into_iter().map(place).collect() });
+        }
+        for (path, at, _) in places {
+            self.open_chosen(path, at, how);
         }
     }
 

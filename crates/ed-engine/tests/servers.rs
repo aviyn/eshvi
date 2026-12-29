@@ -609,6 +609,8 @@ fn words_are_colored_as_servers_say() {
     let more = "class\n".repeat(6000);
     let mut app = with(&folder, "a class fixed later\nmethod K refresh\n", vec![server("a", &[])]);
     let names = |a: &App, line| a.names(line).into_iter().map(|(text, name)| format!("{text}:{name}")).collect::<Vec<_>>().join(" ");
+    // (The word at the cursor would have a name too.)
+    app.keys(":set nocursorword<CR>");
     app.until("they are there", |a| names(a, 0) == "class:type" && names(a, 1) == "method:function.method");
     // They stay with their text, and come for what is new.
     app.keys("ggixx <Esc>");
@@ -628,6 +630,7 @@ fn words_are_colored_as_servers_say() {
     // Of many lines only those are asked for that show.
     drop(app);
     let mut app = with(&folder, &more, vec![server("a", &[])]);
+    app.keys(":set nocursorword<CR>");
     app.until("the first ones are there", |a| names(a, 0) == "class:type");
     app.keys("G");
     app.until("and the last ones", |a| names(a, 5999) == "class:type");

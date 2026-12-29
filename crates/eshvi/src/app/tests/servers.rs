@@ -177,7 +177,7 @@ fn places_are_chosen_from_a_list() {
     w.key(Key::Enter, Modifiers::NONE);
     w.until("it is open there", |w| w.active().unwrap().cursors[0].pos == Pos::new(1, 6) && w.tabs.len() == 2);
     // Names in the whole project, as they are typed.
-    w.act(Act::ProjectSymbols);
+    w.act(Act::Do(Do::ProjectSymbols));
     w.until("the list is there", |w| w.picker.is_open());
     w.typed("tw");
     // (Enter waits for the answer.)
@@ -194,9 +194,9 @@ fn hints_and_what_can_be_done_about_a_problem() {
     quiet(&mut w);
     w.h.snapshot("hints");
     // From the menu, as it says.
-    let on = |w: &Win| w.w().item_state(&w.h.ctx, Act::InlayHints).checked;
+    let on = |w: &Win| w.w().item_state(&w.h.ctx, Act::Do(Do::Hints)).checked;
     assert_eq!(on(&w), Some(true));
-    w.act(Act::InlayHints);
+    w.act(Act::Do(Do::Hints));
     w.until("they are gone", |w| hinted(w) == [0, 0, 0]);
     assert_eq!(on(&w), Some(false));
     w.typed("j");

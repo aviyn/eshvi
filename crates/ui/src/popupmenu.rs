@@ -169,7 +169,6 @@ fn doc_place(area: Rect, menu: Rect, frame: Vec2, above: bool) -> DocPlace {
 impl PopupMenuView {
     /// Draw the menu, and the selected item's documentation beside it.
     /// Returns their screen rects and a click action, if any.
-    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ctx: &egui::Context,

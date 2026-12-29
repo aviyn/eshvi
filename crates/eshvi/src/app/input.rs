@@ -4,8 +4,8 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use ed_proto::{Command, Side};
-use egui::{Event, Key, Pos2};
+use ed_proto::{Command, Do, Side};
+use egui::{Event, Key, Modifiers, Pos2};
 use ui::bottom_panel::View;
 use ui::explorer_view;
 use ui::focus::Focus;
@@ -29,6 +29,38 @@ impl Clicks {
         let times = again.map_or(1, |(_, _, times)| times % 3 + 1);
         self.last = Some((now, pos, times));
         times
+    }
+}
+
+/// What egui says when this key is pressed.
+fn as_events(key: &ed_proto::Key) -> Vec<Event> {
+    use ed_proto::Key as Typed;
+    let press = |key: Key, modifiers: Modifiers| [true, false].map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }).to_vec();
+    let plain = |key| press(key, Modifiers::NONE);
+    match key {
+        Typed::Char(c) => {
+            let named = if *c == ' ' { Some(Key::Space) } else { Key::from_name(&c.to_uppercase().to_string()) };
+            let mut events = named.map_or_else(Vec::new, |k| press(k, if c.is_uppercase() { Modifiers::SHIFT } else { Modifiers::NONE }));
+            events.insert(events.len().min(1), Event::Text(c.to_string()));
+            events
+        }
+        Typed::Ctrl(c) => Key::from_name(&c.to_uppercase().to_string()).map_or_else(Vec::new, |k| press(k, Modifiers::CTRL)),
+        Typed::Text(text) | Typed::Snippet(text) => vec![Event::Text(text.clone())],
+        Typed::Esc => plain(Key::Escape),
+        Typed::Enter => plain(Key::Enter),
+        Typed::Tab => plain(Key::Tab),
+        Typed::ShiftTab => press(Key::Tab, Modifiers::SHIFT),
+        Typed::Backspace => plain(Key::Backspace),
+        Typed::Delete => plain(Key::Delete),
+        Typed::Left => plain(Key::ArrowLeft),
+        Typed::Right => plain(Key::ArrowRight),
+        Typed::Up => plain(Key::ArrowUp),
+        Typed::Down => plain(Key::ArrowDown),
+        Typed::Home => plain(Key::Home),
+        Typed::End => plain(Key::End),
+        Typed::PageUp => plain(Key::PageUp),
+        Typed::PageDown => plain(Key::PageDown),
+        Typed::Named(_) => Vec::new(),
     }
 }
 
@@ -70,20 +102,28 @@ impl Window {
         self.focused = focused;
     }
 
-    pub(super) fn take_keys(&mut self, ctx: &egui::Context) {
+    /// Give out what was typed. Whether the engine got any of it.
+    pub(super) fn take_keys(&mut self, ctx: &egui::Context) -> bool {
         if !self.questions.is_empty() || self.dialog.is_some() {
-            return;
+            return false;
         }
         let events = ctx.input(|i| i.events.clone());
         let mut keys = String::new();
-        let mut typed = false;
+        let (mut typed, mut sent) = (false, false);
         self.keys.begin();
         // (What egui's fields and the terminals, which look for themselves, aren't to see.)
         let mut taken = Vec::new();
         if events.iter().any(|e| matches!(e, Event::Key { pressed: true, .. } | Event::Text(_))) {
             self.pace.stop();
         }
+        // A panel had the last key, and gave the keyboard away for it.
+        let mut left = false;
         for event in events {
+            // (The text of that key comes right after it. It isn't for what has the keyboard now.)
+            if std::mem::take(&mut left) && matches!(event, Event::Text(_)) {
+                taken.push(event);
+                continue;
+            }
             // (The box with a list takes it.)
             if ui::messages::is_copy(&event) && self.copies_message(ctx) {
                 continue;
@@ -113,9 +153,11 @@ impl Window {
                     continue;
                 }
             }
-            match self.focus {
+            let had = self.focus;
+            match had {
                 Focus::Side => {
                     typed |= self.side_key(ctx, &event);
+                    left = self.focus != had;
                     continue;
                 }
                 Focus::Terminal(_) | Focus::Agent(_) => {
@@ -125,6 +167,7 @@ impl Window {
                 Focus::Problems => {
                     if let Event::Key { key, pressed: true, modifiers, .. } = event {
                         self.problems_key(key, modifiers);
+                        left = self.focus != had;
                         typed = true;
                     }
                     if matches!(event, Event::Key { .. } | Event::Text(_)) {
@@ -134,6 +177,7 @@ impl Window {
                 }
                 Focus::Diff => {
                     typed |= self.diff_key(ctx, &event);
+                    left = self.focus != had;
                     continue;
                 }
                 Focus::Editor => {}
@@ -162,10 +206,11 @@ impl Window {
                 Event::Paste(text) => {
                     self.send_keys(&mut keys);
                     self.send(Command::Paste(text));
+                    sent = true;
                 }
                 Event::Copy | Event::Cut => {
                     self.send_keys(&mut keys);
-                    self.act(ctx, if event == Event::Copy { menu::Act::Copy } else { menu::Act::Cut });
+                    self.act(ctx, if event == Event::Copy { menu::Act::Do(Do::Copy) } else { menu::Act::Do(Do::Cut) });
                 }
                 _ => continue,
             }
@@ -174,12 +219,35 @@ impl Window {
         if !taken.is_empty() {
             ctx.input_mut(|i| i.events.retain(|e| !taken.contains(e)));
         }
+        sent |= !keys.is_empty();
         self.send_keys(&mut keys);
         if typed {
             self.pointing = false;
             // (Lists and the like stay until a key.)
             self.messages.on_input(&mut self.editor);
         }
+        sent
+    }
+
+    /// Keys that came before what they were meant for was open: it gets them now.
+    pub(super) fn give_typed_ahead(&mut self, ctx: &egui::Context) {
+        let ahead = std::mem::take(&mut self.typed_ahead);
+        // (A question isn't answered by a key from before it was asked.)
+        if ahead.is_empty() || !self.questions.is_empty() || self.dialog.is_some() || self.wanted.is_some() {
+            return;
+        }
+        if self.focus == Focus::Editor && !self.field_has_keyboard(ctx) {
+            return self.send(Command::Keys(ahead));
+        }
+        let keys = ed_proto::keys(&ahead);
+        if self.picker.is_open() {
+            let named: Vec<String> = keys.iter().map(|k| ed_proto::notation(std::slice::from_ref(k))).collect();
+            return self.picker.typed(ctx, self.picker_id, &named);
+        }
+        let events: Vec<Event> = keys.iter().flat_map(as_events).collect();
+        // (Before what was typed since.)
+        ctx.input_mut(|i| drop(i.events.splice(0..0, events)));
+        ctx.request_repaint();
     }
 
     /// What was typed so far goes before what comes next.

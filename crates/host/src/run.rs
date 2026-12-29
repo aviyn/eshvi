@@ -21,7 +21,7 @@ use winit::event::{DeviceEvent, DeviceId, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::WindowId;
 
-use crate::join::{Asked, Door, Ticket};
+use crate::join::{Asked, Caller, Door, Ticket};
 use crate::last_windows::{LastWindows, Place};
 use crate::open_windows::{No, On, Seat, Shared, Task};
 use crate::Request;
@@ -37,6 +37,10 @@ pub trait App: 'static {
     fn name(&self) -> &'static str;
     /// The Dock's too. (An empty one leaves the bundle's there.)
     fn icon(&self) -> egui::IconData;
+    /// What later starts find it by, if they do (`join::identity`), for the terminals in it.
+    fn listens_as(&self) -> Option<String> {
+        None
+    }
     fn ready(&self, request: Self::Request) -> Self::Ready;
     /// How the OS window looks. Its place, title and icon are given.
     fn dress(&self, viewport: egui::ViewportBuilder, ready: &Self::Ready) -> egui::ViewportBuilder;
@@ -106,9 +110,10 @@ struct Host<A: App> {
 /// time instead, if there are any.
 pub fn run<A: App>(app: A, first: A::Request, door: Door<A::Request>, last: Option<LastWindows>, again: bool) -> anyhow::Result<()> {
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
-    panics::remember();
+    guard::remember();
     let app = Rc::new(app);
     let shared = Shared::default();
+    shared.set_name(app.listens_as());
     let repaints = Repaints::default();
     let spares: Vec<Spare<A>> = (0..SPARES).map(|_| spare(&app, &event_loop, &shared, &repaints)).collect();
     shared.set_spares(spares.len());
@@ -227,7 +232,7 @@ impl<A: App> Host<A> {
         };
         *slot.borrow_mut() = Some(what);
         event_loop.set_control_flow(ControlFlow::Wait);
-        let opened = panics::caught(|| app.resumed(event_loop));
+        let opened = guard::caught(|| app.resumed(event_loop));
         let born = born.take();
         match (opened, born) {
             (Ok(()), Some((no, window))) => {
@@ -235,7 +240,7 @@ impl<A: App> Host<A> {
             }
             (Ok(()), None) => log::error!("a window didn't open"),
             (Err(why), born) => {
-                let _ = panics::caught(move || drop(app));
+                let _ = guard::caught(move || drop(app));
                 if let Some((no, _)) = born {
                     self.shared.closed(no);
                 }
@@ -273,6 +278,12 @@ impl<A: App> Host<A> {
             Asked::Joined(message, ticket) if message.only_show => {
                 self.shared.show_front();
                 ticket.shown();
+            }
+            Asked::Joined(message, mut ticket) if !message.request.files().is_empty() && message.window.is_some_and(|no| self.shared.takes_files(no)) => {
+                if ticket.opening() {
+                    let files = message.request.files().to_vec();
+                    self.shared.give_to(message.window.unwrap_or_default(), Task::OpenFiles(files, Caller::new(ticket)));
+                }
             }
             Asked::Joined(message, ticket) if self.shared.show_folder(&message.request) => ticket.shown(),
             Asked::Joined(_, ticket) if self.spares.is_empty() => ticket.refused(),
@@ -318,11 +329,11 @@ impl<A: App> Host<A> {
         let live = &mut self.live[i];
         // (Its own, as if it were alone: an event it does nothing about leaves the time as it is.)
         event_loop.set_control_flow(live.wake);
-        let given = panics::caught(|| event(&mut live.app));
+        let given = guard::caught(|| event(&mut live.app));
         live.wake = event_loop.control_flow();
         let Err(why) = given else { return true };
         let Live { no, app, request, trouble, ticket, .. } = self.live.remove(i);
-        let _ = panics::caught(move || drop(app));
+        let _ = guard::caught(move || drop(app));
         self.shared.closed(no);
         self.tell(event_loop, trouble, request, ticket, "This window ran into an error and was closed", why);
         false
@@ -343,7 +354,7 @@ impl<A: App> Host<A> {
     fn settle(&mut self, event_loop: &ActiveEventLoop) {
         while let Some(i) = self.live.iter().position(|w| !self.shared.is_open(w.no)) {
             let gone = self.live.remove(i);
-            let _ = panics::caught(move || drop(gone));
+            let _ = guard::caught(move || drop(gone));
         }
         for request in self.shared.take_wanted() {
             self.open_window(event_loop, request, None);
@@ -452,7 +463,7 @@ impl<A: App> ApplicationHandler<UserEvent> for Host<A> {
             last.flush();
         }
         for Live { mut app, .. } in self.live.drain(..) {
-            let _ = panics::caught(move || app.exiting(event_loop));
+            let _ = guard::caught(move || app.exiting(event_loop));
         }
     }
 }
@@ -507,47 +518,6 @@ impl<R: Request> eframe::App for Trouble<R> {
                 }
             });
         });
-    }
-}
-
-/// Panics on the windows' thread: what they said, and catching them.
-mod panics {
-    use std::cell::RefCell;
-
-    thread_local!(static LAST: RefCell<Option<String>> = const { RefCell::new(None) });
-
-    /// Keep what a panic says (it is printed as before too).
-    pub fn remember() {
-        let print = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |info| {
-            let text = info.payload_as_str().unwrap_or("(no message)");
-            let place = info.location().map(|l| format!("\n{}:{}", l.file(), l.line())).unwrap_or_default();
-            let _ = LAST.try_with(|last| {
-                if let Ok(mut last) = last.try_borrow_mut() {
-                    *last = Some(format!("{text}{place}"));
-                }
-            });
-            print(info);
-        }));
-    }
-
-    /// Run `f`; `Err` with what it said when it panics.
-    pub fn caught(f: impl FnOnce()) -> Result<(), String> {
-        // (What it leaves half done is dropped with the window; what the windows share, they
-        // lock without minding a panic.)
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
-            .map_err(|_| LAST.with(|last| last.borrow_mut().take()).unwrap_or_else(|| "(no message)".into()))
-    }
-
-    #[cfg(test)]
-    mod tests {
-        #[test]
-        fn a_panic_is_caught_with_its_words() {
-            super::remember();
-            assert_eq!(super::caught(|| {}), Ok(()));
-            let why = super::caught(|| panic!("a panic (expected in this test)")).unwrap_err();
-            assert!(why.starts_with("a panic (expected in this test)\n") && why.contains("run.rs:"), "{why}");
-        }
     }
 }
 

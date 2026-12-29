@@ -80,16 +80,14 @@ impl Process {
         });
         let reader = thread("lsp-read").spawn(move || {
             let mut from = BufReader::new(stdout);
-            loop {
+            guard::job("reading what a language server says", || loop {
                 match wire::read(&mut from) {
                     Ok(Some(message)) => said(Said::Message(message)),
-                    Ok(None) => return said(Said::Gone),
-                    Err(e) => {
-                        log::warn!("a language server can't be read any more: {e}");
-                        return said(Said::Gone);
-                    }
+                    Ok(None) => return,
+                    Err(e) => return log::warn!("a language server can't be read any more: {e}"),
                 }
-            }
+            });
+            said(Said::Gone);
         });
         let process = Process { child, to };
         writer.and(reader).map_err(|e| format!("{name} can't be started: {e}"))?;

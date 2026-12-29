@@ -2,12 +2,14 @@
 //! count characters; whoever is behind it (`Ed`) has them from 0, and bytes.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ed_proto::{Covered, Pos, Shape, Step, Stopped};
 use mlua::{Function, Lua, MultiValue, Table, Value};
 
+use crate::{fields, strings};
 use crate::sandbox::{halt, late, place, stopped, wrong, PRINT};
 
 /// The editor, for a script. All of it is about one file.
@@ -36,7 +38,34 @@ pub trait Ed {
     /// What a line is indented by.
     fn indent(&mut self) -> String;
     fn message(&mut self, text: &str);
+    /// The file's, if it has one.
+    fn path(&mut self) -> Option<String> {
+        None
+    }
+    /// Start a program for the file. What it said comes later, with the number that this gives
+    /// (`Run::Ended`).
+    fn run(&mut self, _program: Program) -> Result<u64, Stopped> {
+        Err(Stopped::wrong("Programs can't be run here"))
+    }
 }
+
+/// A program that a plugin runs (`ed.run`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Program {
+    /// Its name, and what it is given.
+    pub argv: Vec<String>,
+    pub input: String,
+    /// It is stopped after this.
+    pub time: Duration,
+    /// What to do with what it says is also done if the file was changed meanwhile.
+    pub if_changed: bool,
+}
+
+/// How long a program may take that doesn't say.
+const PROGRAM: Duration = Duration::from_secs(60);
+
+/// The functions for the programs that run, by their numbers.
+pub type Later = RefCell<HashMap<u64, Function>>;
 
 /// The editor while a script has it.
 pub struct Desk<'a> {
@@ -44,13 +73,15 @@ pub struct Desk<'a> {
     until: Instant,
     /// The line that said to play a macro, if that hasn't begun.
     plays_from: RefCell<Option<String>>,
+    /// `None`: it isn't there any more when a program ends, or nobody waits for that.
+    later: Option<&'a Later>,
 }
 
 type Result<T, E = mlua::Error> = std::result::Result<T, E>;
 
 impl<'a> Desk<'a> {
-    pub fn new(ed: &'a mut dyn Ed, until: Instant) -> Desk<'a> {
-        Desk { ed: RefCell::new(ed), until, plays_from: RefCell::new(None) }
+    pub fn new(ed: &'a mut dyn Ed, until: Instant, later: Option<&'a Later>) -> Desk<'a> {
+        Desk { ed: RefCell::new(ed), until, plays_from: RefCell::new(None), later }
     }
 
     pub fn plays_next(&self) -> bool {
@@ -182,6 +213,32 @@ impl<'a> Desk<'a> {
         name.ok_or_else(|| wrong(lua, &format!("{what} takes a register's name, such as \"a\"")))
     }
 
+    /// `ed.run({ "program", … }, { input = …, time = …, if_changed = … }, function(ed, result) … end)`
+    fn run(&self, lua: &Lua, argv: &Value, options: Value, function: Value) -> Result<()> {
+        // (Without options, the function comes second.)
+        let (options, function) = if options.is_function() && function.is_nil() { (Value::Nil, options) } else { (options, function) };
+        let argv = strings(argv).filter(|argv| argv.first().is_some_and(|name| !name.is_empty()));
+        let (Some(argv), Some(function)) = (argv, function.as_function()) else {
+            return Err(wrong(lua, "ed.run takes a program with its arguments, options, and a function, as in ed.run({ \"fmt\", \"-\" }, { input = ed.text() }, function(ed, result) … end)"));
+        };
+        let mut program = Program { argv, input: String::new(), time: PROGRAM, if_changed: false };
+        for (key, value) in if options.is_nil() { Vec::new() } else { fields(&options).ok_or_else(|| wrong(lua, "ed.run: the options are a table, such as { input = ed.text() }"))? } {
+            match (key.as_str(), &value) {
+                ("input", value) => program.input = self.text(lua, value, "ed.run: input")?,
+                ("if_changed", Value::Boolean(yes)) => program.if_changed = *yes,
+                ("time", value) => {
+                    let seconds = value.as_f64().or(value.as_integer().map(|n| n as f64)).filter(|s| *s > 0.0 && *s <= 3600.0);
+                    program.time = Duration::from_secs_f64(seconds.ok_or_else(|| wrong(lua, "ed.run: time is in seconds, up to 3600"))?);
+                }
+                _ => return Err(wrong(lua, "ed.run has the options input, time (in seconds) and if_changed (true or false)")),
+            }
+        }
+        let later = self.later.ok_or_else(|| wrong(lua, "only a plugin's commands, keymaps and operators can run programs"))?;
+        let number = self.with(lua, |ed| ed.run(program))?;
+        later.borrow_mut().insert(number, function.clone());
+        Ok(())
+    }
+
     fn set_lines(&self, lua: &Lua, first: &Value, last: &Value, lines: &Value) -> Result<()> {
         let what = "ed.set_lines";
         let count = self.with(lua, |ed| Ok(ed.line_count()))?;
@@ -308,6 +365,8 @@ impl<'a> Desk<'a> {
             set("filetype", scope.create_function(|lua, ()| self.with(lua, |ed| Ok(ed.filetype())))?)?;
             set("comment", scope.create_function(|lua, ()| self.with(lua, |ed| Ok(ed.comment())))?)?;
             set("indent", scope.create_function(|lua, ()| self.with(lua, |ed| Ok(ed.indent())))?)?;
+            set("path", scope.create_function(|lua, ()| self.with(lua, |ed| Ok(ed.path())))?)?;
+            set("run", scope.create_function(|lua, (argv, options, function): (Value, Value, Value)| self.run(lua, &argv, options, function))?)?;
             set("message", scope.create_function(|lua, values: MultiValue| self.say(lua, values))?)?;
             let before = lua.named_registry_value::<Value>(PRINT)?;
             lua.set_named_registry_value(PRINT, scope.create_function(|lua, values: MultiValue| self.say(lua, values))?)?;

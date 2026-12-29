@@ -1,8 +1,8 @@
-//! Registers: the unnamed one, `"0`, `"a` to `"z` and the system clipboard. vimlet has its own
+//! Registers: the unnamed one, `"0` to `"9`, `"-`, `"a` to `"z` and the system clipboard. vimlet has its own
 //! and uses only the unnamed one of those; the core puts there what a paste should use, and
 //! takes from there what was yanked or deleted (`Core::feed`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use vimlet::{Register, Shape};
 
@@ -34,6 +34,12 @@ pub enum Name {
     Yank,
     /// `"a` to `"z`.
     Letter(char),
+    /// `"A` to `"Z`: what is written is added to that of `"a` to `"z`.
+    More(char),
+    /// `"1` to `"9`: what was deleted, the last first. (Less than a line is only in `"-`.)
+    Deleted(u8),
+    /// `"-`
+    Small,
     /// `"+` and `"*`.
     Clipboard,
     /// `"_`, which keeps nothing.
@@ -45,7 +51,10 @@ impl Name {
         Some(match name {
             '"' => Name::Unnamed,
             '0' => Name::Yank,
+            '1'..='9' => Name::Deleted(name as u8 - b'0'),
+            '-' => Name::Small,
             'a'..='z' => Name::Letter(name),
+            'A'..='Z' => Name::More(name.to_ascii_lowercase()),
             '+' | '*' => Name::Clipboard,
             '_' => Name::Nothing,
             _ => return None,
@@ -59,6 +68,9 @@ pub struct Kept {
     deleted: Option<Register>,
     yanked: Option<Register>,
     letters: BTreeMap<char, Register>,
+    /// `"1` to `"9`, and `"-`.
+    before: VecDeque<Register>,
+    small: Option<Register>,
     /// The register written last, which the unnamed one is.
     last: Name,
 }
@@ -76,7 +88,9 @@ impl Own {
         match name {
             Name::Unnamed => self.kept.deleted.clone(),
             Name::Yank => self.kept.yanked.clone(),
-            Name::Letter(c) => self.kept.letters.get(&c).cloned(),
+            Name::Letter(c) | Name::More(c) => self.kept.letters.get(&c).cloned(),
+            Name::Deleted(n) => self.kept.before.get(usize::from(n) - 1).cloned(),
+            Name::Small => self.kept.small.clone(),
             Name::Clipboard => self.copied.clone(),
             Name::Nothing => None,
         }
@@ -98,7 +112,7 @@ pub struct Registers {
 
 impl Registers {
     pub fn new(clipboard: Box<dyn Clipboard>) -> Registers {
-        let kept = Kept { deleted: None, yanked: None, letters: BTreeMap::new(), last: Name::Unnamed };
+        let kept = Kept { deleted: None, yanked: None, letters: BTreeMap::new(), before: VecDeque::new(), small: None, last: Name::Unnamed };
         Registers { now: Own { kept, copied: None }, clipboard, shared: false, writes: 0, apart: None }
     }
 
@@ -183,7 +197,24 @@ impl Registers {
         self.store(if name == Name::Unnamed { Name::Yank } else { name }, text);
     }
 
-    pub fn delete(&mut self, name: Name, text: Register) {
+    /// What was deleted. `far`: by a motion such as `%` or `n`, so it is in `"1` even if it is short.
+    pub fn delete(&mut self, name: Name, text: Register, far: bool) {
+        if name != Name::Nothing {
+            let kept = &mut self.now.kept;
+            let lines = text.shape() == Shape::Line || text.text().contains('\n');
+            if lines || far {
+                kept.before.push_front(text.clone());
+                kept.before.truncate(9);
+            }
+            if !lines && name == Name::Unnamed {
+                kept.small = Some(text.clone());
+            }
+        }
+        self.store(name, text);
+    }
+
+    /// Put `text` there, wherever it is from.
+    pub fn set(&mut self, name: Name, text: Register) {
         self.store(name, text);
     }
 
@@ -191,6 +222,10 @@ impl Registers {
         if name == Name::Nothing {
             return;
         }
+        let (name, text) = match name {
+            Name::More(letter) => (Name::Letter(letter), with_more(self.now.kept.letters.get(&letter), text)),
+            name => (name, text),
+        };
         let name = if self.shared && matches!(name, Name::Unnamed | Name::Yank) {
             // (`"0` has it as well, as always.)
             self.put(name, text.clone());
@@ -212,10 +247,29 @@ impl Registers {
             Name::Nothing => {}
             Name::Unnamed => kept.deleted = Some(text),
             Name::Yank => kept.yanked = Some(text),
-            Name::Letter(c) => drop(kept.letters.insert(c, text)),
+            Name::Letter(c) | Name::More(c) => drop(kept.letters.insert(c, text)),
+            Name::Deleted(n) => match kept.before.get_mut(usize::from(n) - 1) {
+                Some(there) => *there = text,
+                None => kept.before.push_back(text),
+            },
+            Name::Small => kept.small = Some(text),
             Name::Clipboard => self.now.copied = Some(text),
         }
     }
+}
+
+/// A register with `text` added to what it `had`: in lines of its own, if one of them is lines.
+fn with_more(had: Option<&Register>, text: Register) -> Register {
+    let Some(had) = had else { return text };
+    let shape = if text.shape() == Shape::Line { Shape::Line } else { had.shape() };
+    let between = if shape == Shape::Character || had.text().ends_with('\n') { "" } else { "\n" };
+    let end = if shape == Shape::Line && !text.text().ends_with('\n') { "\n" } else { "" };
+    let shape = match (shape, text.shape()) {
+        (Shape::Block { width }, Shape::Block { width: other }) => Shape::Block { width: width.max(other) },
+        (Shape::Block { width }, _) => Shape::Block { width: width.max(text.text().chars().count()) },
+        (shape, _) => shape,
+    };
+    Register::from_text(format!("{}{between}{}{end}", had.text(), text.text()), shape)
 }
 
 #[cfg(test)]
@@ -240,7 +294,7 @@ mod tests {
         registers.shared = true;
         registers.yank(Name::Unnamed, some("yanked"));
         assert_eq!((registers.clipboard.get(), text(registers.get(Name::Unnamed)), text(registers.get(Name::Yank))), (Some("yanked".into()), Some("yanked".into()), Some("yanked".into())));
-        registers.delete(Name::Unnamed, some("deleted"));
+        registers.delete(Name::Unnamed, some("deleted"), false);
         assert_eq!((registers.clipboard.get(), text(registers.get(Name::Yank))), (Some("deleted".into()), Some("yanked".into())));
         // What others copy is put, whatever was taken last here.
         registers.yank(Name::Letter('a'), some("a"));

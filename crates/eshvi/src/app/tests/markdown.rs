@@ -64,12 +64,12 @@ fn a_page_in_the_place_of_the_text_and_back() {
     w.typed("Gi");
     w.until("the text", |w| pages(w) == [false] && w.mode() == Mode::Insert);
     // Another kind of file has none.
-    w.act(Act::Preview);
+    w.act(Act::Panel(Panel::Preview { beside: false }));
     w.until("no longer typing", |w| pages(w) == [true] && w.mode() == Mode::Normal);
     w.typed(":e c.txt");
     w.key(Key::Enter, Modifiers::NONE);
     w.until("no page", |w| pages(w) == [false]);
-    w.act(Act::Preview);
+    w.act(Act::Panel(Panel::Preview { beside: false }));
     assert!(w.message().contains("Only Markdown"), "{}", w.message());
 }
 
@@ -82,6 +82,8 @@ fn a_page_beside_its_text_goes_along() {
     w.until("the page beside", |w| pages(w) == [false, true] && w.frame.as_ref().is_some_and(|f| f.active == f.views[0].view));
     // What is typed is in it.
     w.typed("Onew words");
+    // (The status bar keeps the room that "1:10" needs, once it was seen.)
+    w.settle();
     w.key(Key::Escape, Modifiers::NONE);
     w.until("it is typed", |w| w.mode() == Mode::Normal && w.active().unwrap().lines[0].text.contains("new words"));
     let page = w.placed()[1].text;
@@ -105,7 +107,7 @@ fn a_page_beside_its_text_goes_along() {
     // The same again closes it, and so does its button.
     w.cmd(Key::V, alt);
     w.until("closed", |w| pages(w) == [false]);
-    w.act(Act::PreviewBeside);
+    w.act(Act::Panel(Panel::Preview { beside: true }));
     w.until("open", |w| pages(w) == [false, true]);
     w.click_button(false);
     w.until("closed again", |w| pages(w) == [false]);
@@ -115,7 +117,7 @@ fn a_page_beside_its_text_goes_along() {
 fn links_go_to_files_here() {
     let home = home();
     let mut w = home.open(&["a.md"]);
-    w.act(Act::Preview);
+    w.act(Act::Panel(Panel::Preview { beside: false }));
     w.until("the page", |w| pages(w) == [true]);
     w.settle();
     let gone = word(&w, "gone");
@@ -133,7 +135,7 @@ fn links_go_to_files_here() {
 fn a_long_page_scrolls_by_itself_and_with_the_cursor() {
     let home = home();
     let mut w = home.open(&["long.md"]);
-    w.act(Act::Preview);
+    w.act(Act::Panel(Panel::Preview { beside: false }));
     w.until("it is there", |w| w.pages.shown.viewport(w.active().unwrap().view.0.into()).is_some_and(|(top, _, all)| top == 0 && all > 1000));
     let top = |w: &Window| w.pages.shown.viewport(w.active().unwrap().view.0.into()).unwrap().0;
     let middle = w.placed()[0].text.center();
@@ -156,7 +158,7 @@ fn pages_come_back_with_the_folder() {
     w.typed(":e a.md");
     w.key(Key::Enter, Modifiers::NONE);
     w.until("it is open", |w| w.active_tab().is_some_and(|t| t.path.is_some()));
-    w.act(Act::PreviewBeside);
+    w.act(Act::Panel(Panel::Preview { beside: true }));
     w.until("the page", |w| pages(w) == [false, true]);
     let ctx = w.h.ctx.clone();
     w.settle();

@@ -459,7 +459,7 @@ mod tests {
         let wt_other = worktree(section(None, None, "/r/wt", &["d"]), Some("b"));
         assert_eq!(since_text(&[plain.clone(), other.clone()], "9:00").as_deref(), Some("since 14:05"));
         assert_eq!(since_text(&[], "9:00").as_deref(), Some("since 9:00"));
-        assert_eq!(since_text(&[wt.clone()], "").as_deref(), Some("since it branched off"));
+        assert_eq!(since_text(std::slice::from_ref(&wt), "").as_deref(), Some("since it branched off"));
         assert_eq!(since_text(&[wt.clone(), wt_other], "").as_deref(), Some("since it branched off"));
         assert_eq!(since_text(&[plain, wt], ""), None);
     }

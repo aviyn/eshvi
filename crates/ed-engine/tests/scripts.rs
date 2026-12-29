@@ -22,7 +22,7 @@ fn with_plugins(plugins: &[(&str, &str)]) -> Folder {
 fn on(folder: &Folder, name: &str, text: &str) -> App {
     let path = folder.file(name, text);
     let mut app = App::new(folder);
-    app.send(Command::Plugins { disabled: vec![], init: None });
+    app.send(Command::Plugins { disabled: vec![], programs: vec![], init: None });
     app.open(&path);
     app
 }
@@ -380,7 +380,7 @@ fn which_plugins_there_are() {
     // Read again.
     std::fs::remove_file(folder.0.join("plugins/broken.lua")).unwrap();
     std::fs::remove_file(folder.0.join("plugins/sort.lua")).unwrap();
-    app.send(Command::Plugins { disabled: vec!["names".into(), "comment".into(), "algin".into()], init: None });
+    app.send(Command::Plugins { disabled: vec!["names".into(), "comment".into(), "algin".into()], programs: vec![], init: None });
     assert_eq!(app.said(), "There is no plugin algin to disable");
     app.keys("ugc:Fine<CR>");
     assert_eq!((app.text().as_str(), app.said().contains("There is no command :Fine")), ("b\na", true));
@@ -403,7 +403,7 @@ fn keys_of_init_lua_run_functions() {
         config.theme = 'day'
         wrong()
         keymap('n', 'Y', function(ed) ed.message('no') end)";
-    app.send(Command::Plugins { disabled: vec![], init: Some((init.into(), serde_json::json!({ "editor": { "shiftwidth": 3 } }))) });
+    app.send(Command::Plugins { disabled: vec![], programs: vec![], init: Some((init.into(), serde_json::json!({ "editor": { "shiftwidth": 3 } }))) });
     assert_eq!(app.said(), "", "what is wrong was said before");
     app.keys("2X");
     assert_eq!(app.text(), "3 2\ntwo", "it comes before a plugin's");
@@ -447,5 +447,77 @@ fn how_long_it_takes() {
         for keys in [":Nothing<CR>", "gnn", "gcc", ":w<CR>", ":w<CR>", ":SortLines<CR>", "gcG", "gg:Align<CR>", &format!("gg{}@a", lines / 2), "u"] {
             time(keys);
         }
+    }
+}
+
+#[test]
+fn plugins_run_programs_that_the_settings_allow() {
+    let code = r#"
+        command("Upper", { range = "whole file" }, function(ed, args)
+          ed.run({ "tr", "a-z", "A-Z" }, { input = ed.text() }, function(ed, result)
+            assert(result.ok and result.code == 0 and result.err == "")
+            ed.set_lines(1, ed.line_count(), { (result.out:gsub("\n$", "")) })
+          end)
+        end)
+        command("Where", {}, function(ed)
+          ed.run({ "sh", "-c", "pwd; echo wrong >&2; exit 3" }, function(ed, result)
+            ed.message(result.code, tostring(result.ok), result.out, result.err, ed.path())
+          end)
+        end)
+        command("Slow", {}, function(ed, args)
+          ed.run({ "sh", "-c", "sleep 0.3; echo done" }, { if_changed = args.bang }, function(ed, result) ed.set_line(1, result.out:sub(1, 4)) end)
+        end)
+        command("Long", {}, function(ed) ed.run({ "sleep", "60" }, { time = 0.1 }, function(ed) ed.message("no") end) end)
+        command("Other", {}, function(ed) ed.run({ "cat" }, function(ed) end) end)
+        command("None", {}, function(ed) ed.run({ "no-such-program" }, function(ed) end) end)
+        command("Fails", {}, function(ed) ed.run({ "sh", "-c", "" }, function(ed) ed.set_line(1, "half") nonsense() end) end)
+        before_save(function(ed) ed.run({ "sh" }, function(ed) end) end)
+    "#;
+    let folder = with_plugins(&[("run.lua", code)]);
+    let mut app = on(&folder, "a.txt", "one\n");
+    let allow = |app: &mut App, names: &[&str]| app.send(Command::Plugins { disabled: vec![], programs: names.iter().map(|n| n.to_string()).collect(), init: None });
+    app.keys(":Upper<CR>");
+    assert_eq!(app.said(), "run.lua:3: Plugins may not run tr. To allow it, put it into config.toml: [plugins] programs = [\"tr\"]");
+    allow(&mut app, &["tr", "sh", "sleep", "no-such-program"]);
+    app.keys(":Upper<CR>");
+    app.until("it is done", |a| a.text() == "ONE");
+    app.keys("u");
+    assert_eq!(app.text(), "one", "it is a step");
+    // In the file's folder, with all that it says.
+    app.keys(":Where<CR>");
+    let there = folder.0.join("work").canonicalize().unwrap();
+    app.until("it is said", |a| a.news.iter().any(|e| matches!(e, Event::Message { text, .. } if text.starts_with(&format!("3 false {}\n wrong\n", there.display())) && text.ends_with("a.txt"))));
+    // What was typed meanwhile isn't lost; a plugin can say that it doesn't matter.
+    app.keys(":Slow<CR>x");
+    app.until("it says so", |a| a.news.iter().any(|e| matches!(e, Event::Message { error: true, text } if text.starts_with("The text was changed while sh ran"))));
+    assert_eq!(app.text(), "ne");
+    app.keys(":Slow!<CR>ix");
+    app.until("it is done, also while something is typed", |a| a.text() == "done");
+    app.keys("<Esc>");
+    // In its file, which another one can be in the place of; and not once that is closed.
+    let other = folder.file("b.txt", "two\n");
+    app.keys(":Slow<CR>");
+    app.open(&other);
+    app.settle();
+    std::thread::sleep(Duration::from_millis(500));
+    app.settle();
+    assert_eq!(app.text(), "two");
+    app.keys(":Slow<CR>:bd<CR>");
+    std::thread::sleep(Duration::from_millis(500));
+    app.settle();
+    assert_eq!(app.text(), "done");
+    for (command, says) in [
+        ("Long", "sleep took too long, and was stopped"),
+        ("Other", "Plugins may not run cat"),
+        ("None", "There is no program no-such-program"),
+        ("Fails", "attempt to call a nil value (global 'nonsense')"),
+        ("w", "only a plugin's commands, keymaps and operators can run programs"),
+        ("lua ed.run({ 'sh' }, function() end)", "only a plugin's commands, keymaps and operators can run programs"),
+        ("lua ed.run('sh')", "ed.run takes a program with its arguments"),
+    ] {
+        app.news.clear();
+        app.keys(&format!(":{command}<CR>"));
+        app.until(says, |a| a.news.iter().any(|e| matches!(e, Event::Message { error: true, text } if text.contains(says))));
+        assert_eq!(app.text(), "done");
     }
 }

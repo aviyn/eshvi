@@ -109,7 +109,8 @@ pub fn build_chosen(slang: &Path, workspace: &Path, limits: &elaborate::Limits, 
 /// Runs `f` on a stack of its own with room for a deep recursion: the expression trees and statement
 /// chains of generated RTL nest a thousand levels, and every pass over them (reading the dump, the graph,
 /// the tracers, dropping them) recurses once per level, where the thread's stack may hold a few
-/// thousand frames. The 256 MB is reserved, not used, until a walk grows into it. A call inside one
+/// thousand frames. The 512 MB are reserved, not used, until a walk grows into them: enough for the
+/// deepest dump that is read ([`elaborate::DEEPEST`]). A call inside one
 /// that is already on such a stack just runs.
 pub(crate) fn deep<R>(f: impl FnOnce() -> R) -> R {
     use std::cell::Cell;
@@ -125,5 +126,5 @@ pub(crate) fn deep<R>(f: impl FnOnce() -> R) -> R {
     }
     ON_BIG_STACK.with(|on| on.set(true));
     let _reset = Reset;
-    stacker::grow(256 * 1024 * 1024, f)
+    stacker::grow(512 * 1024 * 1024, f)
 }

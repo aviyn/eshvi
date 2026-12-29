@@ -181,7 +181,7 @@ pub struct CmdlineConfig {
     pub position: CmdlinePosition,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NeovimConfig {
     pub config: NeovimConfigKind,
@@ -193,13 +193,6 @@ pub struct NeovimConfig {
     pub copy_on_select: bool,
 }
 
-impl Default for NeovimConfig {
-    fn default() -> Self {
-        // Off, as in Neovide, MacVim and Neovim in a terminal: a mouse selection is only a
-        // selection until it's yanked (the user's call).
-        Self { config: NeovimConfigKind::default(), copy_on_select: false }
-    }
-}
 
 /// Which Neovim config Eshvi-n starts Neovim with.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]

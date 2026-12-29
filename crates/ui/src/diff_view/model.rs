@@ -64,6 +64,8 @@ pub enum Body {
     Binary,
     /// Too many lines (`lines`, on the larger side) to diff here.
     TooLarge { lines: usize },
+    /// Something went wrong here (`guard`).
+    Failed,
 }
 
 /// A text file's diff.
@@ -633,7 +635,6 @@ pub fn expand_tabs(text: &str, col: usize, tab: usize) -> String {
 }
 
 #[cfg(test)]
-#[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use super::*;
 

@@ -123,14 +123,14 @@ fn claude_hears_what_is_selected_and_named() {
     let lines = claude.hear(&mut w, |m| selection(m) && m["params"]["selection"]["start"] == json!({ "line": 1, "character": 0 }))["params"].take();
     assert_eq!((&lines["text"], &lines["selection"]["end"]), (&json!("z\u{e9}ro\nthree"), &json!({ "line": 2, "character": 5 })));
     // What is sent to the agent isn't typed: it is told.
-    w.act(Act::SendToAgent);
+    w.act(Act::Panel(Panel::SendToAgent(None)));
     let named = claude.hear(&mut w, |m| m["method"] == "at_mentioned")["params"].take();
     assert_eq!(named, json!({ "filePath": home.0.join("work/a.txt"), "lineStart": 1, "lineEnd": 2 }));
     assert!(w.w().focus.in_agent() && !says(w.w()).contains('@'), "{}", says(w.w()));
     // One that isn't connected has it typed.
     drop(claude);
     w.until("it is gone", |w| !w.claude.connected());
-    w.act(Act::SendToAgent);
+    w.act(Act::Panel(Panel::SendToAgent(None)));
     w.until("it is typed", |w| says(w).contains("@a.txt#L2-3"));
     // The lock file goes with the window.
     drop(w);

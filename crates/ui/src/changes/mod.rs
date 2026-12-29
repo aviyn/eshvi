@@ -9,6 +9,7 @@
 
 mod git;
 mod model;
+mod trees;
 #[cfg(test)]
 mod tests;
 mod worker;

@@ -14,6 +14,7 @@ use egui::text::LayoutJob;
 use egui::text_selection::LabelSelectionState;
 use egui::{Color32, FontId, Pos2, Rect, TextStyle, Ui, UiBuilder, Vec2};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
+use egui_extras::loaders::{file_loader::FileLoader, gif_loader::GifLoader, image_loader::ImageCrateLoader, webp_loader::WebPLoader};
 use lists::PreviewWin;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag};
 use ui::code::CodeColors;
@@ -26,19 +27,25 @@ pub mod doc_access;
 mod html;
 mod math;
 mod mermaid;
+mod svg;
 pub mod web_images;
 
 use html::Align;
 
 /// What a window's egui needs before its first frame, for images (local files and https).
 pub fn install(ctx: &egui::Context) {
-    egui_extras::install_image_loaders(ctx);
+    // (`egui_extras::install_image_loaders`, with another one for SVG. The last is asked first.)
+    ctx.add_bytes_loader(Arc::new(FileLoader::default()));
+    ctx.add_image_loader(Arc::new(ImageCrateLoader::default()));
+    ctx.add_image_loader(Arc::new(GifLoader::default()));
+    ctx.add_image_loader(Arc::new(WebPLoader::default()));
+    ctx.add_image_loader(Arc::new(svg::SvgLoader::default()));
     // (After theirs, so asked first: an `<img width>` is drawn at its size.)
     ctx.add_image_loader(Arc::new(ImageSizer::default()));
     // (Ahead of its file loader: regular files of a sane size only.)
     ctx.add_bytes_loader(Arc::new(ImageFileGuard));
     // (After the guard, so first: it takes https and `[preview] web_images` switches it.)
-    ctx.add_bytes_loader(Arc::new(web_images::WebImageLoader::new()));
+    ctx.add_bytes_loader(Arc::new(web_images::WebImageLoader::default()));
 }
 
 /// Set `ui` up for a page: prose in the UI font at `fonts`' size, headings bold and up to 1.6
@@ -158,8 +165,7 @@ pub struct ImageSizer {
 
 impl Default for ImageSizer {
     fn default() -> Self {
-        use egui_extras::loaders::{gif_loader::GifLoader, image_loader::ImageCrateLoader, svg_loader::SvgLoader, webp_loader::WebPLoader};
-        Self { loaders: vec![Box::new(WebPLoader::default()), Box::new(SvgLoader::default()), Box::new(GifLoader::default()), Box::new(ImageCrateLoader::default())] }
+        Self { loaders: vec![Box::new(WebPLoader::default()), Box::new(svg::SvgLoader::default()), Box::new(GifLoader::default()), Box::new(ImageCrateLoader::default())] }
     }
 }
 
@@ -1030,7 +1036,6 @@ impl Previews {
     /// Draw window `win`'s preview in `rect` (`ui` is already there).
     /// `scrolls`: false while something else is drawn over the pointer.
     /// `fonts` carries the preview's size (`[preview] font_size`, zoomed).
-    #[allow(clippy::too_many_arguments)]
     pub fn show(&mut self, ui: &mut Ui, win: i64, theme: Option<&Arc<dyn CodeColors>>, fonts: &GridFonts, fg: Color32, scrolls: bool, chrome: &Chrome, icons: &mut IconTextures) {
         let Some(p) = self.win(win).cloned() else { return };
         let key = (fonts.size, fg, theme.map_or(0, |t| Arc::as_ptr(t).cast::<()>() as usize));
@@ -1315,7 +1320,6 @@ const COPIED_FOR: f64 = 1.0;
 /// `check` for a second after a click. A press copies the block's text.
 /// (egui_commonmark's own button, on code nested in a list or a quote, can't
 /// be replaced: the blocks drawn here have this one.)
-#[allow(clippy::too_many_arguments)]
 fn copy_button(ui: &mut Ui, icons: &mut IconTextures, chrome: &Chrome, key: (i64, usize), block: Rect, surface: Color32, font: f32, text: &str) {
     let row = (font * 1.6).round();
     let side = style::button_size(row);
@@ -1545,7 +1549,7 @@ mod tests {
             seen.push(line);
             // The tree picks the last heading at or before it, whichever it is.
             t.select_line(line);
-            let want = headings.iter().filter(|h| h.line.unwrap() <= line).last().unwrap();
+            let want = headings.iter().rfind(|h| h.line.unwrap() <= line).unwrap();
             assert_eq!(t.selected(), Some(want.id.as_str()));
         }
         assert_eq!(seen[0], 1, "the top of the page");

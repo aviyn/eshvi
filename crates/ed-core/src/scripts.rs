@@ -52,6 +52,8 @@ pub enum Call {
     Save { id: u64 },
     /// `:lua code`
     Code(String),
+    /// A program that a plugin ran has ended.
+    Ended { id: u64 },
 }
 
 /// Who keeps macros and runs them, and plugins. None of these is called while another command of
@@ -474,7 +476,7 @@ impl Core {
     pub fn set_register(&mut self, name: char, text: &str) -> Result<(), String> {
         let name = Name::new(name).ok_or_else(|| format!("There is no register \"{name}"))?;
         let shape = if text.ends_with('\n') { vimlet::Shape::Line } else { vimlet::Shape::Character };
-        self.registers.delete(name, vimlet::Register::from_text(text, shape));
+        self.registers.set(name, vimlet::Register::from_text(text, shape));
         Ok(())
     }
 
@@ -568,9 +570,13 @@ impl Core {
         self.keys.reading
     }
 
-    /// Run `before_save` functions on `file`, whatever goes on in the splits that show it. Each
-    /// is a step to undo, and one that goes wrong doesn't keep the rest from running.
     pub fn run_before_save(&mut self, file: FileId, calls: &[u64]) -> Vec<Stopped> {
+        self.run_aside(file, &calls.iter().map(|id| Call::Save { id: *id }).collect::<Vec<_>>())
+    }
+
+    /// Run functions of plugins on `file`, whatever goes on in the splits that show it. Each
+    /// is a step to undo, and one that goes wrong doesn't keep the rest from running.
+    pub fn run_aside(&mut self, file: FileId, calls: &[Call]) -> Vec<Stopped> {
         let Some(of) = self.get(file) else { return Vec::new() };
         if calls.is_empty() {
             return Vec::new();
@@ -578,7 +584,7 @@ impl Core {
         let shown = self.view().file == file;
         let inserting = shown && self.is_inserting();
         if inserting && (self.keys.in_block || self.view().state.mode() == Mode::Replace) {
-            return vec![Stopped::wrong("Plugins didn't run before saving: several lines are typed into, or replaced")];
+            return vec![Stopped::wrong("Plugins didn't run: several lines are typed into, or replaced")];
         }
         let mut hidden = View::new(file, self.options.look);
         hidden.cursor = if shown { self.view().cursor } else { of.text.at(of.cursor) };
@@ -587,9 +593,9 @@ impl Core {
         self.views.extend([(HIDDEN, hidden), (START, start)]);
         let active = std::mem::replace(&mut self.active, HIDDEN);
         let mut wrong = Vec::new();
-        for id in calls {
+        for call in calls {
             self.file_mut().history.close();
-            wrong.extend(self.run_script(&Call::Save { id: *id }).err());
+            wrong.extend(self.run_script(call).err());
         }
         let file = self.file_mut();
         file.history.close();

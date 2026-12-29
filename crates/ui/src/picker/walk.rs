@@ -10,6 +10,8 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::git_process;
+
 pub enum Found {
     /// Paths relative to the first folder, with "/" between the parts, or in another, full.
     Files(Vec<String>),
@@ -100,7 +102,7 @@ impl Walk {
         std::thread::Builder::new()
             .name("picker-walk".into())
             .spawn(move || {
-                run(&tx, &wake, &stop);
+                guard::job("listing files", || run(&tx, &wake, &stop));
                 let _ = tx.send(Found::Done);
                 wake();
             })
@@ -162,14 +164,11 @@ fn walk(folders: &[PathBuf], i: usize, out: &Sender<Found>, wake: &dyn Fn(), can
 /// `git ls-files` in folder `i` of `folders`: whether git answered.
 fn tracked(folders: &[PathBuf], i: usize, out: &Sender<Found>, wake: &dyn Fn(), cancel: &AtomicBool) -> bool {
     let folder = &folders[i];
-    let Ok(output) = std::process::Command::new("git").arg("ls-files").arg("-z").current_dir(folder).output() else {
-        return false;
-    };
-    if !output.status.success() {
-        return false;
-    }
+    let mut cmd = git_process::looking(folder);
+    cmd.args(["ls-files", "-z"]);
+    let Some(output) = git_process::look(cmd) else { return false };
     let mut batches = Batches { out, wake, batch: Vec::new(), since: Instant::now() };
-    for path in output.stdout.split(|&b| b == 0).filter(|p| !p.is_empty()) {
+    for path in output.split(|&b| b == 0).filter(|p| !p.is_empty()) {
         if cancel.load(Ordering::Relaxed) {
             return true;
         }

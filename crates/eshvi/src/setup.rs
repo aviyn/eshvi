@@ -76,11 +76,11 @@ impl Setup {
         #[cfg(test)]
         let working = self.working.clone();
         std::thread::spawn(move || {
-            work(&languages, &|heard| {
+            guard::job("making languages ready", || work(&languages, &|heard| {
                 // (Nobody listens any more: the window is closing.)
                 let _ = say.send(heard);
                 changed();
-            });
+            }));
             #[cfg(test)]
             drop(working);
         });

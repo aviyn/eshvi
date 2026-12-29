@@ -3,6 +3,7 @@
 
 mod arrangement;
 mod folds;
+mod found;
 mod key;
 mod lists;
 mod messages;
@@ -11,6 +12,7 @@ mod servers;
 
 pub use arrangement::*;
 pub use folds::{only_ends, Fold, Scope};
+pub use found::*;
 pub use key::{keys, notation, Key};
 pub use lists::*;
 pub use messages::*;

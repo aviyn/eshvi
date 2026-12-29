@@ -2,9 +2,12 @@
 //! folders first, `.gitignore` respected, and a watcher that reports
 //! changes in loaded directories.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{mpsc, Arc, RwLock};
+use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
@@ -37,7 +40,28 @@ pub struct Tree {
     pub nesting: bool,
     /// Files whose nested files are shown.
     nest_open: HashSet<PathBuf>,
+    /// What reads a folder (`list_dir`; a test has a slow one).
+    read: Read,
+    /// The folders whose disk didn't answer at once.
+    waiting: HashMap<PathBuf, Waiting>,
+    /// Folders to expand once the one they are in was read.
+    later: Vec<PathBuf>,
+    /// `rows`, until something changes, and the `nesting` they were made with.
+    rows: RefCell<Option<(bool, Rc<[Row]>)>>,
 }
+
+type Read = fn(&Path, bool) -> Vec<Entry>;
+
+struct Waiting {
+    list: mpsc::Receiver<Vec<Entry>>,
+    show_ignored: bool,
+    /// It is to be read once more: something changed meanwhile.
+    again: bool,
+}
+
+/// How long the window waits for a folder. (A local disk needs a millisecond; one over a network
+/// can take seconds, or not answer at all.)
+const SOON: Duration = Duration::from_millis(50);
 
 /// File nesting: (parent, child) name patterns; `*` is the same text in
 /// both. A child shows under its parent when both are in one folder.
@@ -168,70 +192,126 @@ fn merge(old: Vec<Entry>, mut fresh: Vec<Entry>) -> Vec<Entry> {
 
 impl Tree {
     pub fn new(root: PathBuf, show_ignored: bool) -> Self {
-        let entries = list_dir(&root, show_ignored);
-        Self { root, entries, show_ignored, nesting: true, nest_open: HashSet::new() }
+        Self::with(root, show_ignored, list_dir)
+    }
+
+    fn with(root: PathBuf, show_ignored: bool, read: Read) -> Self {
+        let (waiting, rows) = Default::default();
+        let mut tree = Self { root: root.clone(), entries: Vec::new(), show_ignored, nesting: true, nest_open: HashSet::new(), read, waiting, later: Vec::new(), rows };
+        tree.refresh(&root);
+        tree
+    }
+
+    /// Read a folder on a thread. `None` when it isn't there soon: `poll` has it later.
+    fn list(&mut self, dir: &Path) -> Option<Vec<Entry>> {
+        if let Some(waiting) = self.waiting.get_mut(dir) {
+            waiting.again = true;
+            return None;
+        }
+        let (done, list) = mpsc::channel();
+        let (read, show_ignored, path) = (self.read, self.show_ignored, dir.to_path_buf());
+        std::thread::spawn(move || {
+            // (Nobody waits any more when the folder left the window.)
+            let _ = done.send(guard::job("listing a folder", || read(&path, show_ignored)).unwrap_or_default());
+        });
+        // (One that is slow is enough to wait for.)
+        let wait = if self.waiting.is_empty() { SOON } else { Duration::ZERO };
+        match list.recv_timeout(wait) {
+            Ok(entries) => Some(entries),
+            Err(_) => {
+                self.waiting.insert(dir.to_path_buf(), Waiting { list, show_ignored, again: false });
+                None
+            }
+        }
+    }
+
+    /// Whether a folder is still being read.
+    pub fn is_waiting(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
+    /// Take the folders that were slow. `true`: there were any.
+    pub fn poll(&mut self) -> bool {
+        let done: Vec<(PathBuf, Vec<Entry>)> = self.waiting.iter().filter_map(|(dir, w)| Some((dir.clone(), w.list.try_recv().ok()?))).collect();
+        for (dir, entries) in &done {
+            let waiting = self.waiting.remove(dir).expect("it was just there");
+            self.take(dir, entries.clone());
+            if waiting.again || waiting.show_ignored != self.show_ignored {
+                self.refresh(dir);
+            }
+        }
+        if !done.is_empty() {
+            for dir in std::mem::take(&mut self.later) {
+                self.set_expanded(&dir, true);
+            }
+        }
+        !done.is_empty()
+    }
+
+    /// What is in `dir` now.
+    fn take(&mut self, dir: &Path, fresh: Vec<Entry>) {
+        self.rows.take();
+        if dir == self.root {
+            let old = std::mem::take(&mut self.entries);
+            self.entries = merge(old, fresh);
+        } else if let Some(e) = find_mut(&mut self.entries, dir) {
+            e.children = Some(merge(e.children.take().unwrap_or_default(), fresh));
+        }
     }
 
     /// Visible rows, depth first through expanded directories; nested files
     /// under their main file while it is open.
-    pub fn rows(&self) -> Vec<Row> {
-        fn walk(tree: &Tree, entries: &[Entry], depth: usize, out: &mut Vec<Row>) {
-            // Which files nest under which (one level: not under a file that
-            // is itself nested).
-            let names: HashSet<&str> = entries.iter().filter(|e| !e.is_dir).map(|e| e.name.as_str()).collect();
-            let parent_of = |e: &Entry| if tree.nesting && !e.is_dir { nest_parent(&e.name, &names) } else { None };
-            let nested: Vec<(&Entry, &str)> = entries
-                .iter()
-                .filter_map(|e| Some((e, parent_of(e)?)))
-                .filter(|(_, p)| entries.iter().find(|e| e.name == *p).and_then(parent_of).is_none())
-                .collect();
-            for e in entries {
-                if nested.iter().any(|(n, _)| n.path == e.path) {
-                    continue;
-                }
-                let kids: Vec<&Entry> = nested.iter().filter(|(_, p)| *p == e.name).map(|(n, _)| *n).collect();
-                let open = tree.nest_open.contains(&e.path);
-                out.push(Row {
-                    path: e.path.clone(),
-                    name: e.name.clone(),
-                    depth,
-                    is_dir: e.is_dir,
-                    expanded: e.expanded,
-                    nest: (!kids.is_empty()).then_some(open),
-                });
-                if open {
-                    for k in kids {
-                        out.push(Row {
-                            path: k.path.clone(),
-                            name: k.name.clone(),
-                            depth: depth + 1,
-                            is_dir: false,
-                            expanded: false,
-                            nest: None,
-                        });
-                    }
-                }
-                if e.expanded {
-                    if let Some(children) = &e.children {
-                        walk(tree, children, depth + 1, out);
-                    }
-                }
-            }
+    pub fn rows(&self) -> Rc<[Row]> {
+        let mut known = self.rows.borrow_mut();
+        if let Some((_, rows)) = known.as_ref().filter(|(nesting, _)| *nesting == self.nesting) {
+            return rows.clone();
         }
         let mut out = Vec::new();
-        walk(self, &self.entries, 0, &mut out);
-        out
+        self.walk(&self.entries, 0, &mut out);
+        let rows: Rc<[Row]> = out.into();
+        *known = Some((self.nesting, rows.clone()));
+        rows
+    }
+
+    fn walk(&self, entries: &[Entry], depth: usize, out: &mut Vec<Row>) {
+        // Which files nest under which (one level: not under a file that
+        // is itself nested).
+        let mut parent_of: HashMap<&str, &str> = HashMap::new();
+        if self.nesting {
+            let names: HashSet<&str> = entries.iter().filter(|e| !e.is_dir).map(|e| e.name.as_str()).collect();
+            parent_of = names.iter().filter_map(|n| Some((*n, nest_parent(n, &names)?))).collect();
+        }
+        let main_of = |e: &Entry| parent_of.get(e.name.as_str()).copied().filter(|p| !e.is_dir && !parent_of.contains_key(p));
+        let mut nested: HashMap<&str, Vec<&Entry>> = HashMap::new();
+        for e in entries {
+            if let Some(main) = main_of(e) {
+                nested.entry(main).or_default().push(e);
+            }
+        }
+        for e in entries.iter().filter(|e| main_of(e).is_none()) {
+            let kids = nested.get(e.name.as_str()).filter(|_| !e.is_dir);
+            let open = self.nest_open.contains(&e.path);
+            out.push(Row { path: e.path.clone(), name: e.name.clone(), depth, is_dir: e.is_dir, expanded: e.expanded, nest: kids.map(|_| open) });
+            for k in kids.into_iter().flatten().filter(|_| open) {
+                out.push(Row { path: k.path.clone(), name: k.name.clone(), depth: depth + 1, is_dir: false, expanded: false, nest: None });
+            }
+            if e.expanded {
+                self.walk(e.children.as_deref().unwrap_or_default(), depth + 1, out);
+            }
+        }
     }
 
     /// Show or hide the files nested under `path`.
     #[cfg(test)]
     pub fn toggle_nest(&mut self, path: &Path) {
+        self.rows.take();
         if !self.nest_open.remove(path) {
             self.nest_open.insert(path.to_path_buf());
         }
     }
 
     pub fn set_nest(&mut self, path: &Path, open: bool) {
+        self.rows.take();
         if open {
             self.nest_open.insert(path.to_path_buf());
         } else {
@@ -240,12 +320,19 @@ impl Tree {
     }
 
     pub fn set_expanded(&mut self, path: &Path, expanded: bool) {
-        let show_ignored = self.show_ignored;
-        if let Some(e) = find_mut(&mut self.entries, path).filter(|e| e.is_dir) {
-            if expanded && e.children.is_none() {
-                e.children = Some(list_dir(&e.path, show_ignored));
+        self.rows.take();
+        let Some(e) = find_mut(&mut self.entries, path).filter(|e| e.is_dir) else {
+            // (What it is in isn't read yet.)
+            if expanded && self.waiting.keys().any(|dir| path.starts_with(dir) && path != dir) {
+                self.later.push(path.to_path_buf());
             }
-            e.expanded = expanded;
+            return;
+        };
+        e.expanded = expanded;
+        if expanded && e.children.is_none() {
+            if let Some(entries) = self.list(path) {
+                self.take(path, entries);
+            }
         }
     }
 
@@ -276,6 +363,7 @@ impl Tree {
                 let set: HashSet<&str> = siblings.iter().map(String::as_str).chain([name]).collect();
                 if let Some(p) = nest_parent(name, &set) {
                     self.nest_open.insert(parent_dir.join(p));
+                    self.rows.take();
                 }
             }
         }
@@ -292,6 +380,8 @@ impl Tree {
             }
         }
         walk(&mut self.entries);
+        self.later.clear();
+        self.rows.take();
     }
 
     /// The expanded folders, parents before their children (a session keeps them).
@@ -320,13 +410,9 @@ impl Tree {
 
     /// Re-read a directory (the root or a loaded one) after a change on disk.
     pub fn refresh(&mut self, dir: &Path) {
-        let show_ignored = self.show_ignored;
-        if dir == self.root {
-            let old = std::mem::take(&mut self.entries);
-            self.entries = merge(old, list_dir(&self.root, show_ignored));
-        } else if let Some(e) = find_mut(&mut self.entries, dir) {
-            if let Some(old) = e.children.take() {
-                e.children = Some(merge(old, list_dir(dir, show_ignored)));
+        if dir == self.root || find_mut(&mut self.entries, dir).is_some_and(|e| e.children.is_some()) {
+            if let Some(entries) = self.list(dir) {
+                self.take(dir, entries);
             }
         }
     }
@@ -349,7 +435,7 @@ impl Tree {
 
 /// How long after the first change of a burst the changed directories are
 /// read again.
-pub const SETTLE: std::time::Duration = std::time::Duration::from_millis(100);
+pub const SETTLE: Duration = Duration::from_millis(100);
 
 /// The directories the watcher reported, taken together a moment after the
 /// first: a build or a checkout changes one folder hundreds of times in a
@@ -370,7 +456,7 @@ impl Settle {
 
     /// The directories to read again now (each once), none when nothing
     /// changed; `Err`: how long the burst is still given.
-    pub fn take(&mut self, now: std::time::Instant) -> Result<Vec<PathBuf>, std::time::Duration> {
+    pub fn take(&mut self, now: std::time::Instant) -> Result<Vec<PathBuf>, Duration> {
         let Some(since) = self.since else { return Ok(Vec::new()) };
         if let Some(wait) = SETTLE.checked_sub(now.saturating_duration_since(since)).filter(|w| !w.is_zero()) {
             return Err(wait);
@@ -443,20 +529,68 @@ mod tests {
     #[test]
     fn a_burst_of_changes_is_one_reading_a_moment_later() {
         let t0 = std::time::Instant::now();
-        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
         let mut s = Settle::default();
         assert_eq!(s.take(t0), Ok(vec![]));
         s.add([PathBuf::from("/r/b"), PathBuf::from("/r/a")], t0);
-        assert_eq!(s.take(at(10)), Err(std::time::Duration::from_millis(90)));
+        assert_eq!(s.take(at(10)), Err(Duration::from_millis(90)));
         // More of the burst: the wait counts from its first change.
         s.add([PathBuf::from("/r/a"), PathBuf::from("/r/a")], at(60));
-        assert_eq!(s.take(at(70)), Err(std::time::Duration::from_millis(30)));
+        assert_eq!(s.take(at(70)), Err(Duration::from_millis(30)));
         assert_eq!(s.take(at(100)), Ok(vec![PathBuf::from("/r/a"), PathBuf::from("/r/b")]));
         assert_eq!(s.take(at(500)), Ok(vec![]));
         // The next burst starts its own wait.
         s.add([PathBuf::from("/r/a")], at(600));
         assert!(s.take(at(650)).is_err());
         assert_eq!(s.take(at(700)), Ok(vec![PathBuf::from("/r/a")]));
+    }
+
+    /// A disk that takes its time.
+    fn slow(dir: &Path, show_ignored: bool) -> Vec<Entry> {
+        std::thread::sleep(SOON * 3);
+        list_dir(dir, show_ignored)
+    }
+
+    #[test]
+    fn a_slow_folder_comes_later() {
+        let root = temp_tree();
+        let start = std::time::Instant::now();
+        let mut t = Tree::with(root.clone(), true, slow);
+        // (A session's folders, and a file to show.)
+        t.set_expanded_dirs(&[root.join("src")]);
+        t.reveal(&root.join("src/nested/deep.rs"));
+        assert!(start.elapsed() < SOON * 2, "{:?}", start.elapsed());
+        assert!(t.rows().is_empty() && t.is_waiting());
+        let end = start + Duration::from_secs(10);
+        while t.is_waiting() {
+            t.poll();
+            assert!(std::time::Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(t.rows().iter().any(|r| r.path == root.join("src/nested/deep.rs")), "{:?}", t.rows());
+        // What is known stays while it is read again.
+        std::fs::write(root.join("new.txt"), "").unwrap();
+        t.refresh(&root);
+        assert!(t.is_waiting() && t.rows().iter().any(|r| r.name == "README.md"));
+        while !t.poll() {
+            assert!(std::time::Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(t.rows().iter().any(|r| r.name == "new.txt") && t.is_expanded(&root.join("src/nested")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rows_are_kept_until_something_changes() {
+        let root = temp_tree();
+        let mut t = Tree::new(root.clone(), true);
+        let rows = t.rows();
+        assert!(Rc::ptr_eq(&rows, &t.rows()));
+        t.set_expanded(&root.join("src"), true);
+        assert_eq!(t.rows().len(), rows.len() + 2);
+        t.nesting = false;
+        assert!(!Rc::ptr_eq(&t.rows(), &rows));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

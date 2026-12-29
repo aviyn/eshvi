@@ -14,8 +14,10 @@ ed-proto.workspace = true
 ed-syntax.workspace = true
 arboard.workspace = true
 chrono.workspace = true
+guard.workspace = true
 log.workspace = true
 pulldown-cmark.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 similar.workspace = true
@@ -25,3 +27,6 @@ libc = "0.2"
 
 [dev-dependencies]
 ed-lsp = { workspace = true, features = ["fake"] }
+
+[lints]
+workspace = true

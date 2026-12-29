@@ -9,6 +9,9 @@
 //! `git commit` wait for every window: it starts the app (`--app`, in a session of its own)
 //! if none runs, and is a second one to it.
 //!
+//! From a terminal in one of the app's windows (`WINDOW`) files open in that window, and `closed`
+//! is once their tabs are.
+//!
 //! - `opening`: the window is about to open. Before that the caller may give up (then nothing
 //!   opens, as this can't be sent); after that it waits as long as it takes.
 //! - `shown`: nothing to wait for (the folder was open: its window came forward).
@@ -16,11 +19,13 @@
 //! - `refused`: no.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::open_windows::No;
 use crate::Request;
 
 /// What a second start asks for.
@@ -29,6 +34,57 @@ pub struct Message<R> {
     pub request: R,
     /// Started without a folder or a file, and not from a terminal (the Finder): only show the app.
     pub only_show: bool,
+    /// The window whose terminal it was started in.
+    #[serde(default)]
+    pub window: Option<No>,
+}
+
+/// What says to a program in a terminal which window that is in.
+pub const WINDOW: &str = "ESHVI_WINDOW";
+
+/// Its value, for window `no` of the app `name`.
+pub fn window_env(name: &str, no: No) -> String {
+    format!("{name}:{no}")
+}
+
+/// The window that `env` is of, if that is this app's.
+pub fn window_of(env: &str, name: &str) -> Option<No> {
+    env.strip_prefix(name)?.strip_prefix(':')?.parse().ok()
+}
+
+/// Whether someone typed this start at a shell's prompt: that gives each its own group of
+/// processes. (One that git or a script starts is in theirs.)
+pub fn typed() -> bool {
+    use std::io::IsTerminal;
+    #[cfg(unix)]
+    // SAFETY: both only return a number.
+    let own = unsafe { libc::getpgrp() == libc::getpid() };
+    #[cfg(not(unix))]
+    let own = false;
+    own && std::io::stderr().is_terminal()
+}
+
+/// A start that waits for several things: it hears that they are over when the last of these
+/// is gone.
+#[derive(Clone)]
+pub struct Caller(Rc<Ticket>);
+
+impl Caller {
+    pub fn new(ticket: Ticket) -> Self {
+        Self(Rc::new(ticket))
+    }
+}
+
+impl PartialEq for Caller {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::fmt::Debug for Caller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Caller")
+    }
 }
 
 /// Something asked for from outside the windows.
@@ -423,7 +479,7 @@ mod unix {
         fn message(folder: &str) -> Message<Req> {
             let request = request(folder).on_files(&["a b.txt".into(), "line
 break \"é\"".into()]).with_session("mine");
-            Message { request, only_show: false }
+            Message { request, only_show: false, window: Some(3) }
         }
 
         fn first(door: &Door<Req>) -> (Message<Req>, Ticket) {
@@ -464,6 +520,32 @@ break \"é\"".into()]).with_session("mine");
             drop(listener);
             assert!(matches!(join(&dir, "me", &message("/d"), true, &Door::<Req>::default()), Joined::Own(Some(_))));
             let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn files_that_open_in_a_window_are_waited_for_until_the_last_is_closed() {
+            let dir = dir("caller");
+            let door = Door::<Req>::default();
+            let _me = listen(&dir, "me", &door).unwrap().unwrap();
+            let socket = dir.join("me.sock");
+            let caller = std::thread::spawn(move || hand_over(connect(&socket, CONNECT).unwrap(), &message("/b"), true, PATIENCE).ok());
+            let (_, mut ticket) = first(&door);
+            assert!(ticket.opening());
+            let one = Caller::new(ticket);
+            let other = one.clone();
+            assert_eq!(one, other);
+            drop(one);
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!caller.is_finished());
+            drop(other);
+            assert_eq!(caller.join().unwrap(), Some(0));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[test]
+        fn a_terminal_says_whose_it_is() {
+            assert_eq!(window_of(&window_env("ab12", 7), "ab12"), Some(7));
+            assert_eq!((window_of("ab12:7", "ab1"), window_of("ab12:", "ab12"), window_of("", "ab12")), (None, None, None));
         }
 
         #[test]

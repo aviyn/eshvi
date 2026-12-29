@@ -48,7 +48,7 @@ impl Scripts for Mine {
         self.calls.borrow_mut().push(call.clone());
         let function = match call {
             Call::Command { name, .. } => &self.commands.iter().find(|(n, ..)| n == name).unwrap().2,
-            Call::Operator { id, .. } | Call::Function { id, .. } | Call::Object { id, .. } | Call::Save { id } => &self.functions[*id as usize],
+            Call::Operator { id, .. } | Call::Function { id, .. } | Call::Object { id, .. } | Call::Save { id } | Call::Ended { id } => &self.functions[*id as usize],
             Call::Code(_) => panic!("no Lua here"),
         };
         function(core, call)

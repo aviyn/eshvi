@@ -10,7 +10,7 @@ use egui::{Event, Key, Modifiers};
 
 use super::model::{Body, Diff, Op, Row, SplitRow};
 use super::source::{Job, Span};
-use super::{Action, Cursor, DiffView, Edit, Mode, Rows, Side, Status};
+use super::{Action, Cursor, DiffView, Edit, Rows, Side, Status};
 
 /// A place in the new side: a line, and a byte in it.
 type At = (usize, usize);
@@ -119,7 +119,7 @@ impl DiffView {
     /// The new side of section `i` can be typed in.
     pub(super) fn can_type(&self, i: usize) -> bool {
         let Some(s) = self.sections.get(i).filter(|_| self.writable) else { return false };
-        let side = s.spec.right == Side::Disk || (self.mode == Mode::Proposal && matches!(s.spec.right, Side::Text(_)));
+        let side = s.spec.right == Side::Disk || (self.mode.is_planned() && matches!(s.spec.right, Side::Text(_)));
         side && !s.folded && s.status() != Status::Deleted && s.diff().is_some_and(|d| !d.new.is_empty())
     }
 

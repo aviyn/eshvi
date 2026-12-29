@@ -41,7 +41,6 @@ pub fn cut_title(painter: &egui::Painter, text: &str, font: &egui::FontId, color
 /// while `look.focused`), a divider after it, the icon (`draw_icon`, given its square and
 /// the text color), the title, and at the end "×" while the pointer is on the tab, else
 /// `dot` if there is one. `hover` is the pointer, if over the strip.
-#[allow(clippy::too_many_arguments)]
 pub fn paint_tab(
     painter: &egui::Painter,
     look: &TabLook,

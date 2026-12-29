@@ -12,6 +12,7 @@ grid.workspace = true
 lists.workspace = true
 # The terminals (`terminal_view.rs`).
 term.workspace = true
+guard.workspace = true
 log.workspace = true
 egui.workspace = true
 png.workspace = true
@@ -60,3 +61,6 @@ egui = { workspace = true, features = ["default_fonts"] }
 egui_kittest.workspace = true
 syntect.workspace = true
 image = { version = "0.25", default-features = false }
+
+[lints]
+workspace = true

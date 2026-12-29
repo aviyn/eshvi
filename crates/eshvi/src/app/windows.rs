@@ -2,12 +2,15 @@
 //! want of it, and closing it or all of them.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use ed_proto::{Command, Unsaved};
+use host::join::Caller;
 use host::last_windows::Place;
 use host::open_windows::{beside, where_to_open, Task, Where, SIZE};
 use host::Request as _;
 use ui::file_dialog::Purpose;
+use ui::focus::Focus;
 use ui::quit_confirm::{self, Busy, Program};
 use ui::terminal_view::TerminalView;
 
@@ -26,7 +29,58 @@ pub struct Recent {
     folders: Vec<PathBuf>,
 }
 
+/// How long a file may take to open.
+const OPENS: Duration = Duration::from_secs(10);
+
+/// A program in one of the window's terminals that waits until a file is closed.
+pub struct Waiting {
+    path: PathBuf,
+    /// (Dropped, it is told.)
+    _caller: Caller,
+    since: Instant,
+    /// Its tab was there.
+    opened: bool,
+    /// What had the keyboard.
+    back: Focus,
+}
+
 impl Window {
+    /// Open the files that a program in one of the terminals asks for, the first one to look at.
+    fn open_for(&mut self, files: Vec<PathBuf>, caller: &Caller) {
+        let back = self.focus;
+        for path in files.into_iter().rev() {
+            self.open_file(path.clone(), None);
+            self.callers.push(Waiting { path, _caller: caller.clone(), since: Instant::now(), opened: false, back });
+        }
+    }
+
+    /// Tell those whose files are closed, or never opened. The keyboard goes back to the terminal
+    /// that the last one was asked for in.
+    fn answer_callers(&mut self, ctx: &egui::Context) {
+        if self.callers.is_empty() {
+            return;
+        }
+        let tabs: Vec<PathBuf> = self.tabs.iter().filter_map(|t| t.path.clone()).collect();
+        let mut back = None;
+        self.callers.retain_mut(|w| {
+            let there = tabs.iter().any(|t| *t == w.path || matches!((t.canonicalize(), w.path.canonicalize()), (Ok(a), Ok(b)) if a == b));
+            w.opened |= there;
+            let over = if w.opened { !there } else { w.since.elapsed() > OPENS };
+            if over && w.opened {
+                back = Some(w.back);
+            }
+            !over
+        });
+        if self.callers.iter().any(|w| !w.opened) {
+            ctx.request_repaint_after(OPENS / 10);
+        }
+        if let Some(back @ Focus::Terminal(id)) = back.filter(|_| self.callers.is_empty() && self.focus == Focus::Editor) {
+            if self.bottom.panel.shown && self.bottom.panel.shown_terminals().contains(&id) {
+                self.set_focus(back);
+            }
+        }
+    }
+
     /// Open a folder, as every way of asking for one does: the window that has it comes forward
     /// (this one shows it); else this window takes it, if it has none yet; else a new window.
     pub(super) fn open_folder(&mut self, ctx: &egui::Context, path: PathBuf) {
@@ -87,6 +141,7 @@ impl Window {
         for task in self.seat.take_tasks() {
             match task {
                 Task::OpenFile(path) => self.open_file(path, None),
+                Task::OpenFiles(files, caller) => self.open_for(files, &caller),
                 Task::NewWindow => self.wanted = Some(Purpose::NewWindow),
                 Task::ShowFolder(path) => self.show_own_folder(&path),
                 Task::Saved(path) => drop(self.setting_saved(ctx, &path)),
@@ -94,6 +149,7 @@ impl Window {
                 Task::LoadSession(_) => {}
             }
         }
+        self.answer_callers(ctx);
         // (A question that is there already is answered first.)
         if self.seat.take_quit_wanted() && self.questions.is_empty() && self.dialog.is_none() {
             self.quit(ctx, true);
@@ -143,9 +199,12 @@ impl Window {
 
     /// The engine says when it is through. (If it is gone, nobody would.)
     pub(super) fn end(&mut self, ctx: &egui::Context, unsaved: Unsaved) {
-        match self.lost_engine {
-            true => self.leave(ctx),
-            false => self.send(Command::Quit(unsaved)),
+        if self.lost_engine {
+            self.leave(ctx);
+        } else if self.stuck_engine {
+            self.ask(Question::Stuck);
+        } else {
+            self.send(Command::Quit(unsaved));
         }
     }
 
@@ -154,6 +213,6 @@ impl Window {
         let runs = |view: &&TerminalView| view.terminal().is_running() && !view.terminal().at_shell_prompt();
         let views = self.bottom.panel.tabs.tabs.iter().filter_map(|t| self.bottom.panel.views.get(&t.id));
         let terminals = views.filter(runs).map(|v| Program { name: v.foreground_process().unwrap_or_default(), folder: None }).collect();
-        Busy { agents: self.agents.panel.busy(), terminals }
+        Busy { agents: self.agents.panel.busy(), terminals, git: self.scm.ops.long().map(str::to_owned).into_iter().collect() }
     }
 }

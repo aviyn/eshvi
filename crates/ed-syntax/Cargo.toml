@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 ed-proto.workspace = true
 anyhow.workspace = true
+guard.workspace = true
 log.workspace = true
 ropey.workspace = true
 serde.workspace = true
@@ -31,3 +32,6 @@ tree-sitter-rust.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,14 @@
+# What CI's "Dependencies" checks: known holes in the crates we use, and versions that were
+# taken back. By hand: cargo deny --all-features check advisories
+
+[graph]
+# (What is released.)
+targets = ["aarch64-apple-darwin"]
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser: not worked on any more. resvg has it, for the text in SVG pictures; no hole is known" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono: not worked on any more. It only tells the time here; no hole is known" },
+]

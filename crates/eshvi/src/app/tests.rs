@@ -19,6 +19,7 @@ mod markdown;
 mod outline;
 mod panel;
 mod pickers;
+mod replace;
 mod scripts;
 mod servers;
 mod session;
@@ -61,13 +62,17 @@ impl Home {
     }
 
     fn among(&self, app: &Shared<Opening>, opening: Opening) -> Win {
+        self.with_clipboard(app, opening, Private::default)
+    }
+
+    fn with_clipboard<C: Clipboard + 'static>(&self, app: &Shared<Opening>, opening: Opening, clipboard: impl Fn() -> C + 'static) -> Win {
         let app = app.clone();
         let n = opening.files.len();
         let folders = self.0.clone();
         let h = Harness::builder().with_size(Vec2::new(900.0, 500.0)).build_ui_state(
             move |ui, window: &mut Option<Window>| {
                 let ctx = ui.ctx().clone();
-                let window = window.get_or_insert_with(|| Window::new(&ctx, Folders::under(&folders), opening.clone(), Box::new(Private::default()), app.add(&ctx, opening.on())));
+                let window = window.get_or_insert_with(|| Window::new(&ctx, Folders::under(&folders), opening.clone(), Box::new(clipboard()), app.add(&ctx, opening.on())));
                 // (A picture taken while it is off would differ.)
                 window.blink.enabled = false;
                 window.logic(&ctx);
@@ -142,6 +147,16 @@ impl Win {
             self.event(Ev::Key { key, physical_key: None, pressed, repeat: false, modifiers });
             self.h.step();
         }
+    }
+
+    /// A key with the text that it types, both in one frame, as a keyboard's come.
+    fn press(&mut self, key: Key, text: &str) {
+        let modifiers = if text.chars().all(char::is_lowercase) { Modifiers::NONE } else { Modifiers::SHIFT };
+        self.event(Ev::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+        self.event(Ev::Text(text.into()));
+        self.h.step();
+        self.event(Ev::Key { key, physical_key: None, pressed: false, repeat: false, modifiers });
+        self.h.step();
     }
 
     fn cmd(&mut self, key: Key, more: Modifiers) {
@@ -354,7 +369,7 @@ fn a_file_goes_to_a_split_by_its_tab() {
     w.settle();
     assert_eq!((w.text(0), w.text(1), w.split(true).view), ("aaa".into(), "aaa".into(), w.placed()[0].view));
     // Esc, and somewhere else: nothing.
-    w.act(Act::NextTab);
+    w.act(Act::Do(Do::NextTab));
     w.settle();
     let before = (w.text(0), w.text(1));
     w.to(from);
@@ -405,7 +420,7 @@ fn a_split_of_the_same_file_closes_without_the_file() {
         }),
     ];
     for (name, close) in ways {
-        w.act(Act::SplitRight);
+        w.act(Act::Do(Do::SplitRight));
         w.until("there are two", |w| w.splits.placed.len() == 2);
         w.settle();
         close(&mut w);
@@ -415,7 +430,7 @@ fn a_split_of_the_same_file_closes_without_the_file() {
         assert!(w.w().tabs[0].modified, "{name}");
     }
     // The mouse doesn't close the split whose tab is selected.
-    w.act(Act::SplitRight);
+    w.act(Act::Do(Do::SplitRight));
     w.until("there are two", |w| w.splits.placed.len() == 2);
     middle(&mut w, true);
     w.settle();
@@ -492,7 +507,7 @@ fn the_wheel_leaves_no_holes_and_never_two_lines_of_the_cursor() {
             for shape in w.h.output().shapes.iter() {
                 match &shape.shape {
                     egui::Shape::Text(t) if area.contains(t.pos + Vec2::new(1.0, 0.0)) || t.pos.y < area.min.y && t.pos.y > area.min.y - height => {
-                        if t.galley.text().trim_start().starts_with("line ") {
+                        if t.galley.text().trim_start().starts_with("line") {
                             lines.push(t.pos.y);
                         } else if t.galley.job.sections.iter().any(|s| s.format.color == current) {
                             numbers.push(t.galley.text().to_owned());
@@ -549,13 +564,13 @@ fn folding_with_the_mouse() {
     w.click(place);
     w.settle();
     assert_eq!(w.w().active().unwrap().cursors[0].pos, ed_proto::Pos::new(5, 4));
-    w.act(Act::FoldAll);
+    w.act(Act::Do(Do::FoldAll));
     assert_eq!(w.text(0), "// What it does,  ⋯\nfn main() {  ⋯  }\n\nstruct A {  ⋯  }");
     let place = w.cell(0, 3, 0);
     w.to(place);
     w.settle();
     assert_eq!(arrows(&w), 3);
-    w.act(Act::UnfoldAll);
+    w.act(Act::Do(Do::UnfoldAll));
     assert_eq!((w.text(0).lines().count(), arrows(&w)), (13, 0));
     w.key(Key::OpenBracket, Modifiers { alt: true, mac_cmd: true, command: true, ..Modifiers::NONE });
     w.settle();
@@ -701,7 +716,7 @@ fn the_block_that_the_mouse_or_the_cursor_is_in_has_an_edge() {
     assert_eq!(edges(&w), one);
     // A split without the keyboard has none for its cursor.
     w.typed("gg");
-    w.act(Act::SplitRight);
+    w.act(Act::Do(Do::SplitRight));
     w.settle();
     assert_eq!(edges(&w), []);
 }
@@ -740,7 +755,7 @@ fn closing_asks_about_what_is_not_saved() {
     let home = Home::new(&[("work/a.txt", "one\n"), ("work/b.txt", "two\n")]);
     let mut w = home.open(&["a.txt", "b.txt"]);
     w.typed("x");
-    w.act(Act::New);
+    w.act(Act::Do(Do::New));
     w.typed("inew");
     w.key(Key::Escape, Modifiers::NONE);
     w.until("both have changes", |w| w.tabs.iter().filter(|t| t.modified).count() == 2);
@@ -1038,7 +1053,7 @@ fn pictures() {
         std::thread::sleep(std::time::Duration::from_millis(200));
         w.settle();
     };
-    w.act(Act::SplitRight);
+    w.act(Act::Do(Do::SplitRight));
     w.typed(":e src/main.rs");
     w.key(Key::Enter, Modifiers::NONE);
     w.settle();

@@ -9,6 +9,7 @@ publish = false
 # and nothing of any one server.
 [dependencies]
 ed-proto.workspace = true
+guard.workspace = true
 log.workspace = true
 ropey.workspace = true
 serde_json.workspace = true
@@ -22,3 +23,6 @@ fake = []
 
 [dev-dependencies]
 ed-lsp = { path = ".", features = ["fake"] }
+
+[lints]
+workspace = true

@@ -18,7 +18,7 @@ use crate::fonts::GridFonts;
 use crate::git::{After, Commit, CommitStats, Details, Entry, Op, Operation, Repo};
 use crate::icons::{IconTextures, IconTheme};
 use crate::popup::{mix, PopupTheme};
-use crate::side_bar::{pane_body, title_button};
+use crate::side_bar::{in_sight, pane_body, skip_rows, title_button};
 use crate::style::{self, Chrome, Glyph, Icon};
 
 /// Space before the first and after the last thing in a row (the
@@ -48,6 +48,8 @@ pub enum Action {
     FocusEditor,
     /// Read the repository again now.
     Refresh,
+    /// Stop the operation that runs.
+    CancelGit,
     /// Show the bottom panel's Git output.
     ShowGitOutput,
     /// The files of a commit in the graph (answered by `set_files`).
@@ -478,6 +480,8 @@ pub struct ScmView {
     details: Arc<Details>,
     /// Operations running (`GitOpsWorker::running`).
     running: Vec<&'static str>,
+    /// The first of them takes long: offer to cancel it.
+    long: bool,
     message: String,
     /// The merge message went into the box already.
     merge_filled: bool,
@@ -492,6 +496,9 @@ pub struct ScmView {
     /// More selected rows (Cmd/Shift-click), the anchor among them.
     multi: Vec<RowKey>,
     scroll_to_selected: bool,
+    /// The rows that the last frame drew.
+    #[cfg(test)]
+    drawn: Vec<RowKey>,
     collapsed: HashSet<Section>,
     graph_open: bool,
     /// The height the graph was dragged to.
@@ -647,6 +654,7 @@ impl ScmView {
             repo: None,
             details: Arc::default(),
             running: Vec::new(),
+            long: false,
             message: String::new(),
             merge_filled: false,
             merge_text: None,
@@ -656,6 +664,8 @@ impl ScmView {
             selected: None,
             multi: Vec::new(),
             scroll_to_selected: false,
+            #[cfg(test)]
+            drawn: Vec::new(),
             collapsed: HashSet::new(),
             graph_open: true,
             graph_height: None,
@@ -816,8 +826,9 @@ impl ScmView {
         self.tooltip.is_some_and(|r| r.contains(pos))
     }
 
-    pub fn set_running(&mut self, running: Vec<&'static str>) {
+    pub fn set_running(&mut self, running: Vec<&'static str>, long: bool) {
         self.running = running;
+        self.long = long;
     }
 
     /// A commit went through: the message is done with.
@@ -1048,7 +1059,6 @@ impl ScmView {
 
     /// Draw the panel below `header` (the side bar's: the buttons go at its
     /// right end). `focused`: the side bar has the keyboard.
-    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -1495,7 +1505,6 @@ impl ScmView {
 
     /// A button in the accent, `more` with a "▾" part at its right end that
     /// opens a menu. Returns the button's and that part's responses.
-    #[allow(clippy::too_many_arguments)]
     fn primary_button(
         &self,
         ui: &egui::Ui,
@@ -1557,6 +1566,15 @@ impl ScmView {
         };
         let disabled = busy.is_some() || state == MainButton::Idle;
         let more = state == MainButton::Commit && busy.is_none();
+        let mut rect = rect;
+        if self.long {
+            let width = ui.painter().layout_no_wrap("Cancel".to_owned(), look.font.clone(), look.colors.dim).size().x + 4.0 * style::GAP;
+            let cancel = Rect::from_min_max(Pos2::new(rect.max.x - width, rect.min.y), rect.max);
+            rect.max.x = cancel.min.x - style::GAP;
+            if self.primary_button(ui, look, cancel, "Cancel", None, false, false).0.clicked() {
+                actions.push(Action::CancelGit);
+            }
+        }
         let (main, side) = self.primary_button(ui, look, rect, &label, icon, disabled, more);
         if main.clicked() && !disabled {
             actions.extend(self.main_action(repo));
@@ -1584,6 +1602,8 @@ impl ScmView {
         let body = if self.graph_open { pane_body(rest, look.row_h, self.graph_height) } else { 0.0 };
         let lists = (rest - look.row_h - body).max(look.row_h * 2.0);
         let scroll_to = std::mem::take(&mut self.scroll_to_selected);
+        #[cfg(test)]
+        self.drawn.clear();
         egui::ScrollArea::vertical().id_salt(("eshvi-scm-list", &repo.top)).max_height(lists).auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             for section in Section::ALL {
@@ -1595,9 +1615,21 @@ impl ScmView {
                 if self.collapsed.contains(&section) {
                     continue;
                 }
-                for e in entries {
-                    self.file_row(ui, look, repo, section, e, focused, scroll_to, actions);
+                // (Only those in sight: there can be thousands.)
+                let top = ui.cursor().min;
+                if let Some(key) = self.selected.as_ref().filter(|k| scroll_to && k.section == section) {
+                    if let Some(i) = entries.iter().position(|e| e.path == key.path) {
+                        let at = top + Vec2::new(0.0, i as f32 * look.row_h);
+                        ui.scroll_to_rect(Rect::from_min_size(at, Vec2::new(ui.available_width(), look.row_h)), None);
+                    }
                 }
+                let mut next = 0;
+                for i in in_sight(ui.clip_rect(), top.y, look.row_h, entries.len(), None) {
+                    skip_rows(ui, i - next, look.row_h);
+                    next = i + 1;
+                    self.file_row(ui, look, repo, section, &entries[i], focused, actions);
+                }
+                skip_rows(ui, entries.len() - next, look.row_h);
             }
         });
         self.graph_pane(ui, look, repo, rest, body, focused, actions);
@@ -1695,7 +1727,6 @@ impl ScmView {
     /// A file's icon, name, folder and status letter, and its buttons when
     /// `buttons` has any (the row is hovered or selected). Returns the
     /// button clicked.
-    #[allow(clippy::too_many_arguments)]
     fn paint_file(
         &mut self,
         ui: &egui::Ui,
@@ -1746,7 +1777,6 @@ impl ScmView {
     }
 
     /// A changed file's row.
-    #[allow(clippy::too_many_arguments)]
     fn file_row(
         &mut self,
         ui: &mut egui::Ui,
@@ -1755,15 +1785,13 @@ impl ScmView {
         section: Section,
         e: &Entry,
         focused: bool,
-        scroll_to: bool,
         actions: &mut Vec<Action>,
     ) {
         let key = RowKey { section, path: e.path.clone() };
+        #[cfg(test)]
+        self.drawn.push(key.clone());
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), look.row_h), Sense::CLICK);
         resp.context_menu(|ui| self.file_menu(ui, repo, &key, actions));
-        if !ui.is_rect_visible(rect) {
-            return;
-        }
         let selected = self.is_selected(&key);
         let hovered = ui.rect_contains_pointer(rect);
         look.paint_row_bg(ui, rect, selected, focused, hovered);
@@ -1771,9 +1799,6 @@ impl ScmView {
         let surface = look.surface(selected, focused, hovered);
         let id = Id::unique(("eshvi-scm-file", section, &e.path));
         let clicked = self.paint_file(ui, look, rect, e, id, buttons, surface);
-        if selected && scroll_to {
-            resp.scroll_to_me(None);
-        }
         match clicked {
             Some(Btn::OpenFile) => actions.push(Action::Open(repo.top.join(&e.path))),
             Some(Btn::Discard) => {

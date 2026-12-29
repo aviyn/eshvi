@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 pub use added::{is_name, Added, Indent, Place, Source};
 use builtin::Builtin;
 use grammar::Grammar;
+pub use grammar::crashed;
 pub use install::State;
 use list::Listed;
 pub use live::Live;

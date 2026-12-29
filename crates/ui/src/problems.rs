@@ -1,4 +1,4 @@
-//! The Problems list's data: the diagnostics the language servers reported,
+//! The Problems list's data (and that of the list of places found, which is one like it): the diagnostics the language servers reported,
 //! which of them the view shows (scope, severities, the filter text), and
 //! the rows as tree nodes. No drawing: `tree_view` draws the nodes and the
 //! bottom panel's strip has the controls.
@@ -111,6 +111,10 @@ pub struct Model {
     pub root: Option<PathBuf>,
     /// The window's folders by name: a file in another is shown with its folder's.
     pub folders: Vec<(String, PathBuf)>,
+    /// It has what was found, not the problems there are: a build's, or places that nothing is
+    /// said to be wrong with (`plain`).
+    pub found: bool,
+    pub plain: bool,
 }
 
 impl Model {
@@ -120,9 +124,14 @@ impl Model {
 
     /// What was reported: replaces everything, kept in file and position order.
     pub fn set(&mut self, items: Vec<Item>) {
+        self.set_in_order(items);
+        self.items.sort_by(|a, b| (&a.file, a.lnum, a.col).cmp(&(&b.file, b.lnum, b.col)));
+    }
+
+    /// The same in the order they are in, which has those of a file together.
+    pub fn set_in_order(&mut self, items: Vec<Item>) {
         self.items = items;
         self.items.iter_mut().for_each(|i| i.message = one_line(&i.message));
-        self.items.sort_by(|a, b| (&a.file, a.lnum, a.col).cmp(&(&b.file, b.lnum, b.col)));
     }
 
     pub fn items(&self) -> &[Item] {
@@ -208,6 +217,13 @@ impl Model {
         }
         let total: usize = self.counts().iter().sum();
         let filtered = !self.filter.trim().is_empty() || self.shown.iter().any(|s| !s);
+        if self.found {
+            return Some(match (total, filtered) {
+                (1.., true) => "Nothing found matches the filter.",
+                _ if self.scope == Scope::File => "Nothing was found in this file.",
+                _ => "Nothing was found.",
+            });
+        }
         Some(if filtered && total > 0 {
             "No problems match the filter."
         } else if self.scope == Scope::File {
@@ -240,8 +256,8 @@ impl Model {
                             id,
                             label: item.message.clone(),
                             hint: item.detail(),
-                            icon: "●".into(),
-                            fg: Some(colors[item.severity.index()]),
+                            icon: if self.plain { String::new() } else { "●".into() },
+                            fg: (!self.plain).then(|| colors[item.severity.index()]),
                             tooltip: format!("{} {}", item.message, item.detail()),
                             ..Default::default()
                         }

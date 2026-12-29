@@ -196,7 +196,8 @@ impl<R: Read> Read for Counted<R> {
 }
 
 /// Reads the dump's JSON. serde_json refuses nesting past 128 levels, and slang nests a level per
-/// chained operator and per `else if`, so the limit is off and the stack grows as needed.
+/// chained operator and per `else if`, so that limit is off and the stack grows as needed, up to
+/// [`DEEPEST`].
 pub fn parse(dump: &[u8]) -> Result<Value> {
     Ok(parse_from(serde_json::de::SliceRead::new(dump))?)
 }
@@ -207,7 +208,32 @@ fn parse_from<'de>(read: impl serde_json::de::Read<'de>) -> serde_json::Result<V
     reader.disable_recursion_limit();
     let value = Value::deserialize(serde_stacker::Deserializer::new(&mut reader))?;
     reader.end()?;
+    if deeper_than(&value, DEEPEST) {
+        // (Dropping it would recurse too, and may be what overflows. It's one design, once.)
+        std::mem::forget(value);
+        return Err(serde::de::Error::custom(format!("the design nests more than {DEEPEST} levels deep, in an expression or a chain of else if")));
+    }
     Ok(value)
+}
+
+/// How many levels a dump may nest. Everything that walks one recurses, on a stack that has room for this
+/// many (tried with a debug build, whose frames are the largest); past its end the process would die.
+pub const DEEPEST: usize = 20_000;
+
+/// (Without recursion, as that is what it's about.)
+fn deeper_than(value: &Value, limit: usize) -> bool {
+    let mut left = vec![(value, 1)];
+    while let Some((value, depth)) = left.pop() {
+        if depth > limit {
+            return true;
+        }
+        match value {
+            Value::Array(items) => left.extend(items.iter().filter(|v| v.is_array() || v.is_object()).map(|v| (v, depth + 1))),
+            Value::Object(items) => left.extend(items.values().filter(|v| v.is_array() || v.is_object()).map(|v| (v, depth + 1))),
+            _ => {}
+        }
+    }
+    false
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ use ed_proto::{keys, Covered, Key, Lines, Pos, Step, Stopped};
 use mlua::{Function, Lua, Value};
 use serde_json::Value as Json;
 
-use crate::ed::{Desk, Ed};
+use crate::ed::{Desk, Ed, Later};
 use crate::sandbox::{wrong, Sandbox};
 use crate::{desc, evaluate, fields, strings, text, INIT};
 
@@ -20,6 +20,8 @@ pub struct Plugin {
     pub adds: Adds,
     sandbox: Sandbox,
     functions: Functions,
+    /// What to do when the programs end that it runs.
+    later: Later,
 }
 
 /// What a plugin adds.
@@ -56,6 +58,8 @@ pub enum Run<'a> {
     Object { index: usize, count: usize },
     Keymap { index: usize, count: Option<usize> },
     Save { index: usize },
+    /// A program, by its number. The status is `None` if a signal ended it.
+    Ended { number: u64, status: Option<i32>, out: &'a [u8], err: &'a [u8] },
 }
 
 impl Plugin {
@@ -70,7 +74,7 @@ impl Plugin {
         // (From now on they are refused.)
         let (adds, functions) = made.take().expect("it was there");
         loaded.map_err(|stopped| stopped.text)?;
-        Ok(Plugin { name: name.to_owned(), adds, sandbox, functions })
+        Ok(Plugin { name: name.to_owned(), adds, sandbox, functions, later: Later::default() })
     }
 
     /// `init.lua` again, for the functions that its keymaps run. (What else it says, and what is
@@ -80,12 +84,19 @@ impl Plugin {
         let sandbox = Sandbox::new(INIT).map_err(|e| format!("{INIT}: {e}"))?;
         let _ = sandbox.run(until, |lua| evaluate(lua, sandbox.load(code), is_program, &Rc::default(), config, &mut Vec::new(), Some(made.clone())));
         let (adds, functions) = made.take().expect("it was there");
-        Ok(Plugin { name: INIT.to_owned(), adds, sandbox, functions })
+        Ok(Plugin { name: INIT.to_owned(), adds, sandbox, functions, later: Later::default() })
+    }
+
+    /// A program that it waits for won't say anything.
+    pub fn forget(&self, number: u64) {
+        self.later.borrow_mut().remove(&number);
     }
 
     /// The range is that of a text object.
     pub fn run(&self, ed: &mut dyn Ed, what: Run, until: Instant) -> Result<Option<Range<Pos>>, Stopped> {
-        let desk = Desk::new(ed, until);
+        // (A file that is saved, or a text object, doesn't wait for a program.)
+        let later = (!matches!(what, Run::Save { .. } | Run::Object { .. })).then_some(&self.later);
+        let desk = Desk::new(ed, until, later);
         let all = &self.functions;
         self.sandbox.run(until, |lua| {
             desk.call(lua, |ed| match what {
@@ -109,6 +120,15 @@ impl Plugin {
                 }
                 Run::Keymap { index, count } => all.keymaps[index].call::<()>((ed, count)).map(|()| None),
                 Run::Save { index } => all.saves[index].call::<()>(ed).map(|()| None),
+                Run::Ended { number, status, out, err } => {
+                    let Some(function) = self.later.borrow_mut().remove(&number) else { return Ok(None) };
+                    let result = lua.create_table()?;
+                    result.set("ok", status == Some(0))?;
+                    result.set("code", status)?;
+                    result.set("out", lua.create_string(String::from_utf8_lossy(out).replace("\r\n", "\n"))?)?;
+                    result.set("err", lua.create_string(String::from_utf8_lossy(err).as_bytes())?)?;
+                    function.call::<()>((ed, result)).map(|()| None)
+                }
             })
         })
     }
@@ -230,7 +250,7 @@ impl Macro {
     /// Play it up to `times` times, and say how often that was: it is less if it ended with
     /// playing another macro, which has to come first.
     pub fn play(&self, ed: &mut dyn Ed, times: usize, until: Instant) -> Result<usize, Stopped> {
-        let desk = Desk::new(ed, until);
+        let desk = Desk::new(ed, until, None);
         self.sandbox.run(until, |lua| {
             desk.call(lua, |ed| {
                 for time in 1..=times {
@@ -252,7 +272,7 @@ pub fn run_code(code: &str, ed: &mut dyn Ed, until: Instant) -> Result<(), Stopp
         None => code.to_owned(),
     };
     let sandbox = Sandbox::new(":lua").map_err(|e| Stopped::wrong(e.to_string()))?;
-    let desk = Desk::new(ed, until);
+    let desk = Desk::new(ed, until, None);
     sandbox.run(until, |lua| {
         let function = sandbox.load(code.as_bytes())?;
         desk.call(lua, |ed| {

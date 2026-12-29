@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 ui.workspace = true
 anyhow.workspace = true
+guard.workspace = true
 log.workspace = true
 eframe.workspace = true
 egui.workspace = true
@@ -23,3 +24,6 @@ libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 muda = "0.21"
+
+[lints]
+workspace = true

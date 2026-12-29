@@ -3,11 +3,12 @@
 use std::ops::Range;
 
 use ed_core::Core;
-use ed_proto::{Area, CommandLine, Diagnostic, Frame, Pos, Severity, Span, StyledLine, ViewFrame, ViewId, BRACKET, SEARCH_CURRENT, SEARCH_MATCH, SELECTION, UNUSED};
+use ed_proto::{Area, CommandLine, Diagnostic, Frame, Pos, Severity, Span, StyledLine, ViewFrame, ViewId, BRACKET, SEARCH_CURRENT, SEARCH_MATCH, SELECTION, UNUSED, WORD};
 
 use crate::changes::Changes;
 use crate::colors::Colors;
 use crate::engine::servers::Help;
+use crate::todo;
 
 pub fn frame(core: &Core, colors: &Colors, changes: &Changes, help: &Help) -> Frame {
     Frame {
@@ -25,18 +26,26 @@ fn view_frame(core: &Core, colors: &Colors, changes: &Changes, help: &Help, view
     let file = core.file_of(view)?;
     // (Folds are between these.)
     let shown = core.shown(view);
-    let line = |n| StyledLine {
-        number: n as u32,
-        text: core.text_of_line(file, n).into(),
-        hints: core.hints_on(file, n).to_vec(),
-        spans: help.tokens.on(file, n, colors.on(file, n), colors.has(file)),
-        problem: None,
-        change: changes.on(file, n),
-        fold: core.folding(view, n),
+    let line = |n| {
+        let text = core.text_of_line(file, n);
+        let mut spans = help.tokens.on(file, n, colors.on(file, n), colors.has(file));
+        todo::mark(&text, &mut spans);
+        StyledLine {
+            number: n as u32,
+            text: text.into(),
+            hints: core.hints_on(file, n).to_vec(),
+            spans,
+            problem: None,
+            change: changes.on(file, n),
+            fold: core.folding(view, n),
+        }
     };
     let mut lines: Vec<StyledLine> = shown.iter().cloned().flatten().map(line).collect();
     let all = shown.first().map_or(0, |l| l.start) as u32..shown.last().map_or(0, |l| l.end) as u32;
     mark_problems(&mut lines, help.servers.diagnostics_on(file, all));
+    for word in core.cursor_words(view) {
+        mark(&mut lines, word, WORD);
+    }
     let leap = core.leaping(view);
     let found: Vec<_> = match &leap {
         Some(leap) => leap.places.iter().map(|(place, _)| place.clone()).collect(),
@@ -53,6 +62,9 @@ fn view_frame(core: &Core, colors: &Colors, changes: &Changes, help: &Help, view
             if let Some(line) = on(&mut lines, line as u32) {
                 line.spans.push(Span { start: bytes.start as u32, end: bytes.end as u32, name: SELECTION.into() });
             }
+        }
+        for part in core.shown_around() {
+            mark(&mut lines, part.clone(), SEARCH_CURRENT);
         }
         let next = core.preview_at().and_then(|at| core.matches(view, at.line as usize..at.line as usize + 1).into_iter().find(|m| m.start == at));
         if let Some(found) = core.asked().or(next) {

@@ -298,7 +298,8 @@ impl Window {
                 view: match panel.view {
                     View::Terminals => Below::Terminals,
                     View::Git => Below::Git,
-                    View::Problems => Below::Problems,
+                    // (What was found isn't kept.)
+                    View::Problems | View::Found => Below::Problems,
                 },
                 terminals: dirs,
                 current,

@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ed_proto::{Command, Diagnostic, Panel, Pos, Problem, Severity, Side, ViewId};
+use ed_proto::{Command, Diagnostic, Do, Found, Jump, Pane, Panel, Pos, Problem, Severity, Side, ViewId};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Sense};
 use ui::bottom_panel::{self, clamp_height, BottomPanel, Hit, PanelLook, View};
 use ui::decorations::DecoColors;
@@ -42,18 +42,22 @@ impl Bottom {
 
 /// A server's problem as the list has it.
 fn item(file: &Path, d: &Diagnostic) -> problems::Item {
+    problems::Item { source: d.source.clone(), code: d.code.clone(), ..place(file, d.start, d.severity, &d.message) }
+}
+
+fn place(file: &Path, at: Pos, severity: Severity, text: &str) -> problems::Item {
     problems::Item {
         file: file.to_owned(),
-        lnum: d.start.line as usize + 1,
-        col: d.start.byte as usize + 1,
-        severity: match d.severity {
+        lnum: at.line as usize + 1,
+        col: at.byte as usize + 1,
+        severity: match severity {
             Severity::Error => problems::Severity::Error,
             Severity::Warning => problems::Severity::Warn,
             Severity::Info | Severity::Hint => problems::Severity::Info,
         },
-        message: d.message.clone(),
-        source: d.source.clone(),
-        code: d.code.clone(),
+        message: text.to_owned(),
+        source: String::new(),
+        code: String::new(),
     }
 }
 
@@ -85,7 +89,8 @@ fn entered(placed: &[Placed], active: Option<ViewId>, dir: Dir) -> Option<ViewId
 pub(super) fn spawn(config: &config::Terminal, ctx: &egui::Context, argv: Vec<String>, cwd: PathBuf, env: Vec<(String, String)>, size: term::Size, before: Option<String>) -> std::io::Result<term::Terminal> {
     let mut options = term::SpawnOptions::new(argv, size);
     options.cwd = Some(cwd);
-    options.env = env;
+    // (Its own name, which `[terminal] env` can still change.)
+    options.env = [("TERM_PROGRAM".to_owned(), "eshvi".to_owned())].into_iter().chain(env).collect();
     options.before = before;
     options.scrollback = config.scrollback;
     options.keys = term::keys::KeyOptions { option_as_meta: config.option_as_meta };
@@ -110,7 +115,7 @@ impl Window {
         let panel = &self.bottom.panel;
         let there = match self.focus {
             Focus::Terminal(id) => panel.shown && panel.shown_terminals().contains(&id) && panel.views.contains_key(&id),
-            Focus::Problems => panel.shown && panel.view == View::Problems,
+            Focus::Problems => panel.shown && matches!(panel.view, View::Problems | View::Found),
             Focus::Agent(id) => self.agents.panel.shown && self.agents.panel.tabs.current == Some(id),
             _ => true,
         };
@@ -134,6 +139,8 @@ impl Window {
             Panel::Explorer => return self.toggle_side(side_bar::SideView::Explorer),
             Panel::Preview { beside } => return self.toggle_page(beside),
             Panel::Outline(what) => return self.outline_command(what),
+            Panel::CancelGit => return self.cancel_git(),
+            Panel::Log => return self.open_log(),
             Panel::SourceControl => return self.toggle_side(side_bar::SideView::Git),
             Panel::NewTerminal => return self.new_terminal(ctx, false),
             Panel::Agent => return self.toggle_agents(ctx),
@@ -141,6 +148,7 @@ impl Window {
             Panel::MaximizeAgent => return self.maximize_agents(ctx),
             Panel::SendToAgent(lines) => return self.send_active(lines),
             Panel::ProposedEdit => return self.show_proposals(ctx),
+            Panel::Found(what) if what != Pane::Toggle => return self.found_command(ctx, what),
             // (Behind the agent it isn't seen: it is wanted, not hidden.)
             _ if self.agent_maximized() => {
                 self.reveal_text();
@@ -151,6 +159,7 @@ impl Window {
             Panel::Bottom if self.bottom.panel.shown => return self.hide_panel(),
             Panel::Bottom | Panel::Terminal => View::Terminals,
             Panel::Problems => View::Problems,
+            Panel::Found(_) => View::Found,
             Panel::GitOutput => View::Git,
         };
         let shows = self.bottom.panel.shown && self.bottom.panel.view == view;
@@ -172,10 +181,26 @@ impl Window {
             View::Terminals => drop(self.bottom.panel.show_terminals()),
             View::Git => drop(self.bottom.panel.git_output(ctx, self.config.terminal.scrollback, true)),
             View::Problems => {}
+            // (Also with nothing in it yet it has its button.)
+            View::Found => drop(self.bottom.panel.found_title.get_or_insert_default()),
         }
         self.bottom.panel.shown = true;
         self.bottom.panel.view = view;
         self.set_focus(self.bottom.panel.focus());
+    }
+
+    fn found_command(&mut self, ctx: &egui::Context, what: Pane) {
+        let panel = &mut self.bottom.panel;
+        let shows = panel.shown && panel.view == View::Found;
+        match what {
+            Pane::Hide if shows => self.hide_panel(),
+            // (A build has ended, say, and something is typed in a terminal: the list has its
+            // button there.)
+            Pane::Show if !self.focus.in_panel() => (panel.shown, panel.view) = (true, View::Found),
+            Pane::Focus if shows && self.focus == Focus::Problems => self.set_focus(Focus::Editor),
+            Pane::Focus => self.show_in_panel(ctx, View::Found),
+            _ => {}
+        }
     }
 
     pub(super) fn hide_panel(&mut self) {
@@ -286,17 +311,17 @@ impl Window {
 
     /// A menu's item while the panel has the keyboard. Whether it was for the panel.
     pub(super) fn act_in_panel(&mut self, act: Act) -> bool {
-        if let Some(view) = self.focused_terminal_mut().filter(|_| matches!(act, Act::Find | Act::FindNext | Act::FindPrevious)) {
+        if let Some(view) = self.focused_terminal_mut().filter(|_| matches!(act, Act::Do(Do::Find | Do::FindNext | Do::FindPrevious))) {
             match act {
-                Act::Find => view.open_find(),
-                _ => drop(view.terminal().search_step(act == Act::FindNext)),
+                Act::Do(Do::Find) => view.open_find(),
+                _ => drop(view.terminal().search_step(act == Act::Do(Do::FindNext))),
             }
             return true;
         }
         let panel = &mut self.bottom.panel;
         match (self.focus, act) {
-            (Focus::Problems, Act::Find) => panel.focus_filter = true,
-            (Focus::Problems, Act::FindNext | Act::FindPrevious) => {}
+            (Focus::Problems, Act::Do(Do::Find)) => panel.focus_filter = true,
+            (Focus::Problems, Act::Do(Do::FindNext | Do::FindPrevious)) => {}
             // (The Git output has no tab, as Problems hasn't.)
             (Focus::Terminal(id), Act::Close) if panel.tabs.get(id).is_some() => self.close_terminal(id),
             (Focus::Terminal(_) | Focus::Problems, Act::Close) => self.hide_panel(),
@@ -313,7 +338,7 @@ impl Window {
             self.bottom.panel.focus_filter = true;
             return;
         }
-        for action in self.bottom.panel.tree.key(key, modifiers) {
+        for action in self.bottom.panel.list().tree.key(key, modifiers) {
             self.problems_action(action);
         }
     }
@@ -345,7 +370,7 @@ impl Window {
         let config = &self.config.terminal;
         let size = term::Size { cols: 80, rows: 24, cell_w: 8, cell_h: 16 };
         let before = (!text.is_empty()).then(|| format!("{text}{}", bottom_panel::RESTORED));
-        match spawn(config, ctx, term::shell_argv(config.shell.as_deref(), &config.shell_args), dir, Vec::new(), size, before) {
+        match spawn(config, ctx, term::shell_argv(config.shell.as_deref(), &config.shell_args), dir, vec![self.seat.env()], size, before) {
             Ok(started) => Some(self.bottom.panel.add_terminal(started, beside, text)),
             Err(e) => {
                 self.complain(&format!("A terminal can't be started: {e}"));
@@ -410,11 +435,26 @@ impl Window {
     pub(super) fn set_problems(&mut self, files: &[(PathBuf, Vec<Problem>)]) {
         self.claude.problems = files.to_vec();
         let items = files.iter().flat_map(|(file, of)| of.iter().map(|d| item(file, &d.is)));
-        self.bottom.panel.problems.set(items.collect());
+        self.bottom.panel.problems.model.set(items.collect());
         self.bottom.panel.mark_dirty();
     }
 
-    /// The list is only made while it is of use. It knows the file and the folders.
+    /// The places that `]q` goes through, and which of them it is at.
+    pub(super) fn set_found(&mut self, found: Found) {
+        let deco = DecoColors::from_editor(&self.editor);
+        let panel = &mut self.bottom.panel;
+        let (model, places) = (&mut panel.found.model, &found.places);
+        // (Of what a search found nothing is said to be wrong.)
+        model.plain = places.iter().all(|p| p.severity.is_none());
+        model.set_in_order(places.iter().map(|p| place(&p.path, p.pos, p.severity.unwrap_or(Severity::Info), &p.text)).collect());
+        panel.found_title = Some(found.title);
+        panel.mark_dirty();
+        if let Some(at) = found.at {
+            panel.found.select(at, bottom_panel::numbers([deco.error, deco.warning, deco.info]));
+        }
+    }
+
+    /// The problems are only listed while that is of use. The lists know the file and the folders.
     fn follow_problems(&mut self) {
         let shows = self.bottom.panel.shown && self.bottom.panel.view == View::Problems;
         // (An agent can ask for them at any time.)
@@ -423,11 +463,11 @@ impl Window {
             self.bottom.listing = listing;
             self.send(Command::ListProblems(listing));
         }
-        if !shows {
+        if !self.bottom.panel.shown || !matches!(self.bottom.panel.view, View::Problems | View::Found) {
             return;
         }
         let (current, root, folders) = (self.active_path(), self.explorer.active().map(Path::to_path_buf), self.explorer.folders());
-        let model = &mut self.bottom.panel.problems;
+        let model = &mut self.bottom.panel.list().model;
         if (&model.current, &model.root, &model.folders) != (&current, &root, &folders) {
             (model.current, model.root, model.folders) = (current, root, folders);
             self.bottom.panel.mark_dirty();
@@ -438,8 +478,13 @@ impl Window {
         use tree_view::Action;
         match action {
             Action::Accept { id, .. } => {
-                let panel = &self.bottom.panel;
-                let Some(item) = panel.rows_index().get(&id).and_then(|i| panel.problems.items().get(*i)) else { return };
+                let found = self.bottom.panel.view == View::Found;
+                let Some((number, item)) = self.bottom.panel.list().item(&id) else { return };
+                if found {
+                    // (`]q` goes on from there.)
+                    self.go_to_text();
+                    return self.send(Command::GoToFound(Jump::To(Some(number))));
+                }
                 let (file, at) = (item.file.clone(), Pos::new(item.lnum as u32 - 1, item.col as u32 - 1));
                 self.open_file(file, Some(at));
             }
@@ -490,6 +535,10 @@ impl Window {
                 let view = if panel.view == View::Problems { View::Terminals } else { View::Problems };
                 self.show_in_panel(ctx, view);
             }
+            Some(Hit::Found) => {
+                let view = if panel.view == View::Found { View::Terminals } else { View::Found };
+                self.show_in_panel(ctx, view);
+            }
             Some(Hit::Git) => {
                 let view = if panel.view == View::Git { View::Terminals } else { View::Git };
                 self.show_in_panel(ctx, view);
@@ -498,11 +547,12 @@ impl Window {
             Some(Hit::Split) => self.split_terminal(ctx),
             Some(Hit::Close) => self.hide_panel(),
             Some(Hit::Scope) => {
-                panel.problems.scope = if panel.problems.scope == Scope::File { Scope::Workspace } else { Scope::File };
+                let scope = &mut panel.list().model.scope;
+                *scope = if *scope == Scope::File { Scope::Workspace } else { Scope::File };
                 panel.mark_dirty();
             }
             Some(Hit::Severity(severity)) => {
-                panel.problems.toggle(severity);
+                panel.list().model.toggle(severity);
                 panel.mark_dirty();
             }
             None => {

@@ -52,3 +52,6 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 # Screenshot tests of the chrome (`UPDATE_SNAPSHOTS=1
 # cargo test` writes new ones to tests/snapshots).
 egui_kittest.workspace = true
+
+[lints]
+workspace = true

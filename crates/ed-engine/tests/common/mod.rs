@@ -156,9 +156,9 @@ impl App {
 
     /// The messages since the last time.
     pub fn said(&mut self) -> String {
-        let (messages, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.news).into_iter().partition(|e| matches!(e, Event::Message { .. }));
+        let (messages, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.news).into_iter().partition(|e| matches!(e, Event::Message { .. } | Event::Place(_)));
         self.news = rest;
-        let texts = messages.into_iter().filter_map(|e| if let Event::Message { text, .. } = e { Some(text) } else { None });
+        let texts = messages.into_iter().filter_map(|e| if let Event::Message { text, .. } | Event::Place(text) = e { Some(text) } else { None });
         texts.collect::<Vec<_>>().join("\n")
     }
 }

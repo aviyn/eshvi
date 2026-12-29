@@ -1,0 +1,108 @@
+# Nordfox, after the theme of that name in nightfox.nvim (EdenEast), with a somewhat darker
+# background and quieter types, numbers and operators.
+#
+# What a theme file has is told in night.toml.
+
+[ui]
+background = "#2b303b"
+foreground = "#cdcecf"
+accent = "#81a1c1"
+cursor = { fg = "#2b303b", bg = "#cdcecf" }
+selection = "#3e4a5b"
+"search.match" = { fg = "#cdcecf", bg = "#4f6074" }
+"search.current" = { fg = "#2b303b", bg = "#a3be8c" }
+gutter = "#313743"
+"line_number" = "#7e8188"
+"line_number.current" = { fg = "#ebcb8b", bold = true }
+cursor_line = "#444c5e"
+word = { underline = true }
+"bracket.match" = { fg = "#ebcb8b", bold = true }
+fold = { fg = "#7e8188", bg = "#39404f" }
+inlay_hint = { fg = "#60728a", bg = "#39404f" }
+guide = "#5a657d"
+popup = { fg = "#cdcecf", bg = "#3e4a5b" }
+"popup.selection" = "#4f6074"
+error = "#bf616a"
+warning = "#ebcb8b"
+info = "#81a1c1"
+hint = "#a3be8c"
+"change.added" = "#a3be8c"
+"change.modified" = "#ebcb8b"
+"change.removed" = "#bf616a"
+"diagnostic.error" = "#bf616a"
+"diagnostic.warning" = "#ebcb8b"
+"diagnostic.info" = "#81a1c1"
+"diagnostic.hint" = "#a3be8c"
+"diagnostic.unused" = { fg = "#60728a", italic = true }
+
+[syntax]
+attribute = "#d89079"
+boolean = "#a6a69c"
+comment = { fg = "#60728a", italic = true }
+"comment.error" = { fg = "#2b303b", bg = "#bf616a" }
+"comment.note" = { fg = "#2b303b", bg = "#81a1c1" }
+"comment.todo" = { fg = "#2b303b", bg = "#a3be8c" }
+"comment.warning" = { fg = "#2b303b", bg = "#ebcb8b" }
+constant = "#d89079"
+"constant.builtin" = "#a6a69c"
+"constant.macro" = "#d092ce"
+constructor = "#c4b28a"
+"constructor.lua" = "#abb1bb"
+function = "#8cafd2"
+"function.builtin" = "#bf616a"
+"function.macro" = "#bf616a"
+keyword = "#b48ead"
+"keyword.conditional" = "#c895bf"
+"keyword.import" = "#d092ce"
+"keyword.operator" = "#b6927b"
+"keyword.repeat" = "#c895bf"
+"keyword.return" = "#bf616a"
+"keyword.storage" = "#c4b28a"
+label = "#c895bf"
+"markup.heading" = { fg = "#8cafd2", bold = true }
+"markup.italic" = { italic = true }
+"markup.link" = { fg = "#b48ead", bold = true }
+"markup.link.label" = "#8cafd2"
+"markup.link.url" = { fg = "#d89079", italic = true, underline = true }
+"markup.list" = "#93ccdc"
+"markup.quote" = "#abb1bb"
+"markup.raw" = { fg = "#88c0d0", italic = true }
+"markup.strong" = { fg = "#a54e56", bold = true }
+module = "#93ccdc"
+"module.builtin" = "#8cafd2"
+number = "#a6a69c"
+operator = "#b6927b"
+property = "#81a1c1"
+punctuation = "#abb1bb"
+"punctuation.special" = "#93ccdc"
+string = "#a3be8c"
+"string.escape" = { fg = "#f0d399", bold = true }
+"string.regexp" = "#f0d399"
+"string.special" = "#8cafd2"
+"string.special.url" = { fg = "#d89079", italic = true, underline = true }
+tag = "#b48ead"
+"tag.attribute" = { fg = "#8cafd2", italic = true }
+"tag.delimiter" = "#93ccdc"
+type = "#c4b28a"
+"type.builtin" = "#93ccdc"
+variable = "#e5e9f0"
+"variable.builtin" = "#bf616a"
+"variable.parameter" = "#93ccdc"
+
+[terminal]
+black = "#3b4252"
+red = "#bf616a"
+green = "#a3be8c"
+yellow = "#ebcb8b"
+blue = "#81a1c1"
+magenta = "#b48ead"
+cyan = "#88c0d0"
+white = "#e5e9f0"
+bright_black = "#465780"
+bright_red = "#d06f79"
+bright_green = "#b1d196"
+bright_yellow = "#f0d399"
+bright_blue = "#8cafd2"
+bright_magenta = "#c895bf"
+bright_cyan = "#93ccdc"
+bright_white = "#e7ecf4"

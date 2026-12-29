@@ -24,3 +24,6 @@ libc = "0.2"
 
 [dev-dependencies]
 tokio-tungstenite = "0.30.0"
+
+[lints]
+workspace = true

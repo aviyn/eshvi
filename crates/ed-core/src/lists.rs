@@ -32,7 +32,7 @@ pub struct Undoable {
 impl Core {
     /// Eshvi's own commands.
     pub fn commands(&self) -> Vec<About> {
-        let about = |(name, _, takes, what): &(&str, _, _, &str)| About { name: (*name).to_owned(), takes: *takes, lines: OF_LINES.contains(name), what: (*what).to_owned() };
+        let about = |(name, _, takes, what, _): &(&str, _, _, &str, _)| About { name: (*name).to_owned(), takes: *takes, lines: OF_LINES.contains(name), what: (*what).to_owned() };
         NAMES.iter().map(about).collect()
     }
 
@@ -56,7 +56,7 @@ impl Core {
 
     /// The registers with something in them, by name.
     pub fn registers(&mut self) -> Vec<(char, String)> {
-        let names = ['"', '0', '+'].into_iter().chain('a'..='z');
+        let names = ['"', '0', '+', '-'].into_iter().chain('1'..='9').chain('a'..='z');
         let text = |c: char| self.registers.get(Name::new(c)?).map(|r| (c, r.text().to_owned()));
         names.filter_map(text).filter(|(_, text)| !text.is_empty()).collect()
     }

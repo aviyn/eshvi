@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use ed_proto::Change;
+use ed_proto::{Change, WORD};
 use ed_syntax::Languages;
 use egui::Color32;
 use grid::{DefaultColors, Editor, HlAttr, HlId, Underline};
@@ -15,7 +15,8 @@ use ui::code::{CodeColors, Span};
 use ui::renderer::rgb;
 
 /// The themes that come with Eshvi, the first one first.
-const OWN: [(&str, &str); 2] = [("night", include_str!("../themes/night.toml")), ("day", include_str!("../themes/day.toml"))];
+const OWN: [(&str, &str); 3] =
+    [("night", include_str!("../themes/night.toml")), ("day", include_str!("../themes/day.toml")), ("nordfox", include_str!("../themes/nordfox.toml"))];
 
 /// The theme there is without a `config.toml`.
 pub const DEFAULT: &str = OWN[0].0;
@@ -229,6 +230,11 @@ impl Theme {
     /// The bracket at the cursor and the one that goes with it.
     pub fn bracket(&self) -> Style {
         find(&self.ui, "bracket.match").unwrap_or(Style { bg: self.ui("search.match").bg, bold: true, ..Style::default() })
+    }
+
+    /// The word at the cursor, wherever it shows.
+    pub fn word(&self) -> Style {
+        find(&self.ui, WORD).unwrap_or(Style { underline: true, ..Style::default() })
     }
 
     /// The letter to type to jump to a place.

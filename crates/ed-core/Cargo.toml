@@ -13,3 +13,6 @@ ropey.workspace = true
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
 vimlet.workspace = true
+
+[lints]
+workspace = true

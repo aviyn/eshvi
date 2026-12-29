@@ -557,6 +557,19 @@ impl DiffView {
             self.goto_change(false);
         }
 
+        if self.mode == Mode::Replace {
+            right.set(right.get() - style::GAP);
+            let g = p.layout_no_wrap("Replace all".into(), style::scaled(&look.ui, style::SMALL), Color32::WHITE);
+            let r = Rect::from_min_max(Pos2::new(right.get() - g.size().x - style::TAB_PAD * 1.5, bar.center().y - button * 0.4), Pos2::new(right.get(), bar.center().y + button * 0.4));
+            let resp = ui.interact(r, Id::unique("eshvi-diff-replace"), Sense::click()).on_hover_text("Replace all that is shown here, without saving the files (a)");
+            p.rect_filled(r, style::RADIUS, style::primary_fill(c.accent, resp.hovered()));
+            p.galley(r.center() - g.size() / 2.0, g, Color32::WHITE);
+            right.set(r.min.x);
+            if resp.clicked() {
+                actions.push(Action::ReplaceAll);
+            }
+        }
+
         // On the left: what is compared, the files, how much changed; what
         // doesn't fit before the buttons is left out.
         let limit = right.get() - style::GAP;
@@ -614,7 +627,6 @@ impl DiffView {
 
     // Headers.
 
-    #[allow(clippy::too_many_arguments)]
     fn paint_header(&self, p: &Painter, look: &Look, i: usize, r: Rect, focused: bool, hovered: bool, hits: &mut Hits) {
         let c = &look.chrome;
         let s = &self.sections[i];
@@ -679,7 +691,6 @@ impl DiffView {
 
     /// The buttons of a change (`row`) or of a file's header (none), right
     /// aligned in `r`: the width they take. Their presses are taken by `show`.
-    #[allow(clippy::too_many_arguments)]
     fn paint_buttons(&self, p: &Painter, look: &Look, i: usize, row: Option<usize>, r: Rect, surface: Color32, hits: &mut Hits) -> f32 {
         let c = &look.chrome;
         let what_for: &[Do] = if row.is_some() { self.mode.change_actions() } else { self.mode.file_actions() };
@@ -692,7 +703,7 @@ impl DiffView {
             if row.is_some() || self.caret(i).is_none() {
                 return 0.0;
             }
-            let say = if self.mode == Mode::Proposal { "Esc when done" } else { "Esc saves the file" };
+            let say = if self.mode.is_planned() { "Esc when done" } else { "Esc saves the file" };
             let g = p.layout_no_wrap(say.to_owned(), small, c.text(false));
             p.galley(Pos2::new(r.max.x - style::TAB_PAD - g.size().x, r.center().y - g.size().y / 2.0), g.clone(), c.fg);
             return g.size().x + style::TAB_PAD;
@@ -734,7 +745,6 @@ impl DiffView {
 
     // Rows.
 
-    #[allow(clippy::too_many_arguments)]
     fn paint_rows(&self, p: &Painter, look: &Look, i: usize, top: f32, body: Rect, pointer_row: Option<usize>, hits: &mut Hits, longest: &mut usize) {
         let s = &self.sections[i];
         if s.folded {
@@ -766,6 +776,7 @@ impl DiffView {
         };
         let diff = match &loaded.body {
             model::Body::Binary => return message("Binary file not shown", None, hits),
+            model::Body::Failed => return message("This diff can't be shown", None, hits),
             model::Body::TooLarge { lines } => {
                 return message(&format!("Too large to show here ({lines} lines)"), Some(look.too_large), hits);
             }
@@ -862,7 +873,6 @@ impl DiffView {
     }
 
     /// The cursor of who types, if it is in line `line` of the new side.
-    #[allow(clippy::too_many_arguments)]
     fn paint_caret(&self, p: &Painter, look: &Look, code: Rect, text: &str, i: usize, line: Option<usize>) {
         let Some((_, col)) = self.caret(i).filter(|(at, _)| Some(*at) == line) else { return };
         let x = code.min.x - self.scroll_x + column_of(text, col) as f32 * look.char_w;
@@ -893,7 +903,6 @@ impl DiffView {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn paint_fold(&self, p: &Painter, look: &Look, r: Rect, hidden: usize, cursor: bool, section: usize, op: usize, hits: &mut Hits) {
         let c = &look.chrome;
         p.rect_filled(r, 0.0, look.colors.fold);
@@ -916,7 +925,6 @@ impl DiffView {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn paint_code(
         &self,
         p: &Painter,

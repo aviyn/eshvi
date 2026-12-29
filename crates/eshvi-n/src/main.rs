@@ -166,7 +166,7 @@ fn join_message(first: &open_windows::Request, from_finder: bool) -> join::Messa
         let text = |v: std::ffi::OsString| v.into_string().ok();
         std::env::vars_os().filter_map(|(n, v)| Some((text(n)?, text(v)?))).collect()
     });
-    join::Message { request, only_show: from_finder && !named }
+    join::Message { request, only_show: from_finder && !named, window: None }
 }
 
 /// What every window's egui needs before its first frame.

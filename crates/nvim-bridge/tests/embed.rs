@@ -3400,7 +3400,7 @@ fn grep_sources_open_the_picker_with_a_preview() {
     wait_for(&bridge, &mut ed, "vim.fn.bufname('%') ~= ''", "true");
     let current = "vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ':t')";
 
-    bridge.send(UiCommand::Command(format!("lua Eshvi.picker.grep({{ query = 'abc' }})")));
+    bridge.send(UiCommand::Command("lua Eshvi.picker.grep({ query = 'abc' })".to_string()));
     let open = next_picker(&bridge, &mut ed);
     assert_eq!((open.source.as_str(), open.preview, open.query.as_str(), open.literal, open.title.as_str()), ("grep", true, "abc", false, "Grep"));
     assert_eq!(open.cwd, dir.to_str().unwrap());
@@ -5532,7 +5532,7 @@ fn checkhealth_eshvi_names_the_plugins_that_open_menus_and_what_overrides_eshvi(
     assert!(!l.contains("WARNING") && l.contains("its own window"), "{l}");
     // Overrides, named.
     assert!(line_with(&text, "vim.ui.input:").contains("dressing") && line_with(&text, "vim.ui.input:").contains("WARNING"), "{text}");
-    assert!(line_with(&text, "vim.notify:").contains("WARNING") && line_with(&text, "vim.notify:").contains("fake_dressing.lua") == false, "{text}");
+    assert!(line_with(&text, "vim.notify:").contains("WARNING") && !line_with(&text, "vim.notify:").contains("fake_dressing.lua"), "{text}");
     assert!(line_with(&text, "vim.ui.select:").contains("OK") && line_with(&text, "vim.ui.select:").contains("native picker"), "{text}");
     // Native features, and what is in their way.
     assert!(line_with(&text, "Completion: blink.cmp").contains("WARNING"), "{text}");
@@ -6251,14 +6251,12 @@ fn slang_session_with(name: &str, native: bool) -> (Bridge, Editor, std::path::P
     let file = dir.join("top.sv");
     let text: String = (0..40).map(|i| format!("// line {i}\n")).collect();
     std::fs::write(&file, text).unwrap();
-    let args = vec![
-        "--cmd".to_string(),
+    let args = ["--cmd".to_string(),
         format!("cd {}", dir.display()),
         "--cmd".to_string(),
         "lua vim.g.clipboard = { name = 't', copy = { ['+'] = function(l) _G.clip = table.concat(l, '\\n') end }, paste = { ['+'] = function() return { vim.split(_G.clip or '', '\\n'), 'v' } end } }"
             .to_string(),
-        file.to_str().unwrap().to_string(),
-    ];
+        file.to_str().unwrap().to_string()];
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let (bridge, mut ed) = picker_session_with(native, true, &args);
     wait_for(&bridge, &mut ed, "vim.fn.bufname('%') ~= ''", "true");
@@ -7173,7 +7171,7 @@ fn a_row_that_is_its_own_ancestor_is_a_loop_and_a_constant_has_its_group_and_doe
     let (k, z, again) = (at(&set.nodes, "top.y>pkg::e.K"), at(&set.nodes, "top.y>top.z"), at(&set.nodes, "top.y>top.z>top.y"));
     assert_eq!((k.group.as_str(), k.expandable, k.label.as_str()), ("constant", false, "K"));
     assert_ne!(k.hl, z.hl, "a constant has a colour of its own");
-    assert_eq!(z.open, true, "z is followed: its constant sibling is not counted as a step");
+    assert!(z.open, "z is followed: its constant sibling is not counted as a step");
     assert_eq!(z.group, "");
     assert_eq!((again.hint.as_str(), again.expandable, again.open), ("loop \u{b7} top", false, false), "the chain stops, marked");
     // The constant was not asked about (it would be an error).
@@ -7450,7 +7448,7 @@ fn switching_asks_the_other_direction_from_the_same_root_and_refresh_keeps_what_
     bridge.send(refresh(&["top.a", "top.a>top.b", "top.a>top.b>top.c"]));
     let set = tree_set_of(&bridge, &mut ed, "slang_trace", |s| !s.nodes.is_empty());
     assert_eq!(ids(&set.nodes), ["top.a", "top.a>top.b", "top.a>top.b>top.c", "top.a>top.b>top.c>top.x", "top.a>top.b>top.c>top.y"]);
-    assert_eq!(at(&set.nodes, "top.a>top.b>top.c").open, true);
+    assert!(at(&set.nodes, "top.a>top.b>top.c").open);
     // An error: the server's words, and the tree is left as it was.
     bridge.send(UiCommand::Command("lua _G.notes = {}; SLANG.fail = 'no design'".into()));
     bridge.send(refresh(&[]));

@@ -208,7 +208,6 @@ pub fn paint_problem_counts(
 
 /// Work in progress: a small bar (filled to the percentage, or a moving segment when there is
 /// none), and what it is. The text is cut to end before `max_x`, but for its first few letters.
-#[allow(clippy::too_many_arguments)]
 pub fn paint_work(p: &Painter, left_center: Pos2, max_x: f32, fg: Color32, chrome: &Chrome, font: FontId, percent: Option<u32>, text: &str) {
     let (w, h) = (font.size * 3.5, 4.0);
     let track = Rect::from_min_size(Pos2::new(left_center.x, left_center.y - h / 2.0), Vec2::new(w, h));

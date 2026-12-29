@@ -17,6 +17,7 @@ use egui::{Align, Align2, Color32, FontId, Key, Layout, Modifiers, Pos2, Rect, R
 use lists::{TreeNode, TreeSet};
 
 use crate::explorer_view::{paint_chevron, paint_row_bg, row_surface, truncated, ExplorerColors, INDENT_PER_PT};
+use crate::side_bar::{in_sight, skip_rows};
 use crate::style;
 
 /// Space before the first and after the last thing in a row, as the explorer's.
@@ -843,15 +844,19 @@ impl TreeView {
             let badge_h = (small.size * 1.3).round();
             let shown = ScrollArea::vertical().id_salt("eshvi-tree").max_height(max_height).auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::ZERO;
-                for row in &rows {
+                let top = ui.cursor().min;
+                let is_selected = |r: &Row| r.node.is_some_and(|n| self.selected.as_deref() == Some(n.id.as_str()));
+                if let Some(i) = reveal.then(|| rows.iter().position(is_selected)).flatten() {
+                    let at = top + Vec2::new(0.0, i as f32 * look.row_h);
+                    ui.scroll_to_rect(Rect::from_min_size(at, Vec2::new(ui.available_width(), look.row_h)), None);
+                }
+                // Only the rows in sight.
+                let mut next = 0;
+                for i in in_sight(ui.clip_rect(), top.y, look.row_h, rows.len(), None) {
+                    skip_rows(ui, i - next, look.row_h);
+                    next = i + 1;
+                    let row = &rows[i];
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), look.row_h), Sense::CLICK);
-                    // (Before the rows out of sight are skipped: that is where it scrolls from.)
-                    if reveal && row.node.is_some_and(|n| self.selected.as_deref() == Some(n.id.as_str())) {
-                        resp.scroll_to_me(None);
-                    }
-                    if !ui.is_rect_visible(rect) {
-                        continue;
-                    }
                     let x = rect.min.x + MARGIN + row.depth as f32 * indent;
                     let cy = rect.center().y;
                     let Some(node) = row.node else {
@@ -923,6 +928,7 @@ impl TreeView {
                         events.push(Event::Menu { id: node.id.clone(), pos: resp.interact_pointer_pos().unwrap_or(rect.center()) });
                     }
                 }
+                skip_rows(ui, rows.len() - next, look.row_h);
             });
             viewport = shown.inner_rect.height();
             #[cfg(test)]

@@ -712,6 +712,43 @@ fn what_goes_around_a_text() {
 }
 
 #[test]
+fn going_to_what_is_around_a_text() {
+    let (mut core, _) = with("<b>(one two)</b>");
+    let mut to = |keys: &str| {
+        core.keys(keys);
+        at(&core).1
+    };
+    assert_eq!((to("ft"), to("gsf)"), to("gsf)"), to("gsf)")), (8, 11, 3, 11));
+    assert_eq!((to("hgsF)"), to("gsF)"), to("0ft2gsf)")), (3, 11, 3));
+    // Both ends of a longer one.
+    assert_eq!((to("ftgsft"), to("gsft"), to("gsft"), to("gsft")), (12, 15, 0, 2));
+    assert_eq!(to("ftgsf]"), 8, "there is none");
+    // It is marked until the next key.
+    core.keys("gsh)");
+    let marked = |core: &Core| core.shown_around().iter().map(|r| r.start.byte..r.end.byte).collect::<Vec<_>>();
+    assert_eq!(marked(&core), [3..4, 11..12]);
+    core.keys("l");
+    assert_eq!(marked(&core), []);
+    assert_eq!(core.text(core.file_of(core.active()).unwrap()), "<b>(one two)</b>");
+}
+
+#[test]
+fn the_word_at_the_cursor() {
+    let (mut core, _) = with("one two\none_two one\n+ one\n\n\none\n");
+    let view = core.active();
+    core.resize(view, 3, 80);
+    let mut marked = |keys: &str| {
+        core.keys(keys);
+        core.cursor_words(view).iter().map(|r| (r.start.line, r.start.byte, r.end.byte)).collect::<Vec<_>>()
+    };
+    assert_eq!(marked("l"), [(0, 0, 3), (1, 8, 11), (2, 2, 5)]);
+    // Only one is none, and so are blanks and signs.
+    assert_eq!((marked("w"), marked("h"), marked("jj0")), (vec![], vec![], vec![]));
+    assert_eq!((marked("wv"), marked("<Esc>i")), (vec![], vec![]));
+    assert_eq!(marked("<Esc>:set nocursorword<CR>"), []);
+}
+
+#[test]
 fn jumping_by_letters() {
     let text = "foo bar\nfob baz\nfoo end\nx";
     let (mut core, file) = with(text);
@@ -1308,4 +1345,98 @@ fn a_server_changes_the_place_where_typing_began() {
         core.keys("<C-w>x<C-u><Esc>");
         assert_eq!(core.mode(), Mode::Normal, "{keys}");
     }
+}
+
+// Keys that plain Vim does in another way, or not without more.
+
+#[test]
+fn lines_are_indented_by_what_is_around_them() {
+    let mut core = Core::new();
+    let file = core.open("/a.sv", "module m;\nalways_comb begin\na = 1;\nif (b)\nc = 2;\nend\nendmodule\n", None, None);
+    core.configure("sw=2").unwrap();
+    core.configure("et").unwrap();
+    core.keys("jj==");
+    assert_eq!((core.text_of_line(file, 2), at(&core)), ("  a = 1;".into(), (2, 2)));
+    core.keys("ugg=G");
+    let right = "module m;\n  always_comb begin\n    a = 1;\n    if (b)\n      c = 2;\n  end\nendmodule";
+    assert_eq!(core.text(file), right);
+    // One step to undo; `.` and a selection.
+    core.keys("ujj==j.");
+    assert_eq!(core.text(file), "module m;\nalways_comb begin\n  a = 1;\n  if (b)\nc = 2;\nend\nendmodule");
+    core.keys("uuggVG=");
+    assert_eq!(core.text(file), right);
+}
+
+#[test]
+fn filling_lines_keeps_the_cursor_or_goes_to_the_last() {
+    let (mut core, file) = with("one two three\nfour five six\n\nseven\n");
+    core.keys(":set tw=9<CR>jwgwip");
+    assert_eq!((core.text(file), at(&core)), ("one two\nthree\nfour five\nsix\n\nseven".into(), (2, 5)));
+    core.keys("ugqip");
+    assert_eq!(at(&core), (3, 0));
+}
+
+#[test]
+fn closing_with_and_without_saving() {
+    let (mut core, _) = with("one\n");
+    core.keys("ZZ");
+    let out = core.take();
+    assert!(out.iter().any(|o| matches!(o, Out::Quit)) && !out.iter().any(|o| matches!(o, Out::Write { .. })), "{out:?}");
+    let (mut core, file) = with("one\n");
+    core.keys("xZZ");
+    assert!(core.take().iter().any(|o| matches!(o, Out::Write { file: f, .. } if *f == file)));
+    let (mut core, _) = with("one\n");
+    core.keys("xZQ");
+    let out = core.take();
+    assert!(out.iter().any(|o| matches!(o, Out::Quit)) && !out.iter().any(|o| matches!(o, Out::Write { .. })), "{out:?}");
+}
+
+#[test]
+fn a_registers_name_in_capitals_adds_to_it() {
+    let (mut core, _) = with("one\ntwo\n");
+    core.keys("\"ayyj\"Ayy\"add");
+    assert_eq!(core.register('a').unwrap().0, "two\n");
+    core.keys("u\"Ayw");
+    assert_eq!(core.register('A').unwrap().0, "two\ntwo\n");
+    assert_eq!(core.register('1').unwrap().0, "two\n");
+    let names: Vec<char> = core.registers().into_iter().map(|(name, _)| name).collect();
+    assert_eq!(names, ['"', '1', 'a']);
+}
+
+#[test]
+fn a_command_for_many_lines() {
+    let (mut core, file) = with("a 1\nb 2\na 3\n");
+    // Without a command the lines are only told.
+    core.keys(":g/a/<CR>:v/a/<CR>");
+    let found: Vec<(String, Vec<u32>)> = core.take().into_iter().filter_map(|o| if let Out::Found { title, at, .. } = o { Some((title, at.iter().map(|p| p.line).collect())) } else { None }).collect();
+    assert_eq!(found, [("a".into(), vec![0, 2]), ("a".into(), vec![1])]);
+    for (keys, says) in [
+        (":g<CR>", "needs a pattern"),
+        (":g/z/d<CR>", "Not found: z"),
+        (":v/\\d/d<CR>", "Every line has a match: \\d"),
+        (":g/a/w<CR>", ":g does only what changes the text, not :write"),
+        (":g/a/g/1/d<CR>", ":g does only what changes the text, not :global"),
+        (":g/a/s/1/2/c<CR>", ":s can't ask in a :g"),
+        (":g/a/nothing<CR>", "There is no command :nothing"),
+        (":g/(/d<CR>", "Not a pattern"),
+    ] {
+        core.keys(keys);
+        let said: Vec<String> = core.take().into_iter().filter_map(|o| if let Out::Message { text, .. } = o { Some(text) } else { None }).collect();
+        assert!(said.iter().any(|s| s.contains(says)), "{keys}: {said:?}");
+        assert_eq!(core.text(file), "a 1\nb 2\na 3");
+    }
+    // A closed fold is no more than its lines here.
+    core.set_folds(file, Some(vec![ed_proto::Fold { first: 0, last: 2, closes: false }]));
+    core.keys("ggzc:g/b/d<CR>");
+    assert_eq!(core.text(file), "a 1\na 3");
+}
+
+#[test]
+fn many_lines_dont_take_long() {
+    let text: String = (0..20_000).map(|i| format!("line {i}\n")).collect();
+    let (mut core, file) = with(&text);
+    let start = std::time::Instant::now();
+    core.keys(":g/[13579]$/d<CR>");
+    assert_eq!(core.text(file).lines().count(), 10_000);
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
 }

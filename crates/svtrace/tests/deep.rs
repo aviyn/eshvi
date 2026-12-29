@@ -40,35 +40,47 @@ fn the_walks_and_bit_paths_go_through_it_too() {
     assert!(!f.endpoints("drivers", "top.y").is_empty());
 }
 
-#[test]
-fn a_build_and_its_questions_need_no_stack_of_their_own() {
+/// Has `ask` use a build of deep.sv, whose dump slang (a script here) prints with `print`, on a thread with
+/// a stack far too small for 300 levels of recursion in a debug build: everything must run on the one
+/// that svtrace makes.
+fn with_a_build<R: Send + 'static>(name: &str, print: &str, ask: impl FnOnce(anyhow::Result<svtrace::Built>) -> R + Send + 'static) -> R {
     use std::os::unix::fs::PermissionsExt;
-    // slang is a script that prints the dump; the thread has a stack far too small for 300 levels of
-    // recursion in a debug build, so everything must run on the one svtrace makes.
-    let dir = std::env::temp_dir().join(format!("svtrace-deep-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("svtrace-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join(".slang")).unwrap();
     std::fs::copy(common::data_dir().join("deep.sv"), dir.join("deep.sv")).unwrap();
     std::fs::write(dir.join("deep.f"), "deep.sv\n").unwrap();
     std::fs::write(dir.join(".slang/server.json"), r#"{ "build": "deep.f" }"#).unwrap();
     let slang = dir.join("fake-slang");
-    std::fs::write(&slang, format!("#!/bin/sh\ncat '{}'\n", common::data_dir().join("deep.json").display())).unwrap();
+    std::fs::write(&slang, format!("#!/bin/sh\n{print}\n")).unwrap();
     std::fs::set_permissions(&slang, std::fs::Permissions::from_mode(0o755)).unwrap();
     let workspace = std::fs::canonicalize(&dir).unwrap();
+    let run = move || ask(svtrace::build(&slang, &workspace));
+    let said = std::thread::Builder::new().stack_size(256 * 1024).spawn(run).unwrap().join().expect("no overflow");
+    let _ = std::fs::remove_dir_all(&dir);
+    said
+}
 
-    let answer = std::thread::Builder::new()
-        .stack_size(256 * 1024)
-        .spawn(move || {
-            let built = svtrace::build(&slang, &workspace).expect("the build");
-            let argument = serde_json::json!({ "path": "top.z", "direction": "drivers" });
-            let answer = svtrace::trace::run(&built.graph, "svtrace.step", &[argument]).expect("an answer");
-            let scopes = svtrace::hier::run(&built.hier, "slang.getScopes", &[serde_json::json!("")]).expect("scopes");
-            (answer, scopes)
-        })
-        .unwrap()
-        .join()
-        .expect("no overflow");
+#[test]
+fn a_build_and_its_questions_need_no_stack_of_their_own() {
+    let print = format!("cat '{}'", common::data_dir().join("deep.json").display());
+    let answer = with_a_build("deep", &print, |built| {
+        let built = built.expect("the build");
+        let ask = |path: &str| svtrace::trace::run(&built.graph, "svtrace.step", &[serde_json::json!({ "path": path, "direction": "drivers" })]).expect("an answer");
+        let scopes = svtrace::hier::run(&built.hier, "slang.getScopes", &[serde_json::json!("")]).expect("scopes");
+        ask("top.y");
+        for (command, path) in [(DRIVERS, "top.y"), (DRIVERS, "top.z"), (LOADS, "top.a"), (LOADS, "top.k"), (common::CONSTANTS, "top.y"), (common::CONSTANTS, "top.z")] {
+            svtrace::trace::run(&built.graph, command, &[serde_json::json!(path)]).expect("an answer");
+        }
+        (ask("top.z"), scopes)
+    });
     assert_eq!(common::paths(answer.0.as_array().unwrap()), ["top.a", "top.k"]);
     assert!(!answer.1.as_array().unwrap().is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn one_too_deep_is_said_and_ends_nothing() {
+    let print = "perl -e 'print \"[\" x 200000, \"]\" x 200000'";
+    let error = with_a_build("deeper", print, |built| format!("{:#}", built.err().expect("no build")));
+    assert!(error.contains("levels deep"), "{error}");
 }

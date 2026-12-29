@@ -3,7 +3,8 @@
 //! What `init.lua` can say is what `config.toml` can, by the same names (`config.rs`), and with
 //! conditions and functions.
 //!
-//! Lua code gets no files, programs, network or clock. `init.lua` may name languages and
+//! Lua code gets no files, network or clock, and no programs but those that `config.toml` allows a
+//! plugin (`ed.run`), which the engine runs. `init.lua` may name languages and
 //! servers, which the app then installs or starts; it can't do either itself. All it can ask of
 //! the world outside is whether there is a program (`executable`).
 
@@ -24,7 +25,7 @@ mod sandbox;
 mod script;
 
 pub use config::{language, server};
-pub use ed::Ed;
+pub use ed::{Ed, Program};
 pub use script::{run_code, source, summary, Adds, Macro, Plugin, Run};
 
 use sandbox::{wrong, Sandbox};

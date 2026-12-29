@@ -85,6 +85,6 @@ fn concat_jsx() -> &'static str {
 
 impl Builtin {
     pub fn grammar(&self, aliases: &[(String, String)]) -> Grammar {
-        Grammar::new(self.language.into(), &self.highlights.join("\n"), self.injections, aliases).expect("a compiled-in grammar's queries are its own (`every_language_colors_something`)")
+        Grammar::new(self.name, self.language.into(), &self.highlights.join("\n"), self.injections, aliases).expect("a compiled-in grammar's queries are its own (`every_language_colors_something`)")
     }
 }

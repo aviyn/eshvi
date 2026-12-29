@@ -24,6 +24,7 @@ arboard.workspace = true
 env_logger.workspace = true
 eframe.workspace = true
 egui.workspace = true
+guard.workspace = true
 log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -36,6 +37,7 @@ unicode-width.workspace = true
 muda = "0.21"
 
 [dev-dependencies]
+ed-core.workspace = true
 # (The fake language server.)
 ed-lsp = { workspace = true, features = ["fake"] }
 egui_kittest.workspace = true
@@ -44,3 +46,6 @@ lsp-server.workspace = true
 svtrace = { path = "../svtrace" }
 tokio.workspace = true
 tokio-tungstenite = "0.30.0"
+
+[lints]
+workspace = true

@@ -38,8 +38,8 @@ pub(crate) struct One {
 }
 
 /// First keys of commands that are done at each cursor.
-const NORMAL: &str = "0123456789\"hjklwWbBeE^$fFtT;,%{} dcyDCxXsSYiaIAoOpPr~vVJ.g";
-const VISUAL: &str = "0123456789\"hjklwWbBeE^$fFtT;,%{} dcyDCxXsSYpPr~uUovVg";
+const NORMAL: &str = "0123456789\"hjklwWbBeE^$fFtT;,%{}+-_ dcyDCxXsSYiaIAoOpPr~vVJ.g";
+const VISUAL: &str = "0123456789\"hjklwWbBeE^$fFtT;,%{}+-_ dcyDCxXsSYpPr~uUovVg";
 /// The same after `g`.
 const NORMAL_G: &str = "eEjkuU~Js";
 const VISUAL_G: &str = "eEjkuU~s";
@@ -413,7 +413,7 @@ impl Core {
                 }
                 let (start, end) = self.selected_bytes();
                 // (Only whole words, as for `*`.)
-                let word = search::word_at(&self.file().text, start).map(|(pattern, _)| pattern);
+                let word = search::word_at(&self.file().text, start, true).map(|(pattern, _)| pattern);
                 self.look_for(word.unwrap_or_else(|| regex::escape(&self.file().text.slice(start..end))));
                 self.settle_cursors();
                 true

@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 use serde_json::Value;
 
-use crate::{Area, Arrangement, Choices, Completion, Cursor, Divider, FileId, Hint, List, Mode, Names, Offer, Picker, PickerItem, Popup, Pos, Problem, Problems, Progress, Running, Scope, Server, Severity, Side, Signatures, ViewId};
+use crate::{Area, Arrangement, Choices, Completion, Cursor, Divider, FileId, Found, FoundPlace, Hint, Jump, List, Mode, Names, Offer, Picker, PickerItem, Popup, Pos, Problem, Problems, Progress, Running, Scope, Server, Severity, Side, Signatures, Swap, ViewId};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -59,7 +59,8 @@ pub enum Command {
     /// Load the plugins again, but for these (`[plugins] disabled`). There are none before the
     /// first of this. `init`: the code of `init.lua`, if its keymaps run functions, and the
     /// settings that it reads.
-    Plugins { disabled: Vec<String>, init: Option<(String, Value)> },
+    /// `programs`: what they may run.
+    Plugins { disabled: Vec<String>, programs: Vec<String>, init: Option<(String, Value)> },
     /// The answer to `MacroExists`: write over it.
     SaveMacro { from: char, to: String },
     /// A language can be colored now that couldn't be before, or is another one.
@@ -74,6 +75,14 @@ pub enum Command {
     RunAction { id: u64, index: usize },
     /// Do or go to this one of `Event::Choose`.
     Choose { id: u64, index: usize },
+    /// This is the list that `]q` goes through now (`Event::Found`), and the first place in it is
+    /// gone to.
+    Found { title: String, places: Vec<FoundPlace> },
+    GoToFound(Jump),
+    /// Say what replacing `old` by `new` makes of these files and the open ones (`Replacing`).
+    PlanReplace { old: String, new: String, files: Vec<PathBuf> },
+    /// Do that. None of the files is saved.
+    Replace(Vec<Swap>),
     /// Ask a language server something that Eshvi knows nothing about (`ServerAnswer` has the same
     /// number). `server` is what it calls itself. `cursor`: also say what file and place the
     /// cursor is at, in the first of `arguments` if there are any.
@@ -126,6 +135,9 @@ pub enum Do {
     References,
     NextProblem,
     PreviousProblem,
+    /// Go through what was found (`Event::Found`).
+    NextFound,
+    PreviousFound,
     /// Choose something that a language server can do here.
     Actions,
     /// Show hints, or don't.
@@ -200,7 +212,11 @@ pub enum Event {
     CommandLine(Option<CommandLine>),
     /// An empty one takes the last away.
     Message { error: bool, text: String },
+    /// Which place of a list it is at now. It takes the place of the last one that is still seen.
+    Place(String),
     Saved(PathBuf),
+    /// This file couldn't be (a message says why too).
+    NotSaved { path: Option<PathBuf>, why: String },
     /// A change in this file was staged.
     Staged(PathBuf),
     /// There are changes in these files that would be lost by closing `closing`, or by quitting.
@@ -211,8 +227,10 @@ pub enum Event {
     RecoveryFound { file: FileId, name: String, time: SystemTime, changed: bool },
     /// `:TSInstall` and its like.
     Languages { what: Languages, names: Vec<String> },
-    /// `:PickFiles`, with the files that were open last.
-    PickFiles(Vec<PathBuf>),
+    /// `:PickFiles`, with the files that were open last. `query`: what to look for already.
+    PickFiles { recent: Vec<PathBuf>, query: String },
+    /// `gx`
+    OpenLink(String),
     /// `:PickRecent`, with those files.
     PickRecent(Vec<PathBuf>),
     /// `:PickThemes` and the others that the GUI knows all of itself.
@@ -221,6 +239,12 @@ pub enum Event {
     Choose(Choices),
     /// `:PickGrep` and its like: the picker that searches in files.
     Grep(Grep),
+    /// The list that `]q` goes through, when it is another one, or at another place.
+    Found(Found),
+    /// `:Replace/old/new/`: look for the files that have it (`PlanReplace`).
+    Replace { old: String, new: String },
+    /// The answer: what there is to look at before it is done. `places`: how many are replaced.
+    Replacing { old: String, new: String, files: Vec<Swap>, places: usize },
     /// `:Explorer` and its like: show it, with the keyboard, or hide it if it has that.
     Panel(Panel),
     /// `:Hierarchy` and its like.
@@ -265,8 +289,22 @@ pub enum Event {
     Servers(Vec<Running>),
     /// What the language servers work on.
     Progress(Vec<Progress>),
+    /// Keys that came after something that takes the keyboard (`takes_keyboard`), and before the
+    /// window knew of that. They weren't meant for the text: they go to what has the keyboard now.
+    TypedAhead(String),
     /// The engine is through: close the window.
     Exited,
+}
+
+impl Event {
+    /// Whether something else than the text may have the keyboard once the window hears this.
+    pub fn takes_keyboard(&self) -> bool {
+        use Event::*;
+        matches!(
+            self,
+            PickFiles { .. } | PickRecent(_) | List(_) | Choose(_) | Replacing { .. } | Grep(_) | Pick(_) | Actions { .. } | Panel(_) | Design(_) | Leave(_) | MacroExists { .. } | RecoveryFound { .. } | Unsaved { .. }
+        )
+    }
 }
 
 /// What can follow the keys typed so far.
@@ -292,12 +330,18 @@ pub enum Panel {
     /// The names of the active file, below the explorer.
     Outline(Pane),
     SourceControl,
+    /// Stop what git is doing. (It hides nothing.)
+    CancelGit,
+    /// Open what Eshvi itself wrote down. (Nor does this.)
+    Log,
     /// The one at the bottom, with the terminals.
     Bottom,
     Terminal,
     /// (This one never hides anything.)
     NewTerminal,
     Problems,
+    /// The places that were found.
+    Found(Pane),
     GitOutput,
     /// Claude Code or another coding agent, at the right.
     Agent,
@@ -314,7 +358,7 @@ pub enum Panel {
     Preview { beside: bool },
 }
 
-/// What to do with a part of the side bar.
+/// What to do with a part of the side bar, or of the panel at the bottom.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pane {
     Toggle,
@@ -501,5 +545,7 @@ pub const SEARCH_MATCH: &str = "search.match";
 pub const SEARCH_CURRENT: &str = "search.current";
 /// The bracket at the cursor, and the one that goes with it.
 pub const BRACKET: &str = "bracket.match";
+/// The word at the cursor, wherever it shows.
+pub const WORD: &str = "word";
 /// Code that nothing uses, beside the names of `Severity::span`.
 pub const UNUSED: &str = "diagnostic.unused";

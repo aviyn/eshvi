@@ -288,7 +288,7 @@ fn the_graphs_title_bar_fetches_pulls_and_pushes() {
     h.run();
     for (n, op) in [(0.0, Op::Push), (1.0, Op::Pull), (2.0, Op::Fetch)] {
         click(&mut h, at(n));
-        assert_eq!(h.state_mut().actions.drain(..).collect::<Vec<_>>(), vec![Action::Op(op)]);
+        assert_eq!(std::mem::take(&mut h.state_mut().actions), vec![Action::Op(op)]);
     }
     assert!(h.state().view.graph_open, "the buttons don't fold the Graph");
 }
@@ -309,13 +309,34 @@ fn the_graphs_title_bar_publishes_and_waits() {
     assert!(h.state().actions.is_empty());
     assert!(h.state().view.graph_open, "a dead button doesn't fold the Graph either");
     click(&mut h, at(0.0));
-    assert_eq!(h.state_mut().actions.drain(..).collect::<Vec<_>>(), vec![Action::Op(Op::Publish("origin".into()))]);
+    assert_eq!(std::mem::take(&mut h.state_mut().actions), vec![Action::Op(Op::Publish("origin".into()))]);
     h.state_mut().view.running.push("Pushing");
     h.run();
     click(&mut h, at(0.0));
     click(&mut h, at(2.0));
     assert!(h.state().actions.is_empty());
     assert!(h.state().view.graph_open);
+}
+
+/// What takes long can be cancelled, by the button beside what it says.
+#[test]
+fn a_long_operation_has_a_cancel_button() {
+    let mut h = harness("dark", 320.0, 600.0, view_with(Some(fixture())), SideView::Git);
+    h.state_mut().view.set_running(vec!["Committing"], false);
+    h.run_steps(2);
+    let at = |h: &Harness<'static, State>| h.ctx.read_response(egui::Id::unique(("eshvi-scm-primary", "Cancel"))).map(|r| r.rect.center());
+    assert_eq!(at(&h), None);
+    h.state_mut().view.set_running(vec!["Committing"], true);
+    h.run_steps(2);
+    let button = at(&h).expect("there is a button");
+    h.snapshot("scm_cancel");
+    for pressed in [true, false] {
+        h.hover_at(button);
+        h.event(egui::Event::PointerButton { pos: button, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.run_steps(2);
+    assert_eq!(std::mem::take(&mut h.state_mut().actions), vec![Action::CancelGit]);
 }
 
 /// Dragging the band above the Graph resizes it, as far as the lists leave
@@ -1155,4 +1176,17 @@ fn each_repositorys_state_comes_back_with_its_tab() {
         }));
     }
     assert_eq!(v.saved.len(), KEEP_REPOS);
+}
+
+/// Thousands of changes: only those in sight are drawn, and the selected one is scrolled to.
+#[test]
+fn many_changes_draw_what_is_in_sight() {
+    let changes = (0..5000).map(|i| entry(&format!("src/file{i:04}.rs"), GitStatus::Modified)).collect();
+    let mut h = harness("dark", 360.0, 600.0, view_with(Some(Repo { changes, ..fixture() })), SideView::Git);
+    h.run();
+    let drawn = |h: &Harness<State>| h.state().view.drawn.clone();
+    assert!(drawn(&h).len() < 40 && drawn(&h).iter().any(|k| k.path == "src/file0000.rs"), "{}", drawn(&h).len());
+    h.state_mut().view.key(Key::End, Modifiers::NONE);
+    h.run();
+    assert!(drawn(&h).len() < 40 && drawn(&h).iter().any(|k| k.path == "src/file4999.rs"), "{:?}", drawn(&h));
 }

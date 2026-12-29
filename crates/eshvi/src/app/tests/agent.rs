@@ -54,7 +54,7 @@ fn fills(w: &Window) -> bool {
 
 impl Win {
     pub(super) fn agent(&mut self) {
-        self.act(Act::Agent);
+        self.act(Act::Panel(Panel::Agent));
         self.until("the agent is there", |w| w.focus.in_agent() && says(w).contains("here: work"));
     }
 
@@ -114,7 +114,7 @@ fn an_agent_has_the_keys_and_stays_when_hidden() {
     w.settle();
     assert_eq!((w.w().agents.panel.shown, w.w().focus, agents(w.w()), w.w().tabs.len()), (false, Focus::Editor, 1, 1));
     assert_eq!(w.w().room.width(), before);
-    w.act(Act::Agent);
+    w.act(Act::Panel(Panel::Agent));
     assert!(says(w.w()).contains("a2b") && w.w().focus.in_agent());
     // Another one, and the first is ended by its tab.
     let first = w.w().agents.panel.tabs.current.unwrap();
@@ -135,10 +135,10 @@ fn an_agent_has_the_keys_and_stays_when_hidden() {
 fn a_maximized_agent_gives_way_to_the_text() {
     let home = home(FILES);
     let mut w = home.open(&["a.txt"]);
-    w.act(Act::Terminal);
+    w.act(Act::Panel(Panel::Terminal));
     w.agent();
     let column = w.w().agents.panel.rect.unwrap();
-    w.act(Act::MaximizeAgent);
+    w.act(Act::Panel(Panel::MaximizeAgent));
     assert!(fills(w.w()) && w.w().agents.panel.rect.unwrap().width() > column.width() + 100.0);
     // What is under it doesn't get the mouse.
     let cursor = w.w().active().unwrap().cursors[0].pos;
@@ -146,15 +146,15 @@ fn a_maximized_agent_gives_way_to_the_text() {
     w.click(at);
     w.settle();
     assert!(w.w().focus.in_agent() && w.w().active().unwrap().cursors[0].pos == cursor);
-    w.act(Act::MaximizeAgent);
+    w.act(Act::Panel(Panel::MaximizeAgent));
     assert!(!fills(w.w()));
     assert_eq!(w.w().agents.panel.rect.unwrap(), column);
     // ⌃h, and a file that opens.
-    w.act(Act::MaximizeAgent);
+    w.act(Act::Panel(Panel::MaximizeAgent));
     w.key(Key::H, Modifiers::CTRL);
     w.settle();
     assert!(!fills(w.w()) && w.w().focus == Focus::Editor);
-    w.act(Act::MaximizeAgent);
+    w.act(Act::Panel(Panel::MaximizeAgent));
     assert!(fills(w.w()));
     w.h.state_mut().as_mut().unwrap().open_file(home.0.join("work/b c.txt"), None);
     w.until("it is open", |w| w.tabs.len() == 2);
@@ -166,19 +166,19 @@ fn a_maximized_agent_gives_way_to_the_text() {
 fn files_and_lines_are_named_to_the_agent() {
     let home = home(FILES);
     let mut w = home.open(&["a.txt", "b c.txt"]);
-    w.act(Act::SendToAgent);
+    w.act(Act::Panel(Panel::SendToAgent(None)));
     assert!(w.message().contains(":Agent starts one"), "{}", w.message());
     w.agent();
-    w.act(Act::SendToAgent);
+    w.act(Act::Panel(Panel::SendToAgent(None)));
     w.key(Key::Enter, Modifiers::NONE);
     w.until("it was told of the file", |w| says(w).contains("told: @\"b c.txt\""));
     w.key(Key::H, Modifiers::CTRL);
     w.until("the text has the keys", |w| w.focus == Focus::Editor);
-    w.act(Act::PreviousTab);
+    w.act(Act::Do(Do::PreviousTab));
     w.typed("Vj");
     w.until("two lines are selected", |w| w.mode() == Mode::VisualLine);
     w.settle();
-    w.act(Act::SendToAgent);
+    w.act(Act::Panel(Panel::SendToAgent(None)));
     assert!(w.w().focus.in_agent());
     w.key(Key::Enter, Modifiers::NONE);
     w.until("it was told of the lines", |w| says(w).contains("told: @a.txt#L1-2"));

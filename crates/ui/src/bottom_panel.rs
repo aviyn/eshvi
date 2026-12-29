@@ -25,6 +25,8 @@ use crate::{links, scrollbar, status_bar, tab_strip};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum View {
     Problems,
+    /// The places found (a search's, a build's).
+    Found,
     /// The Git output.
     Git,
     #[default]
@@ -194,6 +196,57 @@ impl TabSet {
 /// What stands between a restored terminal's old lines and its new shell's.
 pub const RESTORED: &str = "\x1b[0;2m── restored from the last session ──\x1b[0m\r\n";
 
+/// Places in files, by file: the problems, or what was found.
+pub struct Listing {
+    pub model: problems::Model,
+    pub tree: TreeView,
+    /// The rows as last given to the tree, by id.
+    rows: HashMap<String, usize>,
+    /// The tree is given them again when drawn.
+    dirty: bool,
+}
+
+impl Listing {
+    fn new(found: bool) -> Self {
+        let mut tree = TreeView::new();
+        tree.keep_hints = true;
+        let mut model = problems::Model::new();
+        model.found = found;
+        Self { model, tree, rows: HashMap::new(), dirty: true }
+    }
+
+    /// The place that the row `id` is.
+    pub fn item(&self, id: &str) -> Option<(usize, &problems::Item)> {
+        let at = *self.rows.get(id)?;
+        Some((at, self.model.items().get(at)?))
+    }
+
+    /// Select the place number `at`, and show its row.
+    pub fn select(&mut self, at: usize, colors: [u32; 3]) {
+        self.dirty = true;
+        self.refresh(colors);
+        let Some((id, _)) = self.rows.iter().find(|(_, i)| **i == at) else { return };
+        let file = self.model.items().get(at).map(|i| format!("f:{}", i.file.display()));
+        self.tree.select(&id.clone(), file.as_slice());
+    }
+
+    /// Hand the tree the rows when the places or their filters changed.
+    pub fn refresh(&mut self, colors: [u32; 3]) {
+        if !std::mem::take(&mut self.dirty) {
+            return;
+        }
+        let rows = self.model.rows(colors);
+        self.rows = rows.problems;
+        self.tree.set(lists::TreeSet {
+            view: "problems".into(),
+            nodes: rows.nodes,
+            message: self.model.empty_note().map(str::to_owned),
+            merge: true,
+            ..Default::default()
+        });
+    }
+}
+
 /// Everything the bottom panel holds.
 pub struct BottomPanel {
     pub shown: bool,
@@ -206,12 +259,10 @@ pub struct BottomPanel {
     pub views: HashMap<u64, TerminalView>,
     /// The Git output's view in `views`, made when first wanted.
     pub git: Option<u64>,
-    pub problems: problems::Model,
-    pub tree: TreeView,
-    /// The problem rows as last given to the tree, by id.
-    rows: HashMap<String, usize>,
-    /// The problems changed: the tree is given them again when drawn.
-    dirty: bool,
+    pub problems: Listing,
+    pub found: Listing,
+    /// What the places found are of; without it there is no button for them.
+    pub found_title: Option<String>,
     /// Give the filter field the keyboard when next drawn.
     pub focus_filter: bool,
     /// The panel as last drawn, and its strip's buttons.
@@ -233,8 +284,6 @@ impl Default for BottomPanel {
 
 impl BottomPanel {
     pub fn new() -> Self {
-        let mut tree = TreeView::new();
-        tree.keep_hints = true;
         Self {
             shown: false,
             view: View::default(),
@@ -242,10 +291,9 @@ impl BottomPanel {
             tabs: TabSet::default(),
             views: HashMap::new(),
             git: None,
-            problems: problems::Model::new(),
-            tree,
-            rows: HashMap::new(),
-            dirty: true,
+            problems: Listing::new(false),
+            found: Listing::new(true),
+            found_title: None,
             focus_filter: false,
             rect: None,
             hits: StripHits::default(),
@@ -261,8 +309,17 @@ impl BottomPanel {
         match self.view {
             View::Terminals => [self.tabs.current, self.tabs.split].into_iter().flatten().collect(),
             View::Git => self.git.into_iter().collect(),
-            View::Problems => Vec::new(),
+            View::Problems | View::Found => Vec::new(),
         }
+    }
+
+    /// The list that shows, or the problems.
+    pub fn list(&mut self) -> &mut Listing {
+        if self.view == View::Found { &mut self.found } else { &mut self.problems }
+    }
+
+    fn lists(&self) -> bool {
+        matches!(self.view, View::Problems | View::Found)
     }
 
     /// What has the keyboard when the panel gets it.
@@ -424,10 +481,13 @@ impl BottomPanel {
         let shown = self.shown_terminals();
         let tab = |t: &TabState| StripTab { id: t.id, title: t.title(), exited: t.exited, current: self.view == View::Terminals && shown.contains(&t.id) };
         let tabs: Vec<StripTab> = self.tabs.tabs.iter().map(tab).collect();
-        let problems = &self.problems;
+        let problems = if self.view == View::Found { &self.found.model } else { &self.problems.model };
         let model = Strip {
             tabs: &tabs,
             problems_current: self.view == View::Problems,
+            found_current: self.view == View::Found,
+            found: self.found_title.as_deref(),
+            plain: problems.plain,
             git_current: self.view == View::Git,
             focused: look.focus.in_panel(),
             content_bg: chrome.panel,
@@ -444,27 +504,29 @@ impl BottomPanel {
         let mut content_ui = ui.new_child(egui::UiBuilder::new().max_rect(content).layout(Layout::top_down(Align::Min)));
         content_ui.set_clip_rect(content.intersect(ui.clip_rect()));
         match self.view {
-            View::Problems => {
-                self.refresh_tree(look.colors.map(|c| u32::from_be_bytes([0, c.r(), c.g(), c.b()])));
+            View::Problems | View::Found => {
+                let list_of = self.list();
+                list_of.refresh(numbers(look.colors));
                 let colors = ExplorerColors::from_chrome(chrome);
                 let (font, font_size, row_h) = look.list.clone();
                 let list = tree_view::Look { colors: &colors, font, font_size, row_h };
-                out.actions = self.tree.show(&mut content_ui, &list, look.focus == Focus::Problems, content.height());
+                out.actions = list_of.tree.show(&mut content_ui, &list, look.focus == Focus::Problems, content.height());
             }
             View::Git | View::Terminals => self.show_views(&mut content_ui, content, look, &mut out),
         }
         // The filter field over its spot in the strip, taking the keyboard when asked.
-        if let Some(r) = self.hits.filter.filter(|_| self.view == View::Problems) {
+        if let Some(r) = self.hits.filter.filter(|_| self.lists()) {
             if std::mem::take(&mut self.focus_filter) {
                 ctx.memory_mut(|mem| mem.request_focus(filter_id()));
             }
-            let (mut changed, escaped) = filter_field(&ctx, r, look, &mut self.problems.filter);
+            let list = self.list();
+            let (mut changed, escaped) = filter_field(&ctx, r, look, &mut list.model.filter);
             if escaped {
-                self.problems.filter.clear();
+                list.model.filter.clear();
                 changed = true;
                 ctx.memory_mut(|mem| mem.surrender_focus(filter_id()));
             }
-            self.dirty |= changed;
+            list.dirty |= changed;
         }
         // The resize cursor over the top edge.
         let hover = ctx.input(|i| i.pointer.hover_pos());
@@ -511,29 +573,14 @@ impl BottomPanel {
     }
 
     pub fn mark_dirty(&mut self) {
-        self.dirty = true;
+        self.problems.dirty = true;
+        self.found.dirty = true;
     }
+}
 
-    /// The problem rows given to the tree, by id.
-    pub fn rows_index(&self) -> &HashMap<String, usize> {
-        &self.rows
-    }
-
-    /// Hand the tree the rows when the problems or their filters changed.
-    pub fn refresh_tree(&mut self, colors: [u32; 3]) {
-        if !std::mem::take(&mut self.dirty) {
-            return;
-        }
-        let rows = self.problems.rows(colors);
-        self.rows = rows.problems;
-        self.tree.set(lists::TreeSet {
-            view: "problems".into(),
-            nodes: rows.nodes,
-            message: self.problems.empty_note().map(str::to_owned),
-            merge: true,
-            ..Default::default()
-        });
-    }
+/// Colors as the tree takes them.
+pub fn numbers(colors: [Color32; 3]) -> [u32; 3] {
+    colors.map(|c| u32::from_be_bytes([0, c.r(), c.g(), c.b()]))
 }
 
 /// How the panel is drawn.
@@ -658,6 +705,12 @@ pub struct Strip<'a> {
     pub tabs: &'a [StripTab],
     /// Problems is the view shown.
     pub problems_current: bool,
+    /// What was found is the view shown.
+    pub found_current: bool,
+    /// What it is of, if there is any.
+    pub found: Option<&'a str>,
+    /// Nothing is said to be wrong with what the view lists.
+    pub plain: bool,
     /// The Git output is the view shown.
     pub git_current: bool,
     /// The panel has the keyboard.
@@ -680,6 +733,7 @@ pub struct Strip<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
     Problems,
+    Found,
     Git,
     Tab(u64),
     CloseTab(u64),
@@ -700,6 +754,7 @@ pub struct StripHits {
     pub tabs: Vec<(Rect, u64)>,
     pub closes: Vec<(Rect, u64)>,
     pub problems: Option<Rect>,
+    pub found: Option<Rect>,
     pub git: Option<Rect>,
     pub new: Option<Rect>,
     pub split: Option<Rect>,
@@ -726,6 +781,8 @@ impl StripHits {
             Some(Hit::Close)
         } else if on(&self.problems) {
             Some(Hit::Problems)
+        } else if on(&self.found) {
+            Some(Hit::Found)
         } else if on(&self.git) {
             Some(Hit::Git)
         } else if on(&self.new) {
@@ -740,7 +797,8 @@ impl StripHits {
 /// process exited, "×" while hovered), "+" and the split button; at the right end the
 /// Problems button (with the error and warning counts), the Git output's and "×", and,
 /// with Problems shown, its controls left of them: the current-file switch, the
-/// severity toggles and room for the filter field.
+/// severity toggles and room for the filter field. What was found has a button left of
+/// Problems', and the same controls.
 pub fn paint_strip(
     painter: &egui::Painter,
     strip: Rect,
@@ -782,13 +840,15 @@ pub fn paint_strip(
     let button_at = |right: f32, w: f32| Rect::from_center_size(Pos2::new(right - w / 2.0, strip.center().y), Vec2::new(w, button_h));
     let git_button = button_at(close.min.x - 2.0, git_w);
     let problems_button = button_at(git_button.min.x - 2.0, problems_w);
+    let found_button = model.found.map(|_| button_at(problems_button.min.x - 2.0, git_w));
+    let first_button = found_button.unwrap_or(problems_button).min.x;
     // (Room for a "×" shown while hovered.)
     let close_w = style::button_size(strip.height());
     let fixed = glyph_w + style::GAP + 4.0 + close_w + 1.5 * pad;
     let mut widths: Vec<f32> = galleys.iter().map(|(.., g)| fixed + g.size().x).collect();
     // Too many or too long: the titles give up room, ending in "…", so the
     // tabs end before "+", split and the buttons.
-    let room = problems_button.min.x - 6.0 - strip.height() * 2.0 - 10.0 - strip.min.x;
+    let room = first_button - 6.0 - strip.height() * 2.0 - 10.0 - strip.min.x;
     if widths.iter().sum::<f32>() > room && !galleys.is_empty() {
         let title_max = (room / galleys.len() as f32 - fixed).max(font.size * 2.0);
         for (i, (.., color, g)) in galleys.iter_mut().enumerate() {
@@ -855,18 +915,27 @@ pub fn paint_strip(
             tab_strip::show_strip_tooltip(painter.ctx(), rect, tip);
         }
     }
+    if let (Some(rect), Some(title)) = (found_button, model.found) {
+        let hovered = style::hovered(&painter, rect);
+        style::paint_button_fill(&painter, rect, chrome, panel, hovered, model.found_current);
+        style::paint_icon(&painter, style::Icon::List, rect.center(), style::icon_size(h), chrome.text(model.found_current || hovered));
+        if hovered {
+            tab_strip::show_strip_tooltip(painter.ctx(), rect, &format!("Found: {title}"));
+        }
+    }
+    hits.found = found_button;
     hits.problems = Some(problems_button);
     hits.git = Some(git_button);
 
     // Problems' controls, right to left from its button: the current-file switch, the
     // severity toggles, the filter field. A group that would reach the tabs
     // is left out, the field shrinks first.
-    if model.problems_current {
+    if model.problems_current || model.found_current {
         let small = style::scaled(font, style::SMALL);
         let tabs_end = split.max.x + 8.0;
         let (top, bottom) = (strip.min.y + 4.0, strip.max.y - 4.0);
         let toggle = Rect::from_center_size(
-            Pos2::new(problems_button.min.x - 4.0 - h / 2.0, strip.center().y),
+            Pos2::new(first_button - 4.0 - h / 2.0, strip.center().y),
             Vec2::new((h * 1.1).round(), style::button_size(h)),
         );
         let mut x = toggle.min.x - 4.0;
@@ -878,8 +947,9 @@ pub fn paint_strip(
         style::paint_page(&painter, toggle.center(), (h * 0.5).round(), chrome.text(model.file_scope || toggle_hovered));
         hits.scope = Some(toggle);
         if toggle_hovered {
-            let tip = if model.file_scope { "Showing the current file's problems" } else { "Show only the current file's problems" };
-            tab_strip::show_strip_tooltip(painter.ctx(), toggle, tip);
+            let what = if model.found_current { "what is in the current file" } else { "the current file's problems" };
+            let tip = if model.file_scope { format!("Showing {what}") } else { format!("Show only {what}") };
+            tab_strip::show_strip_tooltip(painter.ctx(), toggle, &tip);
         }
         // Severity toggles: the severity's icon (VS Code's) and count, in its
         // color; dimmed while hidden.
@@ -887,6 +957,7 @@ pub fn paint_strip(
         let size = (small.size * 1.05).round();
         let toggles: Vec<_> = [(Severity::Info, "info"), (Severity::Warn, "warning"), (Severity::Error, "error")]
             .into_iter()
+            .filter(|_| !model.plain)
             .map(|(kind, icon)| {
                 let i = kind.index();
                 let on = model.shown[i];
@@ -1190,6 +1261,9 @@ mod tests {
         Strip {
             tabs,
             problems_current,
+            found_current: false,
+            found: None,
+            plain: false,
             git_current: false,
             focused: true,
             content_bg: Color32::TRANSPARENT,

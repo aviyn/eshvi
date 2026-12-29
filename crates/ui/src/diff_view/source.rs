@@ -8,14 +8,14 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError};
 
 use egui::Color32;
 use crate::code::CodeColors;
 
 use super::model::{self, Body, Content, Shown};
 use crate::git::Commit;
+use crate::git_process;
 
 /// Where one side of a file is read from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,9 +111,16 @@ pub enum Mode {
     /// The disk against what an agent wants to write: accept or reject that, or leave a change
     /// out of it.
     Proposal,
+    /// What `:Replace` would make of files: do it all, or leave a change or a file out.
+    Replace,
 }
 
 impl Mode {
+    /// The new side is a text that isn't written anywhere yet, and can still be changed.
+    pub fn is_planned(self) -> bool {
+        matches!(self, Mode::Proposal | Mode::Replace)
+    }
+
     /// What a comparison of Source Control's is (read-only for any other).
     pub fn of(left: &Side, right: &Side) -> Mode {
         match (left, right) {
@@ -147,16 +154,19 @@ pub enum Files {
 /// The bytes of one side (`git show` failing is a side that isn't there).
 fn read(top: &Path, side: &Side, path: &str) -> Content {
     let git = |spec: String| {
-        let out = Command::new("git").arg("-C").arg(top).args(["show", &spec]).output().ok()?;
-        out.status.success().then(|| Content::from_bytes(&out.stdout))
+        let mut cmd = git_process::looking(top);
+        cmd.args(["show", &spec]);
+        git_process::look(cmd).map(|out| Content::from_bytes(&out))
     };
     match side {
         Side::Missing => Content::Missing,
         Side::Text(text) => Content::from_bytes(text.as_bytes()),
-        Side::Disk => match std::fs::read(top.join(path)) {
-            Ok(bytes) => Content::from_bytes(&bytes),
-            Err(_) => Content::Missing,
-        },
+        Side::Disk => {
+            let file = top.join(path);
+            // (Reading a pipe might never end.)
+            let bytes = file.is_file().then(|| std::fs::read(file).ok()).flatten();
+            bytes.map_or(Content::Missing, |bytes| Content::from_bytes(&bytes))
+        }
         Side::Index => git(format!(":{path}")).unwrap_or(Content::Missing),
         Side::Ref(r) => git(format!("{r}:{path}")).unwrap_or(Content::Missing),
     }
@@ -410,7 +420,7 @@ impl Worker {
                     loop {
                         let job = {
                             let (lock, ready) = &*queue;
-                            let mut q = lock.lock().unwrap();
+                            let mut q = lock.lock().unwrap_or_else(PoisonError::into_inner);
                             loop {
                                 if q.closed {
                                     return;
@@ -418,10 +428,13 @@ impl Worker {
                                 if let Some(job) = q.jobs.pop_front() {
                                     break job;
                                 }
-                                q = ready.wait(q).unwrap();
+                                q = ready.wait(q).unwrap_or_else(PoisonError::into_inner);
                             }
                         };
-                        run(job, &send);
+                        let load = if let Job::Load { index, serial, spec, .. } = &job { Some((*index, *serial, spec.status)) } else { None };
+                        if let (None, Some((index, serial, status))) = (guard::job("a diff", || run(job, &send)), load) {
+                            send(Done::Loaded { index, serial, loaded: Loaded { body: Body::Failed, colors: None, status } });
+                        }
                     }
                 })
                 .expect("diff thread");
@@ -432,7 +445,7 @@ impl Worker {
     /// Queue `job`; `urgent` ones go before those waiting.
     pub fn send(&self, job: Job, urgent: bool) {
         let (lock, ready) = &*self.queue;
-        let mut q = lock.lock().unwrap();
+        let mut q = lock.lock().unwrap_or_else(PoisonError::into_inner);
         if urgent {
             q.jobs.push_front(job);
         } else {
@@ -521,6 +534,13 @@ mod tests {
         std::fs::remove_file(repo.dir.join("a.txt")).unwrap();
         let Body::Text(d) = load(&repo.dir, &spec(Side::Ref("HEAD".into()), Side::Disk), None, 100).body else { panic!() };
         assert_eq!((d.added, d.removed), (0, 1));
+        // Reading a pipe would wait for somebody who writes to it.
+        #[cfg(unix)]
+        {
+            assert!(std::process::Command::new("mkfifo").arg(repo.dir.join("a.txt")).status().unwrap().success());
+            let Body::Text(d) = load(&repo.dir, &spec(Side::Ref("HEAD".into()), Side::Disk), None, 100).body else { panic!() };
+            assert_eq!((d.added, d.removed), (0, 1));
+        }
     }
 
     #[test]

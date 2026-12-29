@@ -51,11 +51,11 @@ fn a_folder_opens_as_it_was_left() {
     let mut w = home.in_folder(Some("work"));
     w.open_file(work.join("a.txt"));
     w.typed("jl");
-    w.act(Act::SplitRight);
+    w.act(Act::Do(Do::SplitRight));
     w.open_file(work.join("sub/c.txt"));
     let ctx = w.h.ctx.clone();
     w.h.state_mut().as_mut().unwrap().add_folder(&ctx, &home.0.join("more"));
-    w.act(Act::Terminal);
+    w.act(Act::Panel(Panel::Terminal));
     w.until("a shell", |w| w.focus.in_terminal());
     w.typed("cd sub; echo a$((1 + 1))b");
     w.key(Key::Enter, Modifiers::NONE);
@@ -88,7 +88,7 @@ fn a_folder_opens_as_it_was_left() {
     assert_eq!((view(&w, 0).cursors[0].pos, w.split(true).view), (Pos::new(1, 1), w.placed()[1].view));
     assert_eq!((sizes(w.w()), w.w().bottom.panel.view, w.w().explorer.added()), (before, View::Terminals, &[home.0.join("more")][..]));
     assert!(says(w.w()).contains("a2b"), "{}", says(w.w()));
-    w.act(Act::Terminal);
+    w.act(Act::Panel(Panel::Terminal));
     w.typed("pwd");
     w.key(Key::Enter, Modifiers::NONE);
     w.until("it is in that folder", |w| says(w).contains("/work/sub"));
@@ -132,8 +132,8 @@ fn which_windows_are_kept() {
     w.until("it is open", |w| w.tabs.iter().any(|t| t.path.is_some()));
     assert_eq!(w.names(), ["a.txt"]);
     // With nothing open, another folder brings what it had.
-    w.act(Act::New);
-    w.act(Act::PreviousTab);
+    w.act(Act::Do(Do::New));
+    w.act(Act::Do(Do::PreviousTab));
     w.act(Act::Close);
     w.until("it is closed", |w| w.tabs.iter().all(|t| t.path.is_none()));
     w.h.state_mut().as_mut().unwrap().show_folder(&ctx, home.0.join("more"));

@@ -65,11 +65,11 @@ struct Offered {
 
 /// The changes to several files that were made.
 #[derive(Default)]
-struct Made {
+pub(super) struct Made {
     places: usize,
-    files: Vec<PathBuf>,
+    pub files: Vec<PathBuf>,
     /// Why there are files that weren't changed.
-    wrong: Option<String>,
+    pub wrong: Option<String>,
 }
 
 /// What the GUI has.
@@ -865,7 +865,7 @@ impl State {
 
     /// Make the changes to each file. Those that aren't open are opened; none is saved. If one
     /// can't be read, nothing is done.
-    fn apply_all(&mut self, changes: Vec<(PathBuf, Vec<Change>)>) -> Result<Made, String> {
+    pub(super) fn apply_all(&mut self, changes: Vec<(PathBuf, Vec<Change>)>) -> Result<Made, String> {
         let mut files = Vec::new();
         for (path, changes) in changes {
             let read = match self.opened(&path) {

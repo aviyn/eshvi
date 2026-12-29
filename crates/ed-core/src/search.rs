@@ -189,10 +189,11 @@ fn from_vim(vim: &str) -> Option<Option<String>> {
     Some(Regex::new(&rust).is_ok().then_some(rust))
 }
 
-/// The pattern for the word at `at` or after it in its line, and where the word is: for `*`.
-pub fn word_at(text: &Text, at: usize) -> Option<(String, usize)> {
+/// The pattern for the word at `at` or after it in its line, and where the word is: for `*`, and
+/// for `g*` if it doesn't have to be a `whole` one.
+pub fn word_at(text: &Text, at: usize, whole: bool) -> Option<(String, usize)> {
     let (word, at) = word_under(text, at)?;
-    let pattern = if word.starts_with(in_word) { format!(r"\<{word}\>") } else { regex::escape(&word) };
+    let pattern = if whole && word.starts_with(in_word) { format!(r"\<{word}\>") } else { regex::escape(&word) };
     Some((pattern, at))
 }
 
@@ -295,10 +296,11 @@ mod tests {
     #[test]
     fn the_word_for_star() {
         let text = Text::new("  föö-bar +++");
-        assert_eq!(word_at(&text, 0), Some((r"\<föö\>".into(), 2)));
-        assert_eq!(word_at(&text, 5), Some((r"\<föö\>".into(), 2)));
-        assert_eq!(word_at(&text, 7), Some((r"\<bar\>".into(), 8)));
-        assert_eq!(word_at(&text, 12), Some((r"\+\+\+".into(), 12)));
-        assert_eq!(word_at(&Text::new(""), 0), None);
+        assert_eq!(word_at(&text, 0, true), Some((r"\<föö\>".into(), 2)));
+        assert_eq!(word_at(&text, 0, false), Some(("föö".into(), 2)));
+        assert_eq!(word_at(&text, 5, true), Some((r"\<föö\>".into(), 2)));
+        assert_eq!(word_at(&text, 7, true), Some((r"\<bar\>".into(), 8)));
+        assert_eq!(word_at(&text, 12, true), Some((r"\+\+\+".into(), 12)));
+        assert_eq!(word_at(&Text::new(""), 0, true), None);
     }
 }

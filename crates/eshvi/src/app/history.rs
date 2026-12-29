@@ -1,12 +1,12 @@
 //! The commits that changed a file, or a line of it. Choosing one shows what it did there.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lists::{PickerItem, PickerOpen};
 use ui::diff_view::Request;
+use ui::git_process::{self, Stop};
 use ui::{git, scm_view};
 
 use super::pickers::Chosen;
@@ -42,11 +42,22 @@ pub struct Found {
     commits: Vec<Commit>,
 }
 
-/// What git is asked, until it answers.
-pub type Asked = Receiver<Result<Found, String>>;
+/// What git is asked, until it answers. Asked for something else, it stops.
+pub struct Asked {
+    answer: Receiver<Result<Found, String>>,
+    stop: Stop,
+}
 
-fn run(top: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git").args(["-c", "core.quotepath=off", "-C"]).arg(top).args(args).output().map_err(|e| format!("git can't be run: {e}"))?;
+impl Drop for Asked {
+    fn drop(&mut self) {
+        self.stop.stop();
+    }
+}
+
+fn run(top: &Path, args: &[&str], stop: &Stop) -> Result<String, String> {
+    let mut cmd = git_process::looking(top);
+    cmd.args(["-c", "core.quotepath=off"]).args(args);
+    let out = git_process::output(&mut cmd, None, stop, Some(git_process::LOOK)).map_err(|e| format!("git can't be run: {e}"))?;
     if out.status.success() {
         return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
     }
@@ -58,21 +69,21 @@ fn run(top: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 /// `line`: counted from 1, and only its commits.
-fn find(file: &Path, line: Option<u32>) -> Result<Found, String> {
+fn find(file: &Path, line: Option<u32>, stop: &Stop) -> Result<Found, String> {
     let file = file.canonicalize().map_err(|e| format!("{} can't be read: {e}", file.display()))?;
     let top = git::repo_top_of(&file).ok_or("The file isn't in a git repository")?;
     let path = file.strip_prefix(&top).unwrap_or(&file).to_string_lossy().into_owned();
     // (A path is no pattern.)
     let literal = format!(":(top,literal){path}");
-    if run(&top, &["ls-files", "--error-unmatch", "--", &literal]).is_err() {
+    if run(&top, &["ls-files", "--error-unmatch", "--", &literal], stop).is_err() {
         return Err(format!("git doesn't know {path}"));
     }
     let format = format!("--format={RECORD}%H{FIELD}%P{FIELD}%an{FIELD}%at{FIELD}%s");
     let (title, out) = match line {
-        None => (format!("History of {path}"), run(&top, &["log", "--follow", "--name-status", "--no-color", "--no-ext-diff", &format, "--", &path])?),
+        None => (format!("History of {path}"), run(&top, &["log", "--follow", "--name-status", "--no-color", "--no-ext-diff", &format, "--", &path], stop)?),
         Some(line) => {
             let range = format!("-L{line},{line}:{path}");
-            (format!("History of {path}:{line}"), run(&top, &["log", &range, "-U0", "--no-color", "--no-ext-diff", &format])?)
+            (format!("History of {path}:{line}"), run(&top, &["log", &range, "-U0", "--no-color", "--no-ext-diff", &format], stop)?)
         }
     };
     let commits = commits(&out, &path, line.is_none());
@@ -135,18 +146,19 @@ impl Window {
     /// Ask git for the commits of the active file, or of a line of it (from 1).
     pub(super) fn ask_history(&mut self, ctx: &egui::Context, line: Option<u32>) {
         let Some(path) = self.active_path() else { return self.editor.push_message("wmsg", "This file has no name yet") };
-        let (tell, asked) = channel();
-        let ctx = ctx.clone();
+        let (tell, answer) = channel();
+        let (ctx, stop) = (ctx.clone(), Stop::default());
+        self.history = Some(Asked { answer, stop: stop.clone() });
         std::thread::spawn(move || {
-            let _ = tell.send(find(&path, line));
+            let found = guard::job("the history of a file", || find(&path, line, &stop));
+            let _ = tell.send(found.unwrap_or_else(|| Err("The history can't be read".into())));
             ctx.request_repaint();
         });
-        self.history = Some(asked);
     }
 
     /// Show what it answered.
     pub(super) fn follow_history(&mut self, ctx: &egui::Context) {
-        let Some(answer) = self.history.as_ref().and_then(|a| a.try_recv().ok()) else { return };
+        let Some(answer) = self.history.as_ref().and_then(|a| a.answer.try_recv().ok()) else { return };
         self.history = None;
         let Found { title, top, commits } = match answer {
             Ok(found) => found,

@@ -206,6 +206,9 @@ pub enum Event {
     Exit { code: Option<i32>, signal: Option<i32> },
 }
 
+/// The most that a program can put on the clipboard. (Each one waits in memory until it's heard.)
+const CLIPBOARD_MAX: usize = 8 << 20;
+
 /// State the reader thread and the UI share.
 struct Shared {
     palette: Mutex<Palette>,
@@ -294,6 +297,9 @@ impl EventListener for Proxy {
             AlacrittyEvent::Bell => {
                 self.shared.bells.fetch_add(1, Ordering::Relaxed);
                 self.send(Event::Bell);
+            }
+            AlacrittyEvent::ClipboardStore(_, text) if text.len() > CLIPBOARD_MAX => {
+                log::warn!("a program wanted to copy {} MB, which is too much", text.len() >> 20);
             }
             AlacrittyEvent::ClipboardStore(_, text) => self.send(Event::ClipboardStore(text)),
             // The clipboard isn't readable by programs (OSC 52 `?`).
@@ -994,6 +1000,17 @@ mod tests {
         assert!(seen.contains(&Event::ClipboardStore("hi".into())));
         assert_eq!(seen.iter().filter(|e| matches!(e, Event::ClipboardStore(_))).count(), 1);
         assert_eq!(t.bells(), 1);
+    }
+
+    #[test]
+    fn a_program_cant_fill_the_clipboard_without_end() {
+        let t = sh("printf '\\033]52;c;'; head -c 12000000 /dev/zero | tr '\\0' A; printf '\\007\\033]52;c;aGk=\\007'; sleep 5", 30, 5);
+        let mut stored = Vec::new();
+        wait_for("the second one", || {
+            stored.extend(t.events().into_iter().filter_map(|e| if let Event::ClipboardStore(text) = e { Some(text.len()) } else { None }));
+            stored.contains(&2)
+        });
+        assert_eq!(stored, [2]);
     }
 
     #[test]

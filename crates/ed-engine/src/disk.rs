@@ -40,7 +40,7 @@ pub enum Now {
 }
 
 pub fn now(path: &Path, before: Stamp) -> Now {
-    let Ok(meta) = path.metadata() else { return Now::Gone };
+    let Some(meta) = path.metadata().ok().filter(std::fs::Metadata::is_file) else { return Now::Gone };
     if time_of(&meta) == before.time && meta.len() == before.len {
         return Now::Same;
     }

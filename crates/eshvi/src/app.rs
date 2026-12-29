@@ -17,6 +17,7 @@ mod outline;
 mod pace;
 mod panels;
 mod pickers;
+mod replace;
 mod session;
 mod source_control;
 pub mod title;
@@ -27,7 +28,7 @@ mod tests;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ed_engine::{Cells, Clipboard, Engine, Start, System};
 use ed_proto::{Command, Do, Event, FileId, Frame, List, Mode, Pane, Panel, Pos, Tab, Unsaved, ViewFrame, ViewId};
@@ -74,7 +75,7 @@ pub enum App {
 impl App {
     pub fn new(ctx: &egui::Context, folders: Folders, opening: Opening, seat: Seat) -> Self {
         match folders.eshvi_ns() {
-            Some(found) => App::Notice { notice: Box::new(notice::Notice::new(ctx, found)), menu: host::App::menu(&Eshvi { folders }, ctx, seat.no()), seat },
+            Some(found) => App::Notice { notice: Box::new(notice::Notice::new(ctx, found)), menu: host::App::menu(&Eshvi { folders, name: None }, ctx, seat.no()), seat },
             None => {
                 let menu = MenuBar::new(ctx, seat.no());
                 let mut window = Window::new(ctx, folders, opening, Box::new(System::default()), seat);
@@ -126,6 +127,8 @@ pub struct Window {
     seat: Seat,
     /// The folders that were open last, as of when the window came to the front.
     recent: windows::Recent,
+    /// Programs in its terminals that wait until files are closed.
+    callers: Vec<windows::Waiting>,
 
     config: Config,
     /// What the files say, as it was last read. (`config` is what is in use.)
@@ -187,6 +190,8 @@ pub struct Window {
     design: crate::design::Design,
     scm: source_control::SourceControl,
     diff: Option<diff::Diff>,
+    /// What `:Replace` looks for in the files.
+    to_replace: Option<replace::Search>,
     /// How the next one is laid out, and what of its width the left side has.
     diff_layout: ui::diff_view::Layout,
     diff_split: f32,
@@ -227,6 +232,10 @@ pub struct Window {
     leaving: bool,
     /// It ended by itself, by an error in Eshvi; that was said.
     lost_engine: bool,
+    /// It hangs; that was said.
+    stuck_engine: bool,
+    /// Keys that the engine gave back (`Event::TypedAhead`).
+    typed_ahead: String,
 }
 
 /// A split's text as it is on its grid.
@@ -299,6 +308,7 @@ impl Window {
             menu: None,
             seat,
             recent: windows::Recent::default(),
+            callers: Vec::new(),
             renderer: EguiGridRenderer::new(fonts.clone()),
             pending_fonts: Some(fonts.clone()),
             fonts,
@@ -335,6 +345,7 @@ impl Window {
             design: Default::default(),
             scm: source_control::SourceControl::new(repaint(ctx)),
             diff: None,
+            to_replace: None,
             diff_layout: config.diff.layout,
             diff_split: ui::diff_view::Options::default().split,
             diff_colors: None,
@@ -363,6 +374,8 @@ impl Window {
             saving: None,
             leaving: false,
             lost_engine: false,
+            stuck_engine: false,
+            typed_ahead: String::new(),
             folder: None,
             theme: Arc::new(theme),
             config,
@@ -463,7 +476,7 @@ impl Window {
         if all || !set.is_empty() || old.keymaps != new.keymaps {
             self.send(Command::Configure { set, keymaps: new.keymaps.clone() });
         }
-        if all || (&old.disabled, &old.init) != (&new.disabled, &new.init) {
+        if all || (&old.disabled, &old.programs, &old.init) != (&new.disabled, &new.programs, &new.init) {
             self.load_plugins();
         }
         if all || old.servers != new.servers {
@@ -475,7 +488,7 @@ impl Window {
     }
 
     fn load_plugins(&self) {
-        self.send(Command::Plugins { disabled: self.settings.disabled.clone(), init: self.settings.init.clone() });
+        self.send(Command::Plugins { disabled: self.settings.disabled.clone(), programs: self.settings.programs.clone(), init: self.settings.init.clone() });
     }
 
     fn read_config(&mut self, ctx: &egui::Context, config: Config) {
@@ -526,6 +539,8 @@ impl Window {
         for event in self.engine.events() {
             self.event(ctx, event);
         }
+        self.give_typed_ahead(ctx);
+        self.follow_engine(ctx);
         if self.engine.is_gone() && !self.leaving && !self.lost_engine {
             self.lost_engine = true;
             self.saving = None;
@@ -540,6 +555,9 @@ impl Window {
                 News::Wrong(what) => self.complain(&what),
                 News::Note(what) => self.editor.push_message("echo", &what),
             }
+        }
+        for what in guard::said() {
+            self.complain(&what);
         }
         self.setup.opened(self.tabs.iter().filter_map(|t| t.language.as_deref()));
         for answer in self.previews.answers() {
@@ -561,6 +579,33 @@ impl Window {
         self.follow_session(ctx);
         self.follow_design(ctx);
         self.follow_history(ctx);
+        self.follow_replace();
+    }
+
+    /// Wait a moment for what the keys did, so that this frame shows it and not the next one.
+    fn hear_soon(&mut self, ctx: &egui::Context) {
+        let until = Instant::now() + SOON;
+        let mut shown = false;
+        while !shown && !self.engine.is_gone() && Instant::now() < until {
+            for event in self.engine.wait(until.saturating_duration_since(Instant::now())) {
+                shown |= matches!(event, Event::Frame(_));
+                self.event(ctx, event);
+            }
+        }
+        self.give_typed_ahead(ctx);
+    }
+
+    /// Say so when the engine hangs.
+    fn follow_engine(&mut self, ctx: &egui::Context) {
+        let busy = self.engine.busy_for();
+        if busy > Duration::from_millis(200) {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+        let stuck = busy >= STUCK;
+        if stuck && !self.stuck_engine {
+            self.complain("The editor doesn't answer: maybe a file is on a disk that doesn't. What you type now is done when it goes on.");
+        }
+        self.stuck_engine = stuck;
     }
 
     fn event(&mut self, ctx: &egui::Context, event: Event) {
@@ -592,11 +637,6 @@ impl Window {
             }
             Event::Message { text, .. } if text.is_empty() => drop(self.editor.messages.pop()),
             Event::Message { error, text } => {
-                if error {
-                    // (Whatever it is, what was to be closed after saving stays open.)
-                    self.stop_saving();
-                    self.claude.saved(Err(&text));
-                }
                 let kind = if error {
                     "emsg"
                 } else if text.contains('\n') {
@@ -606,17 +646,28 @@ impl Window {
                 };
                 self.editor.push_message(kind, &text);
             }
+            Event::Place(text) => {
+                self.editor.messages.retain(|m| m.kind != "place");
+                self.editor.push_message("place", &text);
+            }
             Event::Saved(path) => {
                 if self.setting_saved(ctx, &path) {
                     self.seat.tell_others(&Task::Saved(path.clone()));
                 }
                 self.saved(ctx, &path);
             }
+            Event::NotSaved { path, why } => {
+                // (What was to be closed after saving stays open.)
+                self.stop_saving();
+                self.claude.not_saved(path.as_deref(), &why);
+            }
+            Event::TypedAhead(keys) => self.typed_ahead += &keys,
             Event::Staged(_) => self.scm.again = true,
             Event::Unsaved { files, closing } => self.ask(dialogs::Question::Unsaved { files, closing }),
             Event::RecoveryFound { file, name, time, changed } => self.ask(dialogs::Question::Recover { file, name, time, changed }),
             Event::Languages { what, names } => self.setup.languages(what, names),
-            Event::PickFiles(recent) => self.pick_files(ctx, recent),
+            Event::PickFiles { recent, query } => self.pick_files(ctx, recent, query),
+            Event::OpenLink(link) => ctx.open_url(egui::OpenUrl::new_tab(link)),
             Event::PickRecent(recent) => self.pick_recent(ctx, recent),
             Event::List(list) => self.list(ctx, list),
             Event::Choose(choices) => self.choose(ctx, choices),
@@ -628,6 +679,9 @@ impl Window {
             Event::ServerSaid { method, params, .. } => self.design.said(&method, &params),
             Event::Leave(side) => self.leave_text(side),
             Event::ProblemList(files) => self.set_problems(&files),
+            Event::Found(found) => self.set_found(found),
+            Event::Replace { old, new } => self.look_to_replace(ctx, old, new),
+            Event::Replacing { old, new, files, places } => self.show_replacing(ctx, &old, &new, files, places),
             Event::ConfigReload => self.read_settings(ctx, true),
             Event::MacroExists { from, to } => self.ask(dialogs::Question::Macro { from, to }),
             Event::Pick(picker) => self.pick(ctx, picker),
@@ -659,7 +713,7 @@ impl Window {
 
     fn saved(&mut self, ctx: &egui::Context, path: &Path) {
         self.scm.saved = true;
-        self.claude.saved(Ok(path));
+        self.claude.saved(path);
         self.agents.changes.saved(path);
         self.saved_one(ctx);
     }
@@ -735,10 +789,11 @@ impl Window {
         }
         let doing = |what| Command::Do(what);
         match act {
-            Act::New => self.send(doing(Do::New)),
             Act::Open => self.wanted = Some(Purpose::OpenFile),
             Act::OpenFolder => self.wanted = Some(Purpose::OpenFolder),
             Act::RecentFolders => self.list(ctx, List::RecentFolders),
+            Act::Do(what) => self.send(doing(what)),
+            Act::Panel(what) => self.toggle_panel(ctx, what),
             Act::NewWindow => self.wanted = Some(Purpose::NewWindow),
             Act::CloseWindow => self.quit(ctx, false),
             Act::AddFolder => self.wanted = Some(Purpose::AddFolder),
@@ -746,25 +801,12 @@ impl Window {
             Act::Save if self.active_tab().is_some_and(|t| t.path.is_none()) => self.wanted = Some(Purpose::SaveAs),
             Act::Save => self.send(doing(Do::Save)),
             Act::SaveAs => self.wanted = Some(Purpose::SaveAs),
-            Act::SaveAll => self.send(doing(Do::SaveAll)),
             Act::Close => self.close_editor(),
-            Act::Undo => self.send(doing(Do::Undo)),
-            Act::Redo => self.send(doing(Do::Redo)),
-            Act::Cut => self.send(doing(Do::Cut)),
-            Act::Copy => self.send(doing(Do::Copy)),
             Act::Paste => {
                 if let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
                     self.send(Command::Paste(text));
                 }
             }
-            Act::SelectAll => self.send(doing(Do::SelectAll)),
-            Act::Find => self.send(doing(Do::Find)),
-            Act::FindNext => self.send(doing(Do::FindNext)),
-            Act::FindPrevious => self.send(doing(Do::FindPrevious)),
-            Act::FindInFiles => self.send(doing(Do::Grep)),
-            Act::AddMatch => self.send(doing(Do::AddMatch)),
-            Act::CursorAbove => self.send(doing(Do::CursorAbove)),
-            Act::CursorBelow => self.send(doing(Do::CursorBelow)),
             Act::SideBar => {
                 self.explorer.visible = !self.explorer.visible;
                 if self.focus == Focus::Side && !self.explorer.visible {
@@ -773,59 +815,22 @@ impl Window {
             }
             Act::Explorer => self.toggle_side(SideView::Explorer),
             Act::SourceControl => self.toggle_side(SideView::Git),
-            Act::Outline => self.toggle_panel(ctx, Panel::Outline(Pane::Toggle)),
-            Act::Preview => self.toggle_panel(ctx, Panel::Preview { beside: false }),
-            Act::PreviewBeside => self.toggle_panel(ctx, Panel::Preview { beside: true }),
-            Act::Panel => self.toggle_panel(ctx, Panel::Bottom),
-            Act::Problems => self.toggle_panel(ctx, Panel::Problems),
-            Act::GitOutput => self.toggle_panel(ctx, Panel::GitOutput),
-            Act::Terminal => self.toggle_panel(ctx, Panel::Terminal),
-            Act::NewTerminal => self.toggle_panel(ctx, Panel::NewTerminal),
             Act::NextTerminal => self.step_terminal(1),
             Act::PreviousTerminal => self.step_terminal(-1),
             Act::CloseTerminal => self.close_current_terminal(),
-            Act::Agent => self.toggle_panel(ctx, Panel::Agent),
-            Act::MaximizeAgent => self.toggle_panel(ctx, Panel::MaximizeAgent),
-            Act::SendToAgent => self.toggle_panel(ctx, Panel::SendToAgent(None)),
             Act::ZoomIn => self.set_zoom(ctx, self.zoom + 1.0),
             Act::ZoomOut => self.set_zoom(ctx, self.zoom - 1.0),
             Act::ActualSize => self.set_zoom(ctx, 0.0),
-            Act::GoToFile => self.send(doing(Do::Files)),
-            Act::Commands => self.send(doing(Do::List(List::Commands))),
-            Act::RecentFiles => self.send(doing(Do::List(List::RecentFiles))),
-            Act::Marks => self.send(doing(Do::List(List::Marks))),
             Act::FileHistory => self.list(ctx, List::FileHistory),
             Act::LineHistory => self.list(ctx, List::LineHistory),
+            Act::ReplaceInFiles => self.type_replace(None),
             Act::Themes => self.list(ctx, List::Themes),
-            Act::Definition => self.send(doing(Do::Definition)),
-            Act::TypeDefinition => self.send(doing(Do::TypeDefinition)),
-            Act::Declaration => self.send(doing(Do::Declaration)),
-            Act::References => self.send(doing(Do::References)),
-            Act::Symbols => self.send(doing(Do::Symbols)),
-            Act::ProjectSymbols => self.send(doing(Do::ProjectSymbols)),
-            Act::GoToProblem => self.send(doing(Do::Problems)),
-            Act::CodeActions => self.send(doing(Do::Actions)),
-            Act::InlayHints => self.send(doing(Do::Hints)),
             // (The keys are the text's.)
             Act::NextKeys if self.diff.is_some() || self.agent_maximized() => {}
             Act::NextKeys => {
                 self.set_focus(Focus::Editor);
                 self.send(doing(Do::NextKeys));
             }
-            Act::NextProblem => self.send(doing(Do::NextProblem)),
-            Act::PreviousProblem => self.send(doing(Do::PreviousProblem)),
-            Act::NextChange => self.send(doing(Do::NextChange)),
-            Act::PreviousChange => self.send(doing(Do::PreviousChange)),
-            Act::StageChange => self.send(doing(Do::StageChange)),
-            Act::UndoChange => self.send(doing(Do::UndoChange)),
-            Act::NextTab => self.send(doing(Do::NextTab)),
-            Act::PreviousTab => self.send(doing(Do::PreviousTab)),
-            Act::Fold => self.send(doing(Do::Fold)),
-            Act::Unfold => self.send(doing(Do::Unfold)),
-            Act::FoldAll => self.send(doing(Do::FoldAll)),
-            Act::UnfoldAll => self.send(doing(Do::UnfoldAll)),
-            Act::SplitRight => self.send(doing(Do::SplitRight)),
-            Act::SplitDown => self.send(doing(Do::SplitDown)),
             Act::EqualSplits => self.send(Command::BalanceSplits(None)),
             Act::CloseOtherSplits => {
                 let Some(frame) = &self.frame else { return };
@@ -840,18 +845,19 @@ impl Window {
     fn item_state(&self, ctx: &egui::Context, act: Act) -> ItemState {
         let selecting = matches!(self.mode(), Mode::Visual | Mode::VisualLine | Mode::VisualBlock);
         let enabled = match act {
-            Act::Copy if self.copies_message(ctx) => true,
-            Act::Copy if self.page_has_selection(ctx) => true,
-            Act::Preview | Act::PreviewBeside => self.active().is_some_and(|v| self.pages.get(v.view).is_some() || self.is_markdown(v.file)),
-            Act::Copy if self.focus == Focus::Diff || self.focus.in_terminal() => true,
-            Act::Cut | Act::Copy => selecting || self.focus == Focus::Side || self.field_has_keyboard(ctx),
+            Act::Do(Do::Copy) if self.copies_message(ctx) => true,
+            Act::Do(Do::Copy) if self.page_has_selection(ctx) => true,
+            Act::Panel(Panel::Preview { beside: false }) | Act::Panel(Panel::Preview { beside: true }) => self.active().is_some_and(|v| self.pages.get(v.view).is_some() || self.is_markdown(v.file)),
+            Act::Do(Do::Copy) if self.focus == Focus::Diff || self.focus.in_terminal() => true,
+            Act::Do(Do::Cut | Do::Copy) => selecting || self.focus == Focus::Side || self.field_has_keyboard(ctx),
             Act::EqualSplits | Act::CloseOtherSplits => self.frame.as_ref().is_some_and(|f| f.views.len() > 1),
-            Act::NextTab | Act::PreviousTab => self.tabs.len() > 1,
+            Act::Do(Do::NextTab | Do::PreviousTab) => self.tabs.len() > 1,
+            Act::Do(Do::NextFound | Do::PreviousFound) => !self.bottom.panel.found.model.items().is_empty(),
             Act::NextKeys => self.diff.is_none() && !self.agent_maximized(),
             Act::NextTerminal | Act::PreviousTerminal => self.bottom.panel.tabs.tabs.len() > 1,
             Act::CloseTerminal => !self.bottom.panel.tabs.tabs.is_empty(),
-            Act::Agent | Act::MaximizeAgent | Act::SendToAgent => self.config.agent.enabled,
-            Act::Outline => self.config.outline.enabled,
+            Act::Panel(Panel::Agent) | Act::Panel(Panel::MaximizeAgent) | Act::Panel(Panel::SendToAgent(None)) => self.config.agent.enabled,
+            Act::Panel(Panel::Outline(Pane::Toggle)) => self.config.outline.enabled,
             _ => true,
         };
         let shows = |side| Some(self.explorer.visible && self.side == side);
@@ -860,15 +866,16 @@ impl Window {
             Act::SideBar => Some(self.explorer.visible),
             Act::Explorer => shows(SideView::Explorer),
             Act::SourceControl => shows(SideView::Git),
-            Act::Preview => Some(self.active().is_some_and(|v| self.pages.get(v.view).is_some())),
-            Act::Outline => Some(self.explorer.outline_enabled && OutlineState::of(&self.explorer, self.side).is_open()),
-            Act::InlayHints => Some(self.frame.as_ref().is_some_and(|f| f.inlay_hints)),
-            Act::Panel => Some(self.bottom.panel.shown),
-            Act::Problems => panel(View::Problems),
-            Act::GitOutput => panel(View::Git),
-            Act::Terminal => panel(View::Terminals),
-            Act::Agent => Some(self.config.agent.enabled && self.agents.panel.shown),
-            Act::MaximizeAgent => Some(self.agent_maximized()),
+            Act::Panel(Panel::Preview { beside: false }) => Some(self.active().is_some_and(|v| self.pages.get(v.view).is_some())),
+            Act::Panel(Panel::Outline(Pane::Toggle)) => Some(self.explorer.outline_enabled && OutlineState::of(&self.explorer, self.side).is_open()),
+            Act::Do(Do::Hints) => Some(self.frame.as_ref().is_some_and(|f| f.inlay_hints)),
+            Act::Panel(Panel::Bottom) => Some(self.bottom.panel.shown),
+            Act::Panel(Panel::Problems) => panel(View::Problems),
+            Act::Panel(Panel::Found(Pane::Toggle)) => panel(View::Found),
+            Act::Panel(Panel::GitOutput) => panel(View::Git),
+            Act::Panel(Panel::Terminal) => panel(View::Terminals),
+            Act::Panel(Panel::Agent) => Some(self.config.agent.enabled && self.agents.panel.shown),
+            Act::Panel(Panel::MaximizeAgent) => Some(self.agent_maximized()),
             _ => None,
         };
         ItemState { enabled, checked }
@@ -902,12 +909,12 @@ impl Window {
         };
         if self.dialog.is_some() {
             ui::file_dialog::edit(edit);
-        } else if self.field_has_keyboard(ctx) || self.focus.in_terminal() || (act == Act::Copy && ((self.focus == Focus::Side && self.side == SideView::Explorer) || self.copies_message(ctx) || self.page_has_selection(ctx))) {
+        } else if self.field_has_keyboard(ctx) || self.focus.in_terminal() || (act == Act::Do(Do::Copy) && ((self.focus == Focus::Side && self.side == SideView::Explorer) || self.copies_message(ctx) || self.page_has_selection(ctx))) {
             // The field gets it as it would the keys.
             let key = |key, shift| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers { mac_cmd: true, command: true, shift, ..Default::default() } };
             let event = match act {
-                Act::Copy => egui::Event::Copy,
-                Act::Cut => egui::Event::Cut,
+                Act::Do(Do::Copy) => egui::Event::Copy,
+                Act::Do(Do::Cut) => egui::Event::Cut,
                 Act::Paste => {
                     let Ok(mut clipboard) = arboard::Clipboard::new() else { return };
                     // (A terminal gets the names of copied files. An image is an empty paste, which
@@ -920,8 +927,8 @@ impl Window {
                         _ => return,
                     }
                 }
-                Act::SelectAll => key(egui::Key::A, false),
-                Act::Undo => key(egui::Key::Z, false),
+                Act::Do(Do::SelectAll) => key(egui::Key::A, false),
+                Act::Do(Do::Undo) => key(egui::Key::Z, false),
                 _ => key(egui::Key::Z, true),
             };
             ctx.input_mut(|i| i.events.push(event));
@@ -958,6 +965,14 @@ impl Window {
         self.close_diff();
         self.reveal_text();
         self.set_focus(Focus::Editor);
+    }
+
+    /// `:Log`
+    fn open_log(&mut self) {
+        match self.folders.log() {
+            log if log.is_file() => self.open_file(log, None),
+            log => self.complain(&format!("There is nothing in {} yet", self.folders.show(&log))),
+        }
     }
 
     /// Open a file in the active split, with the keyboard.
@@ -998,7 +1013,9 @@ impl Window {
         self.follow_bars(&ctx);
         self.follow_focus(&ctx);
         self.poll_dialog(&ctx);
-        self.take_keys(&ctx);
+        if self.take_keys(&ctx) {
+            self.hear_soon(&ctx);
+        }
         let theme = PopupTheme::from_editor(&self.editor);
         if self.egui_theme != Some(theme) {
             // (Whatever the system's appearance is.)
@@ -1121,6 +1138,13 @@ impl Window {
 
 /// What a file without a name is called.
 const NO_NAME: &str = "Untitled";
+
+/// How long a frame waits for what was typed in it to be done. (The engine needs under a
+/// millisecond, but in a large file; a frame has 8 at the least.)
+const SOON: Duration = Duration::from_millis(4);
+
+/// How long the engine may be at one thing until it counts as hanging.
+const STUCK: Duration = Duration::from_secs(5);
 
 /// The config's theme, or Eshvi's own and what is wrong with that one.
 fn load_theme(folders: &Folders, config: &Config) -> (Theme, Option<String>) {

@@ -24,7 +24,7 @@ pub mod model;
 mod paint;
 pub mod source;
 #[cfg(test)]
-mod testing;
+pub(crate) mod testing;
 #[cfg(test)]
 mod tests;
 mod typing;
@@ -88,6 +88,8 @@ pub enum Action {
     Edit(Edit),
     /// The user begins to type in this file. (Where that can't be written, `forget_typing`.)
     Typing { path: String },
+    /// Replace all that is still in the view.
+    ReplaceAll,
     /// `:` was pressed: the editor's command line.
     Command,
 }
@@ -113,6 +115,10 @@ impl Rows {
             Rows::Unified(r) => r.len(),
             Rows::Split(r) => r.len(),
         }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     fn change_starts(&self) -> Vec<usize> {
@@ -1039,7 +1045,8 @@ impl DiffView {
             Key::Colon if !m.ctrl && !m.mac_cmd && !m.alt => return Some(Action::Command),
             Key::Semicolon if m.shift && !m.ctrl && !m.mac_cmd && !m.alt => return Some(Action::Command),
             Key::R if !m.any() && self.mode == Mode::Agents => return self.act_key(Do::Revert, armed),
-            Key::R if !m.any() && self.mode == Mode::Proposal => return self.act_key(Do::LeaveOut, armed),
+            Key::A if !m.any() && self.mode == Mode::Replace => return Some(Action::ReplaceAll),
+            Key::R if !m.any() && self.mode.is_planned() => return self.act_key(Do::LeaveOut, armed),
             Key::A if !m.any() && self.mode == Mode::Proposal => return self.act_key(Do::AcceptEdit, armed),
             Key::Minus if !m.any() && matches!(self.mode, Mode::Stage | Mode::Unstage) => {
                 let what = if self.mode == Mode::Stage { Do::Stage } else { Do::Unstage };

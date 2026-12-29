@@ -619,7 +619,6 @@ impl AgentPanel {
     /// the user's startup files set (PATH from .bashrc, as in a terminal they'd start it from),
     /// not only the app's own environment. `status_dir`: `agent_status::dir`; `columns`: `[agent]
     /// width`.
-    #[allow(clippy::too_many_arguments)]
     pub fn prepare(&mut self, ctx: &Context, status_dir: &Path, tool: &Tool, extra: &[String], cwd: PathBuf, others: &[PathBuf], shell: Vec<String>, columns: u32) -> Start {
         // Claude Code reports its state through hooks (`agent_status`): its settings, and the
         // file it writes to for this agent. The others keep the output rule.

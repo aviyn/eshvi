@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use ed_proto::{Command, Pos};
+use ed_proto::{Command, Do, Pos, Swap};
 use egui::{Event, Key, Modifiers, Rect};
 use ui::diff_view::{self, Action, Coloring, DiffColors, DiffView, Edit, Look, Mode, Options, Request};
 use ui::focus::Focus;
@@ -20,6 +20,8 @@ pub struct Diff {
     under: Option<PathBuf>,
     /// It is an edit that an agent waits for an answer about (`claude.rs`).
     pub proposal: Option<u64>,
+    /// It is what `:Replace` would do (`replace.rs`), as it is to be done.
+    pub swaps: Option<Vec<Swap>>,
     /// `:` was typed in it: the command line has the keyboard (`true`), or will have.
     command: Option<bool>,
 }
@@ -34,7 +36,7 @@ impl Window {
         let options = Options { layout: self.diff_layout, context: self.config.diff.context, split: self.diff_split, ..Options::default() };
         let mut view = DiffView::new(request, options, super::repaint(ctx));
         view.writable = true;
-        self.diff = Some(Diff { view, under: self.active_path(), proposal: None, command: None });
+        self.diff = Some(Diff { view, under: self.active_path(), proposal: None, swaps: None, command: None });
         self.set_focus(Focus::Diff);
         self.diff_opened = true;
         ctx.request_repaint();
@@ -69,7 +71,7 @@ impl Window {
     pub(super) fn typing_done(&mut self) -> bool {
         let Some(diff) = &mut self.diff else { return true };
         if let Some(Action::Edit(edit)) = diff.view.finish_typing() {
-            if !self.change_proposal(&edit) {
+            if !self.change_proposal(&edit) && !self.change_replacing(&edit) {
                 self.diff_edit(edit);
             }
         }
@@ -92,30 +94,30 @@ impl Window {
         let Some(diff) = &mut self.diff else { return false };
         if diff.view.is_typing() {
             match act {
-                Act::Undo | Act::Redo => diff.view.undo_typing(act == Act::Undo),
+                Act::Do(Do::Undo | Do::Redo) => diff.view.undo_typing(act == Act::Do(Do::Undo)),
                 Act::Paste => {
                     if let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
                         diff.view.paste(&text);
                     }
                 }
                 Act::Save => drop(self.typing_done()),
-                Act::Cut | Act::SelectAll => {}
-                Act::Copy => ctx.copy_text(diff.view.selected_text().unwrap_or_default()),
+                Act::Do(Do::Cut | Do::SelectAll) => {}
+                Act::Do(Do::Copy) => ctx.copy_text(diff.view.selected_text().unwrap_or_default()),
                 // (They are about the changes as they are.)
-                Act::Find | Act::NextChange | Act::PreviousChange | Act::Close => return !self.typing_done() || self.act_in_diff(ctx, act),
+                Act::Do(Do::Find | Do::NextChange | Do::PreviousChange) | Act::Close => return !self.typing_done() || self.act_in_diff(ctx, act),
                 _ => return false,
             }
             return true;
         }
         match act {
-            Act::Find => diff.view.open_find(),
-            Act::FindNext => diff.view.find_step(true),
-            Act::FindPrevious => diff.view.find_step(false),
-            Act::NextChange => diff.view.goto_change(true),
-            Act::PreviousChange => diff.view.goto_change(false),
+            Act::Do(Do::Find) => diff.view.open_find(),
+            Act::Do(Do::FindNext) => diff.view.find_step(true),
+            Act::Do(Do::FindPrevious) => diff.view.find_step(false),
+            Act::Do(Do::NextChange) => diff.view.goto_change(true),
+            Act::Do(Do::PreviousChange) => diff.view.goto_change(false),
             // (The file under the view isn't seen now. Its own keys stage and discard.)
-            Act::StageChange | Act::UndoChange => {}
-            Act::Copy => {
+            Act::Do(Do::StageChange | Do::UndoChange) => {}
+            Act::Do(Do::Copy) => {
                 if let Some(text) = diff.view.selected_text() {
                     ctx.copy_text(text);
                 }
@@ -130,7 +132,7 @@ impl Window {
     pub(super) fn diff_key(&mut self, ctx: &egui::Context, event: &Event) -> bool {
         if let Some(diff) = self.diff.as_mut().filter(|d| d.view.is_typing()) {
             if *event == Event::Copy {
-                return self.act_in_diff(ctx, Act::Copy);
+                return self.act_in_diff(ctx, Act::Do(Do::Copy));
             }
             if matches!(event, Event::Key { key: Key::Escape, pressed: true, .. }) {
                 self.messages.dismiss_all(&mut self.editor);
@@ -152,7 +154,7 @@ impl Window {
                 }
                 true
             }
-            Event::Copy => self.act_in_diff(ctx, Act::Copy),
+            Event::Copy => self.act_in_diff(ctx, Act::Do(Do::Copy)),
             _ => false,
         }
     }
@@ -184,7 +186,7 @@ impl Window {
             }
             Action::Typing { path } => {
                 // (The file is written when it is done: changes that aren't saved would be in its way.)
-                let top = self.diff.as_ref().filter(|d| d.proposal.is_none()).map(|d| d.view.top.clone());
+                let top = self.diff.as_ref().filter(|d| !d.view.mode.is_planned()).map(|d| d.view.top.clone());
                 if top.is_some_and(|top| self.would_lose(&top, std::iter::once(&path))) {
                     if let Some(diff) = &mut self.diff {
                         diff.view.forget_typing();
@@ -198,7 +200,8 @@ impl Window {
                 self.focus = Focus::Editor;
                 self.send(Command::Keys(":".into()));
             }
-            Action::Edit(edit) if self.edit_proposal(ctx, &edit) => {}
+            Action::ReplaceAll => self.replace_shown(),
+            Action::Edit(edit) if self.edit_proposal(ctx, &edit) || self.change_replacing(&edit) => {}
             Action::Edit(edit) => self.diff_edit(edit),
         }
     }

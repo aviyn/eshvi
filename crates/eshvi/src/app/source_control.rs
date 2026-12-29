@@ -17,7 +17,7 @@ use super::Window;
 pub struct SourceControl {
     pub view: ScmView,
     status: GitStatusWorker,
-    ops: GitOpsWorker,
+    pub ops: GitOpsWorker,
     /// The folder that was asked about last.
     folder: Option<PathBuf>,
     /// Read it again now.
@@ -136,9 +136,13 @@ impl Window {
                 OpDone::Stats(commit, stats) => self.scm.view.set_stats(commit, stats),
             }
         }
-        self.scm.view.set_running(self.scm.ops.running.clone());
-        if !self.scm.ops.running.is_empty() {
-            ctx.request_repaint();
+        self.scm.view.set_running(self.scm.ops.running.clone(), self.scm.ops.long().is_some());
+    }
+
+    pub(super) fn cancel_git(&mut self) {
+        match self.scm.ops.running.is_empty() {
+            true => self.editor.push_message("wmsg", "Git isn't doing anything"),
+            false => self.scm.ops.cancel(),
         }
     }
 
@@ -205,6 +209,7 @@ impl Window {
             Action::ChooseFolder(path) => self.explorer.choose(&path),
             Action::CopyText(text) => ctx.copy_text(text),
             Action::Reveal(path) => ui::platform::reveal_in_file_manager(&path),
+            Action::CancelGit => self.cancel_git(),
             Action::ShowGitOutput => self.show_in_panel(ctx, View::Git),
             Action::SendToAgent(path) => self.send_to_agent(&[path], None)
         }

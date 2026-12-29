@@ -134,6 +134,29 @@ pub fn row_height(font_size: f32) -> f32 {
     (font_size * 1.75).round()
 }
 
+/// Which of `count` rows, `row_h` high and starting at `top`, are in `clip`, and `also` (one that
+/// has the keyboard, wherever it is).
+pub fn in_sight(clip: Rect, top: f32, row_h: f32, count: usize, also: Option<usize>) -> Vec<usize> {
+    let at = |y: f32| ((y - top) / row_h).clamp(0.0, count as f32);
+    let shown = at(clip.min.y).floor() as usize..at(clip.max.y).ceil() as usize;
+    let mut rows: Vec<usize> = shown.clone().collect();
+    match also.filter(|i| *i < count) {
+        Some(i) if i < shown.start => rows.insert(0, i),
+        Some(i) if i >= shown.end => rows.push(i),
+        _ => {}
+    }
+    rows
+}
+
+/// Leave the room of `n` rows that are out of sight. (Those after them are the same to egui
+/// whether or not these are drawn.)
+pub fn skip_rows(ui: &mut egui::Ui, n: usize, row_h: f32) {
+    if n > 0 {
+        ui.add_space(n as f32 * row_h);
+        ui.skip_ahead_auto_ids(n);
+    }
+}
+
 /// The count in the Source Control button's badge: none at 0.
 fn badge_text(count: usize) -> Option<String> {
     match count {
@@ -150,7 +173,6 @@ fn badge_text(count: usize) -> Option<String> {
 /// view keeps for its own buttons, and dropped when it has no room.
 /// The row is `height` tall (every strip's, `[layout] tab_height`).
 /// Returns the row and the view whose button was clicked.
-#[allow(clippy::too_many_arguments)]
 pub fn header(
     ui: &mut egui::Ui,
     view: SideView,
@@ -264,6 +286,20 @@ pub fn title_button(ui: &egui::Ui, colors: &ExplorerColors, row_h: f32, title: R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_rows_in_sight() {
+        let clip = Rect::from_min_max(Pos2::new(0.0, 100.0), Pos2::new(50.0, 160.0));
+        let of = |top, count, also| in_sight(clip, top, 20.0, count, also);
+        assert_eq!(of(100.0, 9, None), [0, 1, 2]);
+        assert_eq!(of(100.0, 2, None), [0, 1]);
+        assert_eq!(of(50.0, 9, None), [2, 3, 4, 5], "parts of the first and the last");
+        assert_eq!(of(50.0, 9, Some(0)), [0, 2, 3, 4, 5]);
+        assert_eq!(of(50.0, 9, Some(8)), [2, 3, 4, 5, 8]);
+        assert_eq!(of(50.0, 9, Some(9)), [2, 3, 4, 5]);
+        assert_eq!(of(300.0, 9, None), [0; 0]);
+        assert_eq!(of(-300.0, 9, None), [0; 0]);
+    }
 
     #[test]
     fn the_badge_counts_up_to_99() {

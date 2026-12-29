@@ -97,7 +97,7 @@ fn selector(action: &str) -> Option<objc2::runtime::Sel> {
 fn wait(dialog: impl Future<Output = Option<rfd::FileHandle>> + Send + 'static, tx: mpsc::Sender<Option<PathBuf>>, ctx: &egui::Context) {
     let ctx = ctx.clone();
     std::thread::spawn(move || {
-        let path = block_on(dialog).map(|f| f.path().to_path_buf());
+        let path = guard::job("the dialog for files", || block_on(dialog)).flatten().map(|f| f.path().to_path_buf());
         let _ = tx.send(path);
         ctx.request_repaint();
     });

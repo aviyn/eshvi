@@ -3,14 +3,15 @@
 //! everything that changes the repository on another (a push must not hold
 //! up the status).
 
-use std::collections::HashMap;
-use std::io::Write;
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::decorations::GitStatus;
+use crate::git_process::{self, Stop, STOPPED};
 
 /// A changed file, relative to the repository.
 #[derive(Clone, Debug, PartialEq)]
@@ -152,23 +153,17 @@ pub fn parse_status(top: &Path, out: &[u8]) -> Repo {
 
 /// The repository containing `dir`, as it is now. `None` if there is none.
 pub fn status(dir: &Path) -> Option<Repo> {
-    let top = Command::new("git").arg("-C").arg(dir).args(["rev-parse", "--show-toplevel", "--absolute-git-dir"]).output().ok()?;
-    if !top.status.success() {
-        return None;
-    }
-    let top = String::from_utf8_lossy(&top.stdout).into_owned();
+    let look = |dir: &Path, args: &[&str]| {
+        let mut cmd = git_process::looking(dir);
+        cmd.args(args);
+        git_process::look(cmd)
+    };
+    let top = look(dir, &["rev-parse", "--show-toplevel", "--absolute-git-dir"])?;
+    let top = String::from_utf8_lossy(&top).into_owned();
     let mut lines = top.lines();
     let (top, git_dir) = (PathBuf::from(lines.next()?), PathBuf::from(lines.next()?));
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(&top)
-        .args(["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let mut repo = parse_status(&top, &out.stdout);
+    let out = look(&top, &["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"])?;
+    let mut repo = parse_status(&top, &out);
     repo.operation = if git_dir.join("MERGE_HEAD").exists() {
         Operation::Merge
     } else if git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists() {
@@ -339,8 +334,9 @@ fn parse_branches(out: &str) -> Vec<Branch> {
 /// The commits of HEAD and its upstream, the branches and the remotes.
 pub fn details(top: &Path) -> Details {
     let text = |args: &[&str]| {
-        let out = Command::new("git").arg("-C").arg(top).args(args).output().ok()?;
-        out.status.success().then_some(out.stdout)
+        let mut cmd = git_process::looking(top);
+        cmd.args(args);
+        git_process::look(cmd)
     };
     let format = "--format=%H%x1f%P%x1f%an%x1f%ar%x1f%ad%x1f%s%x1f%D%x1f%b";
     let date = "--date=format:%b %-d, %Y, %-I:%M %p";
@@ -359,8 +355,7 @@ pub fn details(top: &Path) -> Details {
 
 /// A commit against its first parent (a first commit: all of it), told `how`.
 fn commit_diff(top: &Path, commit: &Commit, how: &[&str]) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(top);
+    let mut cmd = git_process::looking(top);
     match commit.parents.first() {
         Some(parent) => cmd.args(["diff", "-M"]).args(how).args([parent, &commit.oid]),
         None => cmd.args(["diff-tree", "--root", "--no-commit-id", "-r", "-M"]).args(how).arg(&commit.oid),
@@ -382,15 +377,15 @@ fn parse_numstat(out: &str) -> CommitStats {
 
 /// How much a commit changed.
 pub fn commit_stats(top: &Path, commit: &Commit) -> CommitStats {
-    let Ok(out) = commit_diff(top, commit, &["--numstat"]).output() else { return CommitStats::default() };
-    parse_numstat(&String::from_utf8_lossy(&out.stdout))
+    let Some(out) = git_process::look(commit_diff(top, commit, &["--numstat"])) else { return CommitStats::default() };
+    parse_numstat(&String::from_utf8_lossy(&out))
 }
 
 /// A commit's files.
 pub fn commit_files(top: &Path, commit: &Commit) -> Vec<Entry> {
-    let Ok(out) = commit_diff(top, commit, &["--name-status", "-z"]).output() else { return Vec::new() };
+    let Some(out) = git_process::look(commit_diff(top, commit, &["--name-status", "-z"])) else { return Vec::new() };
     let mut entries = Vec::new();
-    let mut fields = out.stdout.split(|&b| b == 0).filter(|f| !f.is_empty()).map(|f| String::from_utf8_lossy(f).into_owned());
+    let mut fields = out.split(|&b| b == 0).filter(|f| !f.is_empty()).map(|f| String::from_utf8_lossy(f).into_owned());
     while let (Some(code), Some(first)) = (fields.next(), fields.next()) {
         let status = entry_status(code.as_bytes()[0]).unwrap_or(GitStatus::Modified);
         if matches!(code.as_bytes()[0], b'R' | b'C') {
@@ -575,6 +570,8 @@ fn quote_arg(arg: &str) -> String {
 thread_local! {
     /// While `Some`, what `run_git` does on this thread is put here.
     static RECORD: std::cell::RefCell<Option<Vec<Ran>>> = const { std::cell::RefCell::new(None) };
+    /// What stops the operation that runs on this thread.
+    static STOP: std::cell::RefCell<Stop> = std::cell::RefCell::default();
 }
 
 /// Do `f`, and with it what git commands it ran on this thread (and their output).
@@ -601,23 +598,22 @@ fn record(ran: impl FnOnce() -> Ran) {
 }
 
 /// `git` in `dir`, never waiting for an answer: no terminal to ask in, an
-/// editor that accepts what it's given. `Err`: what git said.
+/// editor that accepts what it's given. It ends early if this thread's `STOP`
+/// says so. `Err`: what git said.
 fn run_git(dir: &Path, args: &[&str], input: Option<&str>) -> Result<String, String> {
-    let mut cmd = Command::new("git");
+    let stop = STOP.with(|s| s.borrow().clone());
+    // (An operation can be several commands.)
+    if stop.is_stopped() {
+        return Err(STOPPED.into());
+    }
+    let mut cmd = git_process::command(dir);
     // (Only where there are paths: with none, `stash -u` leaves untracked files.)
     if args.contains(&"--") {
         cmd.arg("--literal-pathspecs");
     }
-    cmd.arg("-C").arg(dir).args(args);
-    cmd.env("GIT_TERMINAL_PROMPT", "0").env("GIT_EDITOR", "true").env("GIT_MERGE_AUTOEDIT", "no");
-    cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.args(args).env("GIT_EDITOR", "true").env("GIT_MERGE_AUTOEDIT", "no");
     let (when, started) = (chrono::Local::now(), Instant::now());
-    let mut child = cmd.spawn().map_err(|e| format!("git doesn't run: {e}"))?;
-    if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
-        let _ = stdin.write_all(text.as_bytes());
-    }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let out = git_process::output(&mut cmd, input.map(|i| i.as_bytes().to_vec()), &stop, None).map_err(|e| format!("git doesn't run: {e}"))?;
     record(|| Ran {
         args: args.iter().map(|a| (*a).to_owned()).collect(),
         dir: dir.to_path_buf(),
@@ -630,6 +626,9 @@ fn run_git(dir: &Path, args: &[&str], input: Option<&str>) -> Result<String, Str
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     if out.status.success() {
         return Ok(stdout);
+    }
+    if stop.is_stopped() {
+        return Err(STOPPED.into());
     }
     // (A conflict is told on stdout, the rest on stderr.)
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
@@ -732,15 +731,20 @@ pub fn run(dir: &Path, op: &Op, trash: &dyn Fn(&Path) -> Result<(), String>) -> 
         Op::AddRemote { name, url } => git(&["remote", "add", name, url]),
         Op::Ignore(paths) => {
             let file = dir.join(".gitignore");
-            let mut text = std::fs::read_to_string(&file).unwrap_or_default();
-            if !text.is_empty() && !text.ends_with('\n') {
+            let failed = |e: std::io::Error| format!("Could not write .gitignore: {e}");
+            // (Only added to: what is in it may be in any encoding.)
+            let mut open = std::fs::OpenOptions::new().read(true).append(true).create(true).open(&file).map_err(failed)?;
+            let mut old = Vec::new();
+            open.read_to_end(&mut old).map_err(failed)?;
+            let mut text = String::new();
+            if !old.is_empty() && !old.ends_with(b"\n") {
                 text.push('\n');
             }
             for path in paths {
                 text.push_str(&ignore_pattern(path));
                 text.push('\n');
             }
-            std::fs::write(&file, text).map_err(|e| format!("Could not write .gitignore: {e}"))
+            open.write_all(text.as_bytes()).map_err(failed)
         }
     }
 }
@@ -777,6 +781,9 @@ pub fn failure_message(op: &Op, why: &str, git_output: bool) -> String {
 const SEE_OUTPUT: &str = "See the Git output (⇧⌘U).";
 
 fn failure_sentence(op: &Op, why: &str) -> String {
+    if why == STOPPED {
+        return format!("{} was cancelled.", op_name(op));
+    }
     let conflicts = why.lines().filter(|l| l.contains("CONFLICT")).count();
     if conflicts > 0 {
         let files = if conflicts == 1 { "1 file".to_owned() } else { format!("{conflicts} files") };
@@ -869,15 +876,19 @@ impl GitStatusWorker {
                         let (details, reload) = (req.details || next.details, req.reload || next.reload);
                         req = StatusRequest { details, reload, ..next };
                     }
-                    let repo = status(&req.dir);
-                    let details = repo.as_ref().filter(|_| req.details).and_then(|r| {
-                        let key = (r.top.clone(), r.head.clone(), r.ahead, r.behind);
-                        if !req.reload && read_for.as_ref() == Some(&key) {
-                            return None;
-                        }
-                        read_for = Some(key);
-                        Some(details(&r.top))
+                    let looked = guard::job("git's status", || {
+                        let repo = status(&req.dir);
+                        let details = repo.as_ref().filter(|_| req.details).and_then(|r| {
+                            let key = (r.top.clone(), r.head.clone(), r.ahead, r.behind);
+                            if !req.reload && read_for.as_ref() == Some(&key) {
+                                return None;
+                            }
+                            read_for = Some(key);
+                            Some(details(&r.top))
+                        });
+                        (repo, details)
                     });
+                    let Some((repo, details)) = looked else { continue };
                     if res_tx.send(StatusResult::Status(repo, details)).is_err() {
                         break;
                     }
@@ -907,7 +918,7 @@ impl GitStatusWorker {
 
 /// What the operations thread is asked.
 enum OpRequest {
-    Run(PathBuf, Op),
+    Run(PathBuf, Op, Stop),
     Files(PathBuf, Commit),
     Stats(PathBuf, Commit),
 }
@@ -922,37 +933,56 @@ pub enum OpDone {
     Stats(String, CommitStats),
 }
 
+/// How long an operation runs until it can be cancelled, and quitting asks about it.
+const LONG: Duration = Duration::from_secs(1);
+
 /// Runs what changes the repository, one thing at a time, in the order asked.
 pub struct GitOpsWorker {
     requests: mpsc::Sender<OpRequest>,
     results: mpsc::Receiver<OpDone>,
     /// Operations asked for and not finished, oldest first.
     pub running: Vec<&'static str>,
+    /// Since when the first of them runs.
+    since: Instant,
+    /// What stops each of them.
+    stops: VecDeque<Stop>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl GitOpsWorker {
     pub fn new(wake: impl Fn() + Send + 'static) -> Self {
         let (req_tx, req_rx) = mpsc::channel::<OpRequest>();
         let (res_tx, res_rx) = mpsc::channel();
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("git-ops".into())
             .spawn(move || {
                 while let Ok(req) = req_rx.recv() {
-                    let mut done = Vec::new();
-                    match req {
-                        OpRequest::Run(dir, op) => {
-                            // (Read before the reset: it's what the box gets back.)
-                            let undone = (op == Op::UndoCommit).then(|| last_message(&dir));
-                            let (result, ran) = recording(|| run(&dir, &op, &crate::trash_can::move_to_trash));
-                            let ok = result.is_ok();
-                            done.push(OpDone::Ran(op, result, ran));
-                            if let (true, Some(Some(message))) = (ok, undone) {
-                                done.push(OpDone::Undone(message));
+                    // What there is to say when it goes wrong.
+                    let sorry = match &req {
+                        OpRequest::Run(_, op, _) => OpDone::Ran(op.clone(), Err("Something went wrong in Eshvi itself".into()), Vec::new()),
+                        OpRequest::Files(_, commit) => OpDone::Files(commit.oid.clone(), Vec::new()),
+                        OpRequest::Stats(_, commit) => OpDone::Stats(commit.oid.clone(), CommitStats::default()),
+                    };
+                    let done = guard::job("git", || {
+                        let mut done = Vec::new();
+                        match req {
+                            OpRequest::Run(dir, op, stop) => {
+                                STOP.with(|s| *s.borrow_mut() = stop);
+                                // (Read before the reset: it's what the box gets back.)
+                                let undone = (op == Op::UndoCommit).then(|| last_message(&dir));
+                                let (result, ran) = recording(|| run(&dir, &op, &crate::trash_can::move_to_trash));
+                                let ok = result.is_ok();
+                                done.push(OpDone::Ran(op, result, ran));
+                                if let (true, Some(Some(message))) = (ok, undone) {
+                                    done.push(OpDone::Undone(message));
+                                }
                             }
+                            OpRequest::Files(top, commit) => done.push(OpDone::Files(commit.oid.clone(), commit_files(&top, &commit))),
+                            OpRequest::Stats(top, commit) => done.push(OpDone::Stats(commit.oid.clone(), commit_stats(&top, &commit))),
                         }
-                        OpRequest::Files(top, commit) => done.push(OpDone::Files(commit.oid.clone(), commit_files(&top, &commit))),
-                        OpRequest::Stats(top, commit) => done.push(OpDone::Stats(commit.oid.clone(), commit_stats(&top, &commit))),
-                    }
+                        done
+                    });
+                    let done = done.unwrap_or_else(|| vec![sorry]);
                     if done.into_iter().any(|d| res_tx.send(d).is_err()) {
                         break;
                     }
@@ -960,12 +990,29 @@ impl GitOpsWorker {
                 }
             })
             .expect("git operations thread");
-        Self { requests: req_tx, results: res_rx, running: Vec::new() }
+        Self { requests: req_tx, results: res_rx, running: Vec::new(), since: Instant::now(), stops: VecDeque::new(), thread: Some(thread) }
     }
 
     pub fn run(&mut self, dir: &Path, op: Op) {
+        let stop = Stop::default();
+        if self.running.is_empty() {
+            self.since = Instant::now();
+        }
         self.running.push(op.label());
-        let _ = self.requests.send(OpRequest::Run(dir.to_path_buf(), op));
+        self.stops.push_back(stop.clone());
+        let _ = self.requests.send(OpRequest::Run(dir.to_path_buf(), op, stop));
+    }
+
+    /// The operation that runs, if it takes longer than most do.
+    pub fn long(&self) -> Option<&'static str> {
+        self.running.first().copied().filter(|_| self.since.elapsed() >= LONG)
+    }
+
+    /// Stop the operation that runs. Those after it go on.
+    pub fn cancel(&self) {
+        if let Some(stop) = self.stops.front() {
+            stop.stop();
+        }
     }
 
     pub fn files(&self, top: &Path, commit: Commit) {
@@ -981,9 +1028,29 @@ impl GitOpsWorker {
         for d in &done {
             if matches!(d, OpDone::Ran(..)) && !self.running.is_empty() {
                 self.running.remove(0);
+                self.stops.pop_front();
+                self.since = Instant::now();
             }
         }
         done
+    }
+}
+
+impl Drop for GitOpsWorker {
+    /// With the window, what git still does for it ends: nobody would hear of it, nor could stop it.
+    fn drop(&mut self) {
+        // (The app may end next, and git has to be ended before. A quick one gets its time.)
+        self.requests = mpsc::channel().0;
+        let running = |s: &Self| !s.stops.is_empty() && s.thread.as_ref().is_some_and(|t| !t.is_finished());
+        let wait = |time: Duration| {
+            let until = Instant::now() + time;
+            while running(self) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(LONG.saturating_sub(self.since.elapsed()));
+        self.stops.iter().for_each(Stop::stop);
+        wait(Duration::from_secs(3));
     }
 }
 
@@ -1598,6 +1665,83 @@ u UU N... 100644 100644 100644 100644 a b c fight.rs\0\
         ok(&f.me, Op::Ignore(vec!["wip.txt".into()]));
         let paths: Vec<String> = f.repo().changes.iter().map(|e| e.path.clone()).collect();
         assert_eq!(paths, [".gitignore", "a.txt"]);
+    }
+
+    #[test]
+    fn ignoring_only_adds_to_the_file() {
+        let f = Fixture::new("ignore-bytes");
+        // (Latin-1, and no line break at the end.)
+        std::fs::write(f.me.join(".gitignore"), b"caf\xe9\n*.o").unwrap();
+        ok(&f.me, Op::Ignore(vec!["u.txt".into()]));
+        assert_eq!(std::fs::read(f.me.join(".gitignore")).unwrap(), b"caf\xe9\n*.o\n/u.txt\n");
+        // What can't be read stays as it is.
+        std::fs::remove_file(f.me.join(".gitignore")).unwrap();
+        std::fs::create_dir(f.me.join(".gitignore")).unwrap();
+        assert!(run(&f.me, &Op::Ignore(vec!["u.txt".into()]), &no_trash).unwrap_err().starts_with("Could not write .gitignore"));
+    }
+
+    /// (Git writes down what `status` found, unless it is told not to: with the index locked.)
+    #[test]
+    fn looking_leaves_the_index_alone() {
+        let f = Fixture::new("no-lock");
+        let index = f.me.join(".git/index");
+        // The file is as it was, but newer than the index says.
+        let text = std::fs::read(f.me.join("a.txt")).unwrap();
+        std::thread::sleep(Duration::from_millis(1100));
+        std::fs::write(f.me.join("a.txt"), text).unwrap();
+        let before = std::fs::read(&index).unwrap();
+        assert!(f.repo().changes.is_empty());
+        details(&f.me);
+        assert!(std::fs::read(&index).unwrap() == before, "the index was written");
+        sh(&f.me, &["status"]);
+        assert!(std::fs::read(&index).unwrap() != before, "git itself does (or this shows nothing)");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_that_hangs_is_cancelled() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new("cancel");
+        let hook = f.me.join(".git/hooks/pre-commit");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\ntouch \"$PWD/began\"\nsleep 60\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(f.me.join("b.txt"), "b\n").unwrap();
+        let mut worker = GitOpsWorker::new(|| {});
+        let began = || {
+            let until = Instant::now() + Duration::from_secs(20);
+            while !f.me.join("began").exists() {
+                assert!(Instant::now() < until, "the hook doesn't run");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let commit = || Op::Commit { message: "never".into(), amend: false, stage_all: true, then: After::Push };
+        worker.run(&f.me, commit());
+        worker.run(&f.me, Op::UnstageAll);
+        began();
+        assert_eq!((worker.long(), worker.running.len()), (None, 2));
+        std::thread::sleep(LONG);
+        assert_eq!(worker.long(), Some("Committing"));
+        worker.cancel();
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut done = Vec::new();
+        while !worker.running.is_empty() && Instant::now() < until {
+            done.extend(worker.poll());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // It ended, nothing was committed, no lock is left, and what came after it was done.
+        let results: Vec<_> = done.iter().filter_map(|d| if let OpDone::Ran(op, result, _) = d { Some((op, result.clone())) } else { None }).collect();
+        assert_eq!(results, [(&commit(), Err(STOPPED.to_owned())), (&Op::UnstageAll, Ok(()))]);
+        assert_eq!(failure_message(&commit(), STOPPED, false), "Commit was cancelled.");
+        assert!(!f.me.join(".git/index.lock").exists());
+        assert_eq!(sh(&f.me, &["log", "--format=%s"]).lines().next(), Some("first"));
+        // One that runs when the window goes ends with it.
+        std::fs::remove_file(f.me.join("began")).unwrap();
+        worker.run(&f.me, commit());
+        began();
+        let started = Instant::now();
+        drop(worker);
+        assert!(started.elapsed() < Duration::from_secs(4) && !f.me.join(".git/index.lock").exists());
     }
 
     #[test]

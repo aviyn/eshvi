@@ -58,7 +58,7 @@ impl Default for Look {
 
 /// `indent` and `look` are for files and splits to come; each has its own, which `:set`
 /// changes too.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
     pub indent: Indent,
     pub look: Look,
@@ -67,6 +67,8 @@ pub struct Options {
     pub hlsearch: bool,
     /// How many rows are kept above and below the cursor.
     pub scrolloff: u32,
+    /// How wide `gq` and `gw` make lines; 0 is 79.
+    pub textwidth: u32,
     /// `:vsplit` and `:split` put the new one at the right, and below.
     pub splitright: bool,
     pub splitbelow: bool,
@@ -74,6 +76,8 @@ pub struct Options {
     pub clipboard: bool,
     /// The bracket that goes with the one at the cursor is marked.
     pub matchparen: bool,
+    /// Where else the word at the cursor is on the screen is marked.
+    pub cursorword: bool,
     /// Typing a bracket or a quote puts the closing one after the cursor.
     pub autopairs: bool,
     /// `s` and `S` jump to what is typed after them; or else they are Vim's.
@@ -86,6 +90,8 @@ pub struct Options {
     pub semantictokens: bool,
     /// How long a plugin may run, in milliseconds.
     pub plugintimeout: u32,
+    /// What `:make` runs, by the shell.
+    pub makeprg: String,
 }
 
 impl Default for Options {
@@ -97,16 +103,19 @@ impl Default for Options {
             smartcase: false,
             hlsearch: true,
             scrolloff: 0,
+            textwidth: 0,
             splitright: false,
             splitbelow: false,
             clipboard: false,
             matchparen: true,
+            cursorword: true,
             autopairs: true,
             jumplabels: true,
             keyhints: true,
             inlayhints: true,
             semantictokens: true,
             plugintimeout: 1000,
+            makeprg: "make".into(),
         }
     }
 }
@@ -123,16 +132,19 @@ const NAMES: &[(&str, &str)] = &[
     ("hlsearch", "hls"),
     ("cursorline", "cul"),
     ("scrolloff", "so"),
+    ("textwidth", "tw"),
     ("splitright", "spr"),
     ("splitbelow", "sb"),
     ("clipboard", "cb"),
     ("matchparen", "matchparen"),
+    ("cursorword", "cursorword"),
     ("autopairs", "autopairs"),
     ("jumplabels", "jumplabels"),
     ("keyhints", "keyhints"),
     ("inlayhints", "inlayhints"),
     ("semantictokens", "semantictokens"),
     ("plugintimeout", "pto"),
+    ("makeprg", "mp"),
 ];
 
 /// What an option is.
@@ -159,6 +171,7 @@ enum Value<'a> {
     Number(&'a mut u32),
     /// `clipboard`: whether it has one of the names that it can have.
     Clipboard(&'a mut bool),
+    Text(&'a mut String),
 }
 
 /// Both are the one clipboard that a Mac has.
@@ -180,6 +193,7 @@ impl Options {
         let mut setting = |name| match self.value(name) {
             Value::Flag(on) => Setting::Flag(*on),
             Value::Number(n) => Setting::Number(*n),
+            Value::Text(text) => Setting::Word(text.clone()),
             Value::Clipboard(on) => Setting::Word(if *on { CLIPBOARDS[0] } else { "" }.into()),
         };
         NAMES.iter().map(|(name, _)| (*name, setting(name))).collect()
@@ -199,14 +213,17 @@ impl Options {
             "semantictokens" => Value::Flag(&mut self.semantictokens),
             "cursorline" => Value::Flag(&mut self.look.cursorline),
             "scrolloff" => Value::Number(&mut self.scrolloff),
+            "textwidth" => Value::Number(&mut self.textwidth),
             "splitright" => Value::Flag(&mut self.splitright),
             "splitbelow" => Value::Flag(&mut self.splitbelow),
             "clipboard" => Value::Clipboard(&mut self.clipboard),
             "matchparen" => Value::Flag(&mut self.matchparen),
+            "cursorword" => Value::Flag(&mut self.cursorword),
             "autopairs" => Value::Flag(&mut self.autopairs),
             "jumplabels" => Value::Flag(&mut self.jumplabels),
             "keyhints" => Value::Flag(&mut self.keyhints),
             "plugintimeout" => Value::Number(&mut self.plugintimeout),
+            "makeprg" => Value::Text(&mut self.makeprg),
             _ => Value::Flag(&mut self.hlsearch),
         }
     }
@@ -230,11 +247,21 @@ impl Options {
             (Value::Number(number), _) if !off => {
                 let new = rest.strip_prefix(['=', ':']).and_then(|n| n.parse().ok()).ok_or_else(wrong)?;
                 // (A minute is long enough to think that Eshvi hangs.)
-                let most = if name == "plugintimeout" { 60_000 } else { 100 };
+                let most = match name {
+                    "plugintimeout" => 60_000,
+                    "textwidth" => 1000,
+                    _ => 100,
+                };
                 if new > most || (new == 0 && matches!(name, "tabstop" | "plugintimeout")) {
                     return Err(wrong());
                 }
                 *number = new;
+            }
+            (Value::Text(text), "?" | "") if !off => return Ok(Some(format!("{name}={text}"))),
+            (Value::Text(text), _) if !off => {
+                // (Blanks need no `\ ` here, but can have one, as in Vim.)
+                let new = rest.strip_prefix(['=', ':']).ok_or_else(wrong)?.replace("\\ ", " ");
+                *text = Some(new.trim()).filter(|n| !n.is_empty()).ok_or_else(wrong)?.to_owned();
             }
             (Value::Clipboard(on), "?" | "") if !off => return Ok(Some(format!("clipboard={}", if *on { CLIPBOARDS[0] } else { "" }))),
             (Value::Clipboard(on), _) if !off => {
@@ -265,7 +292,7 @@ mod tests {
             };
             assert_eq!(other.set(&different.arg(name)), Ok(None), "{name}");
         }
-        assert!(other.all().iter().zip(Options::default().all()).all(|(a, b)| *a != b));
+        assert!(other.clone().all().iter().zip(Options::default().all()).all(|(a, b)| *a != b));
         for (name, setting) in Options::default().all() {
             assert_eq!(other.set(&setting.arg(name)), Ok(None), "{name}");
         }

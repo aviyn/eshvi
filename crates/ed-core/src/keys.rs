@@ -3,7 +3,7 @@
 //! Before a command is complete, what was typed of it is in `Typing` (a register, a count, the
 //! first key of `zz`) or, once vimlet has seen a key of it, in the split's `EditingState`.
 
-use ed_proto::{Key, Pos};
+use ed_proto::{Jump, Key, Pos};
 use vimlet::{Action, Binding, BindingContext, Command, Input, InputOrigin, Lifecycle, Mode, Shape, Step, TargetRequest};
 
 use crate::file::Selected;
@@ -14,8 +14,9 @@ use crate::record::{Recorder, State};
 use crate::scripts::{Bound, Call, Kind};
 use crate::registers::Name;
 use crate::surround::{Surround, SURROUND};
+use crate::tidy::{self, LINES};
 use ed_proto::Side;
-use crate::{objects, Ask, Core, GlobalMark, OnChange, Out};
+use crate::{links, objects, Ask, Core, GlobalMark, OnChange, Out};
 
 /// How far a key got.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +49,8 @@ pub(crate) enum Prefix {
     Bracket { back: bool },
     /// `gs`
     Surround(Surround),
+    /// `Z`
+    Quit,
 }
 
 const COUNT: usize = 100_000;
@@ -109,6 +112,10 @@ pub struct Typing {
     pub column: f32,
     /// Whether the operator deletes lines as such, and so keeps the column.
     pub keep_column: bool,
+    /// The operator's motion is one that has what it deletes go to `"1`, however short it is.
+    pub far: bool,
+    /// Where the cursor was when an operator of the core's own began.
+    pub was_at: usize,
     /// Whether vimlet pasted, so that what it deleted was the text pasted over.
     pub pasting: bool,
 
@@ -146,6 +153,8 @@ pub struct Typing {
     pub call: Option<Call>,
     /// A plugin runs: it can't leave its file.
     pub confined: bool,
+    /// Inside a `:g`.
+    pub global: bool,
     /// A plugin's that can put in a snippet, which it does once it has ended: this one.
     pub may_snippet: bool,
     pub snippet: Option<String>,
@@ -334,6 +343,7 @@ impl Core {
             recorder.settle(before);
         }
         (self.keys.played, self.keys.exact, self.keys.entered) = (0, false, None);
+        self.around_shown.clear();
         // (`@@` in a macro would mean that macro itself.)
         let again = key == Key::Char('@') && self.keys.prefix == Some(Prefix::Play);
         let last = self.keys.last_macro.as_ref().filter(|m| again && m.len() == 1).and_then(|m| m.chars().next());
@@ -499,6 +509,10 @@ impl Core {
                 let did = self.put_around(*id);
                 return self.finish(did);
             }
+            if id & LINES != 0 {
+                let did = self.tidy(call);
+                return self.finish(did);
+            }
         }
         let result = self.run_script(call);
         if let Err(stopped) = &result {
@@ -590,6 +604,7 @@ impl Core {
         self.keys.column = self.column();
         self.set_operator(if let Key::Char(c) = last { c } else { '\0' });
         self.keys.operator_of = Some((id, last));
+        self.keys.was_at = self.view().cursor;
         // (vimlet knows one that does nothing itself, as this.)
         self.feed_g('q')
     }
@@ -639,7 +654,7 @@ impl Core {
     fn clear_command(&mut self) {
         let keys = &mut self.keys;
         keys.forget_begun();
-        (keys.repeating, keys.operating, keys.jump) = (false, false, None);
+        (keys.repeating, keys.operating, keys.far, keys.jump) = (false, false, false, None);
     }
 
     /// The text object of a plugin's for these keys.
@@ -740,6 +755,7 @@ impl Core {
                     return self.begin_leap(key == Key::Char('S'));
                 }
                 self.keys.operating = true;
+                self.keys.far = !after_g && matches!(key, Key::Char('%' | '(' | ')' | '`' | '/' | '?' | 'n' | 'N' | '{' | '}'));
                 let version = self.file().version;
                 let nowhere = match key {
                     Key::Char('0') => self.view().cursor == self.file().text.start(self.pos().line as usize),
@@ -765,6 +781,8 @@ impl Core {
                     Key::Char('k') if after_g => self.target(key, Target::RowUp),
                     Key::Char('e') if after_g => self.target(key, Target::BackEnd),
                     Key::Char('E') if after_g => self.target(key, Target::BackEndBig),
+                    Key::Char('*') if after_g => self.target(key, Target::PartWord),
+                    Key::Char('#') if after_g => self.target(key, Target::PartWordBefore),
                     _ if after_g => self.feed(key),
                     Key::Char('b') => self.target(key, Target::Back),
                     Key::Char('B') => self.target(key, Target::BackBig),
@@ -773,6 +791,9 @@ impl Core {
                     Key::Char('L') => self.target(key, Target::Bottom),
                     Key::Char('*') => self.target(key, Target::Word),
                     Key::Char('#') => self.target(key, Target::WordBefore),
+                    Key::Char('+') | Key::Enter => self.target(key, Target::LineBelow),
+                    Key::Char('-') => self.target(key, Target::LineAbove),
+                    Key::Char('_') => self.target(key, Target::LineHere),
                     _ => self.feed(key),
                 };
                 self.keys.nowhere |= nowhere;
@@ -816,7 +837,7 @@ impl Core {
             return self.begin_leap(key == Key::Char('S'));
         }
         self.keys.column = self.column();
-        let takes = |c: char| "dDxXcCsSyY<>JuU~rpP:".contains(c);
+        let takes = |c: char| "dDxXcCsSyY<>=JuU~rpP:".contains(c);
         if visual && (matches!(key, Key::Char(c) if takes(c)) || matches!(key, Key::Delete | Key::Backspace | Key::Text(_))) {
             self.select_hidden();
         }
@@ -834,6 +855,7 @@ impl Core {
             Key::Char('z') => Prefix::Z,
             Key::Char('g') => Prefix::G,
             Key::Char('@') => Prefix::Play,
+            Key::Char('Z') => Prefix::Quit,
             Key::Char(c @ ('[' | ']')) => Prefix::Bracket { back: c == '[' },
             Key::Ctrl('w') => Prefix::Window(None),
             Key::Char('q') => match self.keys.recording.take() {
@@ -923,8 +945,14 @@ impl Core {
                 self.view_mut().want = Some((f32::MAX, self.view().cursor));
                 return did;
             }
-            // (Not among Eshvi's commands, except in insert mode.)
-            Key::Enter => return Did::Failed,
+            Key::Char('+') | Key::Enter => return self.command(Action::Target(Target::LineBelow.request())),
+            Key::Char('-') => return self.command(Action::Target(Target::LineAbove.request())),
+            Key::Char('_') => return self.command(Action::Target(Target::LineHere.request())),
+            Key::Char('=') => return self.begin_operator(tidy::INDENT, key),
+            Key::Char('&') if !visual => {
+                let lines = self.keys.take_count().map_or(String::new(), |n| format!(".,.+{}", n - 1));
+                return self.do_line(&format!("{lines}s"));
+            }
             Key::Char(c @ ('d' | 'c' | 'y' | '<' | '>')) if !visual => {
                 self.set_operator(c);
                 return self.feed_counted(key);
@@ -985,6 +1013,10 @@ impl Core {
             Key::Char('.') => {
                 self.keys.repeating = true;
                 self.keys.operating = true;
+                // (`"1p` and then `.` puts back what was deleted before that, and so on.)
+                if let (None, Some(Name::Deleted(n @ 1..=8))) = (self.keys.register, self.keys.changed_with) {
+                    self.keys.changed_with = Some(Name::Deleted(n + 1));
+                }
                 self.keys.register = self.keys.register.or(self.keys.changed_with);
                 self.load_register();
                 let typed = self.keys.take_count();
@@ -1063,9 +1095,23 @@ impl Core {
                 self.window_key(c, count)
             }
             Prefix::Surround(so_far) => self.surround_key(so_far, c),
+            Prefix::Quit => match c {
+                'Z' => self.do_line("x"),
+                'Q' => self.do_line("q!"),
+                _ => Did::Failed,
+            },
             Prefix::Bracket { back } => match c {
                 'd' => self.ask(if back { Ask::PreviousDiagnostic } else { Ask::NextDiagnostic }),
                 'c' => self.on_change(if back { OnChange::Previous } else { OnChange::Next }),
+                'q' | 'Q' => {
+                    let count = self.keys.take_count().unwrap_or(1);
+                    self.step(match (c, back) {
+                        ('q', false) => Jump::Next(count),
+                        ('q', true) => Jump::Previous(count),
+                        (_, false) => Jump::Last,
+                        (_, true) => Jump::First,
+                    })
+                }
                 _ => Did::Failed,
             },
         }
@@ -1077,7 +1123,7 @@ impl Core {
         if !matches!(c, 'j' | 'k') {
             self.view_mut().x = None;
         }
-        if visual && matches!(c, 'u' | 'U' | '~' | 'J' | 's') {
+        if visual && matches!(c, 'u' | 'U' | '~' | 'J' | 's' | 'q' | 'w') {
             self.select_hidden();
         }
         match c {
@@ -1102,6 +1148,17 @@ impl Core {
             'j' => self.command(Action::Target(Target::RowDown.request())),
             'k' => self.command(Action::Target(Target::RowUp.request())),
             'v' => self.select_again(),
+            '*' => self.jump_target(Target::PartWord),
+            '#' => self.jump_target(Target::PartWordBefore),
+            'q' => self.begin_operator(tidy::FILL, Key::Char('q')),
+            'w' => self.begin_operator(tidy::FILL_HERE, Key::Char('w')),
+            '&' if !visual => self.do_line("%s&r"),
+            ';' | ',' => {
+                let count = self.keys.take_count().unwrap_or(1) as isize;
+                self.go_to_change(if c == ';' { -count } else { count })
+            }
+            'f' | 'F' => self.go_to_file(c == 'F', None),
+            'x' => self.go_to_link(),
             'n' | 'N' => {
                 let target = if c == 'n' { Target::Match } else { Target::MatchBefore };
                 let did = self.command(Action::SelectTarget(target.request()));
@@ -1178,6 +1235,7 @@ impl Core {
                     return Did::Failed;
                 }
             }
+            'f' | 'F' => return self.go_to_file(c == 'F', Some(self.options.side(false))),
             'o' => self.only(),
             '=' => self.splits.balance(),
             'z' => {
@@ -1196,6 +1254,86 @@ impl Core {
             _ => return Did::Failed,
         }
         Did::Done
+    }
+
+    /// Do what `text` is after `:`.
+    fn do_line(&mut self, text: &str) -> Did {
+        self.keys.exact = true;
+        match self.execute(text) {
+            Ok(()) => Did::Done,
+            Err(error) => {
+                self.complain(error);
+                Did::Failed
+            }
+        }
+    }
+
+    /// `g;` and `g,`: to where the text was changed before, and back.
+    fn go_to_change(&mut self, by: isize) -> Did {
+        match self.file_mut().changed.go(by) {
+            Ok(pos) => {
+                self.jump_to(pos);
+                Did::Done
+            }
+            Err(why) => {
+                self.complain(why);
+                Did::Failed
+            }
+        }
+    }
+
+    /// `gf`, `gF` (which goes to the line after the name, too) and `Ctrl-w f`.
+    fn go_to_file(&mut self, to_line: bool, split: Option<Side>) -> Did {
+        if !self.may("go to another file") {
+            return Did::Failed;
+        }
+        let (text, view) = (&self.file().text, self.view());
+        let found = match self.picked() {
+            Some(name) => Some((name, None)),
+            None => links::file_at(&text.line(text.line_of(view.cursor)), view.cursor - text.start(text.line_of(view.cursor))),
+        };
+        if self.view().selection.is_some() {
+            self.feed(Key::Esc);
+        }
+        let Some((name, line)) = found else {
+            self.complain("There is no file's name here");
+            return Did::Failed;
+        };
+        let line = line.filter(|_| to_line);
+        self.ask_for(Out::GoToFile { name, line, split, from: self.view().file });
+        Did::Done
+    }
+
+    /// `gx`
+    fn go_to_link(&mut self) -> Did {
+        if !self.may("open a link") {
+            return Did::Failed;
+        }
+        let text = &self.file().text;
+        let (line, cursor) = (text.line_of(self.view().cursor), self.view().cursor);
+        let found = links::link_at(&self.picked().unwrap_or(text.line(line).into_owned()), cursor - text.start(line));
+        if self.view().selection.is_some() {
+            self.feed(Key::Esc);
+        }
+        match found {
+            Some(link) => {
+                self.out.push(Out::OpenLink(link));
+                Did::Done
+            }
+            None => {
+                self.complain("There is no link here (gf goes to a file)");
+                Did::Failed
+            }
+        }
+    }
+
+    /// What is selected, if that is within a line.
+    fn picked(&self) -> Option<String> {
+        let s = self.view().selection.filter(|s| s.shape == Shape::Character)?;
+        let text = &self.file().text;
+        let (from, to) = (s.anchor.0.min(s.cursor.0), s.anchor.0.max(s.cursor.0));
+        let end = vimlet::TextSource::next_grapheme(text, to).min(text.end(text.line_of(to)));
+        Some(text.slice(from..end).trim().to_owned()).filter(|t| !t.is_empty() && !t.contains('\n'))
     }
 
     /// What goes on now jumps away from here.
@@ -1218,6 +1356,14 @@ impl Core {
         }
         let (view, file, pos) = (self.active, self.view().file, self.pos());
         self.out.push(Out::Ask { what, view, file, pos });
+        Did::Done
+    }
+
+    pub(crate) fn step(&mut self, to: Jump) -> Did {
+        if !self.may("go to another file") {
+            return Did::Failed;
+        }
+        self.out.push(Out::GoToFound(to));
         Did::Done
     }
 
@@ -1288,6 +1434,9 @@ impl Core {
             '<' => selected(true),
             '>' => selected(false),
             'A'..='Z' => self.global_marks.get(&name).filter(|m| m.file == Some(file.id)).map(|m| m.pos),
+            // (Where the text was changed last, and where the last insertion ended.)
+            '.' => file.changed.last(),
+            '^' => file.inserted,
             _ => file.marks.get(&name).copied(),
         }
     }

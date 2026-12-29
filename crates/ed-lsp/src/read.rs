@@ -330,7 +330,7 @@ pub fn tokens(value: &Value, legend: &Value, text: &Rope, encoding: Encoding) ->
     let mut wide: Option<String> = None;
     let mut length = text.line(0).len_bytes();
     let mut out = Vec::new();
-    for (i, token) in numbers.chunks_exact(5).enumerate() {
+    for (i, token) in numbers.as_chunks::<5>().0.iter().enumerate() {
         let (down, right) = (token[0] as usize, token[1] as usize);
         if down > 0 || i == 0 {
             (line, column) = (line.saturating_add(down), 0);

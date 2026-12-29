@@ -157,7 +157,8 @@ impl Window {
         // (So that it doesn't offer windows that are gone.)
         ide::remove_stale_locks(&self.folders.claude_ide());
         let panel = &mut self.agents.panel;
-        let start = panel.prepare(ctx, &status, tool, extra, cwd, &others, shell, self.config.agent.width);
+        let mut start = panel.prepare(ctx, &status, tool, extra, cwd, &others, shell, self.config.agent.width);
+        start.env.push(self.seat.env());
         match super::bottom_panel::spawn(&self.config.terminal, ctx, start.argv.clone(), start.cwd.clone(), start.env.clone(), start.size, None) {
             Ok(terminal) => Some(panel.started(terminal, tool, start, None)),
             Err(e) => {

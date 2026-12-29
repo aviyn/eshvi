@@ -19,7 +19,7 @@ function Case(line)
   delmarks A-Z
   call setcharsearch({'char': ''})
   let @/ = ''
-  for l:r in split('abcdefgz0-"', '\zs')
+  for l:r in split('abcdefgz0123456789-"', '\zs')
     call setreg(l:r, '')
   endfor
   setlocal undolevels=-1

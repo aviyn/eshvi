@@ -25,6 +25,7 @@ pub enum Do {
     DiscardFile,
     /// Take the change out of what is proposed.
     LeaveOut,
+    LeaveOutFile,
     /// Write what is proposed, or don't.
     AcceptEdit,
     RejectEdit,
@@ -43,6 +44,7 @@ impl Do {
             Do::UnstageFile => "Unstage file",
             Do::DiscardFile => "Discard file",
             Do::LeaveOut => "Leave out",
+            Do::LeaveOutFile => "Leave out file",
             Do::AcceptEdit => "Accept",
             Do::RejectEdit => "Reject",
         }
@@ -85,7 +87,8 @@ impl Do {
             Do::StageFile => "Stage the whole file",
             Do::UnstageFile => "Unstage the whole file",
             Do::DiscardFile => "Discard the whole file from the working tree (asks again)",
-            Do::LeaveOut => "Leave this change out of what is accepted",
+            Do::LeaveOut => "Leave this change out",
+            Do::LeaveOutFile => "Leave the whole file as it is",
             Do::AcceptEdit => "Write the file with these changes",
             Do::RejectEdit => "Leave the file as it is, and tell the agent so",
         };
@@ -104,7 +107,7 @@ impl Mode {
             Mode::Agents => &[Do::Revert],
             Mode::Stage => &[Do::Stage, Do::Discard],
             Mode::Unstage => &[Do::Unstage],
-            Mode::Proposal => &[Do::LeaveOut],
+            Mode::Proposal | Mode::Replace => &[Do::LeaveOut],
         }
     }
 
@@ -116,6 +119,7 @@ impl Mode {
             Mode::Stage => &[Do::StageFile, Do::DiscardFile],
             Mode::Unstage => &[Do::UnstageFile],
             Mode::Proposal => &[Do::RejectEdit, Do::AcceptEdit],
+            Mode::Replace => &[Do::LeaveOutFile],
         }
     }
 }
@@ -292,7 +296,7 @@ impl DiffView {
             return true;
         }
         let identical = s.diff().is_some_and(|d| d.is_identical());
-        !identical && (what != Do::RevertFile || s.diff().is_some())
+        !identical && (!matches!(what, Do::RevertFile | Do::LeaveOutFile) || s.diff().is_some())
     }
 
     /// The key of a button: the cursor's change (or file, for none) is acted on.
@@ -306,7 +310,7 @@ impl DiffView {
     /// edit to make. Discarding asks twice: the first press only says so.
     pub fn do_action(&mut self, what: Do, c: Cursor) -> Option<Action> {
         self.sections.get(c.section).filter(|_| self.typing.is_none())?;
-        let file_level = matches!(what, Do::RevertFile | Do::Accept | Do::StageFile | Do::UnstageFile | Do::DiscardFile | Do::AcceptEdit | Do::RejectEdit);
+        let file_level = matches!(what, Do::RevertFile | Do::LeaveOutFile | Do::Accept | Do::StageFile | Do::UnstageFile | Do::DiscardFile | Do::AcceptEdit | Do::RejectEdit);
         let change = if file_level { None } else { Some(self.change_under(c)?) };
         let op = change.as_ref().map(|(op, _)| *op);
         let here = Armed { what, section: c.section, op };
@@ -343,7 +347,7 @@ impl DiffView {
         match what {
             Do::Accept | Do::AcceptEdit => Some(Edit::Accept { path }),
             Do::RejectEdit => Some(Edit::Reject { path }),
-            Do::RevertFile => {
+            Do::RevertFile | Do::LeaveOutFile => {
                 let d = s.diff().filter(|d| !d.is_identical())?;
                 Some(Edit::Revert { path, start: 0, expect: d.new.clone(), put: d.old.clone() })
             }
@@ -437,7 +441,7 @@ impl DiffView {
         }
     }
 
-    /// What is proposed for the file at `path` is `text` now.
+    /// What is proposed for the file at `path`, or is to be there instead, is `text` now.
     pub fn propose(&mut self, path: &str, text: std::sync::Arc<str>) {
         for s in self.sections.iter_mut().filter(|s| s.spec.path == path) {
             s.spec.right = Side::Text(text.clone());

@@ -20,6 +20,14 @@ enum Part {
     CaseEnd,
 }
 
+/// The last `:s`.
+#[derive(Clone)]
+pub struct Substituted {
+    old: String,
+    new: String,
+    flags: String,
+}
+
 /// What to put for each match that is left.
 pub struct Confirm {
     /// Where they are in the text as it was, and what to put there.
@@ -42,11 +50,11 @@ fn moved(range: &Range<usize>, by: isize) -> Range<usize> {
     range.start.saturating_add_signed(by)..range.end.saturating_add_signed(by)
 }
 
-/// The parts of `/old/new/g`: up to three, at the delimiter it starts with.
-fn split(args: &str) -> Option<(String, String, &str)> {
+/// The first `N` parts of `/old/new/g`, at the delimiter it starts with, and the rest.
+pub fn split<const N: usize>(args: &str) -> Option<([String; N], &str)> {
     let delimiter = args.chars().next().filter(|c| !c.is_alphanumeric() && !matches!(c, '\\' | '"' | ' '))?;
     let mut rest = &args[delimiter.len_utf8()..];
-    let mut parts = [String::new(), String::new()];
+    let mut parts = [const { String::new() }; N];
     for part in &mut parts {
         let mut chars = rest.char_indices();
         let mut end = rest.len();
@@ -68,8 +76,7 @@ fn split(args: &str) -> Option<(String, String, &str)> {
         }
         rest = rest.get(end + delimiter.len_utf8()..).unwrap_or("");
     }
-    let [old, new] = parts;
-    Some((old, new, rest))
+    Some((parts, rest))
 }
 
 fn template(text: &str) -> Vec<Part> {
@@ -147,12 +154,62 @@ fn fill(template: &[Part], text: &Text, found: &Match) -> String {
     new
 }
 
+/// What `:Replace` does to a text: all matches in all lines, as `:%s///g` does, but with capitals
+/// that count only where the pattern has one, as in the search in files.
+pub struct Replacement {
+    pattern: search::Pattern,
+    template: Vec<Part>,
+}
+
+impl Replacement {
+    pub fn new(old: &str, new: &str) -> Result<Replacement, String> {
+        let pattern = search::compile(old, Default::default(), Case { ignore: true, smart: true })?;
+        Ok(Replacement { pattern, template: template(new) })
+    }
+
+    /// The text that a file with `contents` has once it is open: its last line has no end.
+    pub fn text(contents: &str) -> String {
+        crate::file::split(contents).0.to_text()
+    }
+
+    /// The new text, and how many matches there were; `None` without any.
+    pub fn of(&self, text: &str) -> Option<(String, usize)> {
+        let text = Text::new(text);
+        let found = self.pattern.captures(&text, 0..text.lines());
+        let (mut new, mut from) = (String::new(), 0);
+        for found in &found {
+            new += &text.slice(from..found.range.start);
+            new += &fill(&self.template, &text, found);
+            from = found.range.end;
+        }
+        new += &text.slice(from..text.len());
+        (!found.is_empty()).then_some((new, found.len()))
+    }
+}
+
 impl Core {
+    /// `:s` with nothing after it is the last one again, and `:s&` with its flags too.
     pub(crate) fn substitute(&mut self, args: &str, lines: Range<usize>) -> Result<(), String> {
-        let Some((old, new, flags)) = split(args) else { return Err(":s needs a pattern (:s/old/new/)".into()) };
+        let last = || self.substituted.clone().ok_or_else(|| "Nothing was replaced yet (:s/old/new/)".to_owned());
+        let (old, new, flags) = if args.is_empty() || args.starts_with('&') {
+            // (With `r` it is the pattern that was looked for last.)
+            let (last, args) = (last()?, args.trim_end());
+            let args = args.strip_suffix('r').map(|args| (String::new(), args)).unwrap_or((last.old, args));
+            (args.0, last.new, args.1)
+        } else {
+            let ([old, new], flags) = split(args).ok_or(":s needs a pattern (:s/old/new/)")?;
+            (old, new, flags)
+        };
         let flags = flags.trim();
+        let flags = match flags.strip_prefix('&') {
+            Some(more) => last()?.flags + more,
+            None => flags.to_owned(),
+        };
         if let Some(c) = flags.chars().find(|c| !"gic".contains(*c)) {
             return Err(format!(":s has no flag {c}"));
+        }
+        if self.keys.global && flags.contains('c') {
+            return Err(":s can't ask in a :g".into());
         }
         let [every, ignore, ask] = ['g', 'i', 'c'].map(|f| flags.contains(f));
         if !old.is_empty() {
@@ -163,6 +220,7 @@ impl Core {
             pattern = search::compile(&search.source, self.style, Case { ignore: true, smart: false })?;
         }
         self.unlit = false;
+        self.substituted = Some(Substituted { old: search.source.clone(), new: new.clone(), flags: flags.clone() });
         let template = template(&new);
         let text = &self.file().text;
         let mut last_line = None;
@@ -172,6 +230,10 @@ impl Core {
             .filter(|m| every || last_line.replace(text.line_of(m.range.start)) != Some(text.line_of(m.range.start)))
             .map(|m| (m.range.clone(), fill(&template, text, &m)))
             .collect();
+        // (`:g` goes on with its next line.)
+        if left.is_empty() && self.keys.global {
+            return Ok(());
+        }
         if left.is_empty() {
             return Err(search::with_hint(format!("Not found: {}", search.source), &search.source));
         }
@@ -286,7 +348,7 @@ impl Core {
             None => self.view().cursor,
         };
         self.move_to(self.on_character(at));
-        if confirm.replaced > 2 {
+        if confirm.replaced > 2 && !self.keys.global {
             self.say(format!("{} replaced", confirm.replaced));
         }
     }
@@ -298,7 +360,7 @@ mod tests {
 
     #[test]
     fn delimiters() {
-        let parts = |args| split(args).map(|(old, new, flags)| format!("{old} | {new} | {flags}"));
+        let parts = |args| split(args).map(|([old, new], flags)| format!("{old} | {new} | {flags}"));
         assert_eq!(parts("/a/b/gc").as_deref(), Some("a | b | gc"));
         assert_eq!(parts("/a").as_deref(), Some("a |  | "));
         assert_eq!(parts("#a/b#c#").as_deref(), Some("a/b | c | "));

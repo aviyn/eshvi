@@ -4,7 +4,8 @@
 //! when the settings say another place for it.
 //!
 //! One that couldn't be made leaves `<name>.failed`, and isn't tried again until it is asked
-//! for with `again`, or the app lists another version of it.
+//! for with `again`, or the app lists another version of it. One that crashed the app leaves
+//! `<name>.crashed`, and isn't loaded until it is asked for that way.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -13,7 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 
-use crate::added::{hash, Place, Source};
+use crate::added::{hash, is_name, Place, Source};
 use crate::grammar::Grammar;
 use crate::list::Listed;
 use crate::{builtin, Languages, Origin};
@@ -78,7 +79,8 @@ impl Languages {
                             Some(Origin::Listed(l)) => l.with.clone(),
                             _ => Vec::new(),
                         };
-                        let made = with.iter().chain([name]).try_for_each(|l| self.ready(l, again, false, &report));
+                        let made = guard::job("making a language ready", || with.iter().chain([name]).try_for_each(|l| self.ready(l, again, false, &report)));
+                        let made = made.unwrap_or_else(|| Err(failed("something went wrong in Eshvi itself")));
                         report(made.err().unwrap_or(State::Ready));
                     }
                 });
@@ -127,6 +129,16 @@ impl Languages {
         std::fs::remove_dir_all(&folder).map_err(|e| format!("{} can't be removed: {e}", folder.display()))
     }
 
+    /// The app crashed in the grammar called `name`: it stays off until it is asked for with
+    /// `again`. `false`: it is part of the app, or nobody knows it.
+    pub fn turn_off(&self, name: &str) -> bool {
+        is_name(name) && builtin::find(name).is_none() && self.saved.join(name).is_dir() && std::fs::write(self.crashed(name), "").is_ok()
+    }
+
+    fn crashed(&self, name: &str) -> PathBuf {
+        self.saved.join(format!("{name}.crashed"))
+    }
+
     fn making(&self, name: &str) -> Arc<Mutex<()>> {
         self.making.lock().unwrap_or_else(PoisonError::into_inner).entry(name.to_owned()).or_default().clone()
     }
@@ -141,6 +153,13 @@ impl Languages {
         let Some(origin) = self.origin(name).filter(|o| !matches!(o, Origin::Builtin(_))) else { return Ok(()) };
         if !new && self.loaded().contains_key(name) {
             return Ok(());
+        }
+        let crashed = self.crashed(name);
+        if crashed.exists() {
+            if !again {
+                return Err(State::Failed { why: format!("Eshvi crashed in its grammar (:TSInstall {name} tries it again)"), before: true });
+            }
+            let _ = std::fs::remove_file(&crashed);
         }
         let folder = self.saved.join(name);
         let mark = self.saved.join(format!("{name}.failed"));
@@ -194,8 +213,7 @@ impl Languages {
         let made = made.and_then(|()| {
             // (32 MB for some, and of no more use.)
             std::fs::remove_dir_all(new.join("source"))?;
-            let _ = std::fs::remove_dir_all(folder);
-            std::fs::rename(&new, folder).with_context(|| format!("{} can't be written", folder.display()))
+            put(&new, folder).with_context(|| format!("{} can't be written", folder.display()))
         });
         let _ = std::fs::remove_dir_all(&new);
         made
@@ -269,9 +287,22 @@ impl Languages {
             Origin::Listed(listed) => listed.symbol(),
             _ => text("symbol")?.trim().to_owned(),
         };
-        let grammar = Grammar::load(&library, &symbol, &text("highlights.scm")?, &text("injections.scm")?, &self.aliases(name))?;
+        let grammar = Grammar::load(name, &library, &symbol, &text("highlights.scm")?, &text("injections.scm")?, &self.aliases(name))?;
         Ok((version, grammar))
     }
+}
+
+/// `new` in the place of `folder`, which is there until it is and stays if it can't be.
+fn put(new: &Path, folder: &Path) -> std::io::Result<()> {
+    let old = new.with_extension("old");
+    let _ = std::fs::remove_dir_all(&old);
+    let had = std::fs::rename(folder, &old).is_ok();
+    let done = std::fs::rename(new, folder);
+    if done.is_err() && had {
+        std::fs::rename(&old, folder)?;
+    }
+    let _ = std::fs::remove_dir_all(&old);
+    done
 }
 
 fn failed(why: &str) -> State {
@@ -385,4 +416,25 @@ fn last_lines(said: &[u8]) -> String {
     let said = String::from_utf8_lossy(said);
     let lines: Vec<&str> = said.lines().filter(|l| !l.trim().is_empty()).collect();
     lines[lines.len().saturating_sub(3)..].join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_old_one_stays_when_the_new_one_cant_be_put_there() {
+        let dir = std::env::temp_dir().join(format!("eshvi-put-{}", std::process::id()));
+        let (new, folder) = (dir.join(".new-notes-1"), dir.join("notes"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("version"), "1").unwrap();
+        assert!(put(&new, &folder).is_err(), "there is no new one");
+        assert_eq!(std::fs::read_to_string(folder.join("version")).unwrap(), "1");
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(new.join("version"), "2").unwrap();
+        put(&new, &folder).unwrap();
+        assert_eq!(std::fs::read_to_string(folder.join("version")).unwrap(), "2");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing is left beside it");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

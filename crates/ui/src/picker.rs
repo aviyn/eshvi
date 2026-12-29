@@ -9,7 +9,7 @@
 //! wider box with the file's text beside the list (`preview.rs`), where the
 //! window is wide enough.
 
-mod grep;
+pub mod grep;
 mod preview;
 mod rank;
 #[cfg(test)]
@@ -553,7 +553,9 @@ impl State {
     /// before this takes the first row once it is so.
     fn ready(&self) -> bool {
         if let Some(g) = &self.grep {
-            return g.pending.is_none() && !g.fresh;
+            // (All of them are wanted for a list.)
+            let all = self.pending_accept != Some("quickfix") || g.search.is_none();
+            return g.pending.is_none() && !g.fresh && all;
         }
         if let Some(l) = &self.live {
             return l.pending.is_none() && !l.waiting;
@@ -892,15 +894,20 @@ impl State {
             path: if row.nvim.is_none() || self.live.is_some() { row.path.clone() } else { None },
             lnum: row.lnum,
             col: row.col,
-            // (A grep match's line, for the quickfix list.)
-            text: row.grep.as_ref().map(|g| g.text.clone()),
+            // (A match's line, or what there is to say of the place, for the quickfix list.)
+            text: row.grep.as_ref().map(|g| &g.text).or(row.lnum.map(|_| &row.text)).cloned(),
         }
     }
 
     /// Enter and the open-elsewhere keys: the marked rows go to the
-    /// quickfix list, else the selected one is opened as `how` says.
+    /// quickfix list, else the selected one is opened as `how` says. (With "quickfix" all
+    /// rows go there.)
     fn accept(&self, how: &'static str) -> Option<Action> {
-        if how == "edit" && !self.marked.is_empty() {
+        if how == "quickfix" && self.marked.is_empty() {
+            let chosen: Vec<PickerChoice> = (0..self.count()).filter_map(|r| self.item_at(r)).map(|i| self.choice(i)).collect();
+            return (!chosen.is_empty()).then_some(Action::Accept { id: self.id, chosen, how });
+        }
+        if matches!(how, "edit" | "quickfix") && !self.marked.is_empty() {
             let chosen = self.marked.iter().map(|&i| self.choice(i)).collect();
             return Some(Action::Accept { id: self.id, chosen, how: "quickfix" });
         }
@@ -925,6 +932,10 @@ impl State {
             if pressed(ctx, mods, key) {
                 self.request_accept(how, actions);
             }
+        }
+        // Places in files: all of them are a list to go through.
+        if self.multi && !self.files && pressed(ctx, ctrl, Key::Q) {
+            self.request_accept("quickfix", actions);
         }
         for (mods, key, by) in
             [(none, Key::ArrowDown, 1), (ctrl, Key::N, 1), (ctrl, Key::J, 1), (none, Key::ArrowUp, -1), (ctrl, Key::P, -1), (ctrl, Key::K, -1)]
@@ -1128,6 +1139,10 @@ impl PickerView {
         self.state = Some(state);
         self.rect = None;
         self.fresh = true;
+    }
+
+    pub fn title(&self) -> &str {
+        self.state.as_ref().map_or("", |s| &s.title)
     }
 
     /// What it holds now, for `Eshvi.picker.resume`: the query and the selected row.
@@ -1342,7 +1357,7 @@ impl PickerView {
         };
         let count_w = ctx.fonts_mut(|f| f.layout_no_wrap(counts.clone(), small.clone(), theme.dim_fg).size().x);
         let number_w = (st.number_digits > 0).then(|| ctx.fonts_mut(|f| f.layout_no_wrap("9".repeat(st.number_digits), small.clone(), theme.dim_fg).size().x));
-        let grep_hint = st.grep.is_some().then(|| st.query.is_empty());
+        let grep_hint = st.grep.is_some().then_some(st.query.is_empty());
         // A live picker's list says what to do until there is a query.
         let live_hint = st.live.as_ref().filter(|_| st.query.is_empty()).map(|l| l.hint.clone());
 

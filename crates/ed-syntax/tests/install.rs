@@ -156,6 +156,23 @@ fn a_failure_is_said_once_and_tried_again_only_when_asked() {
 }
 
 #[test]
+fn one_that_crashed_the_app_stays_off_until_asked_for() {
+    let p = Place::new("crashed");
+    let list = p.publish("1.0.0");
+    assert!(!p.languages(&list).turn_off("notes"), "it isn't there");
+    states(&p.languages(&list), false);
+    assert!(p.languages(&list).turn_off("notes"));
+    assert!(!p.languages(&list).turn_off("rust") && !p.languages(&list).turn_off("../notes"));
+    let next = p.languages(&list);
+    let why = "Eshvi crashed in its grammar (:TSInstall notes tries it again)".to_owned();
+    assert_eq!(states(&next, false), [State::Failed { why, before: true }]);
+    assert!(!colored(&next, "notes"));
+    assert_eq!(states(&next, true), [State::Ready]);
+    assert!(colored(&next, "notes"));
+    assert_eq!(states(&p.languages(&list), false), [State::Ready], "from now on too");
+}
+
+#[test]
 fn names_that_need_no_installing_and_names_that_are_none() {
     let p = Place::new("names");
     let said = want(&p.languages(&p.publish("1.0.0")), &["rust", "py", "klingon"], false);

@@ -14,10 +14,12 @@
 //! `:` and still be that file.
 
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
+
+use super::trees::trees_with;
+use crate::git_process::{self, Stop};
 
 /// How many paths one `ls-tree` is asked about.
 const CHUNK: usize = 100;
@@ -51,8 +53,8 @@ pub struct ChangedFile {
 pub type Entry = (String, String);
 
 fn command(dir: &Path, index: Option<&Path>, args: &[&str]) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(dir).args(args).env("GIT_LITERAL_PATHSPECS", "1");
+    let mut cmd = git_process::looking(dir);
+    cmd.args(args).env("GIT_LITERAL_PATHSPECS", "1");
     if let Some(index) = index {
         cmd.env("GIT_INDEX_FILE", index);
     }
@@ -60,21 +62,12 @@ fn command(dir: &Path, index: Option<&Path>, args: &[&str]) -> Command {
 }
 
 pub fn git_cmd(dir: &Path, index: Option<&Path>, args: &[&str]) -> Option<Vec<u8>> {
-    let out = command(dir, index, args).output().ok()?;
-    out.status.success().then_some(out.stdout)
+    git_process::look(command(dir, index, args))
 }
 
 /// Like `git_cmd`, with `input` on stdin.
 pub fn git_stdin(dir: &Path, index: Option<&Path>, args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
-    let mut child = command(dir, index, args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-    let mut stdin = child.stdin.take()?;
-    // From another thread: git may write before it has read all of a long input.
-    let input = input.to_vec();
-    let writer = std::thread::spawn(move || {
-        let _ = stdin.write_all(&input);
-    });
-    let out = child.wait_with_output().ok()?;
-    let _ = writer.join();
+    let out = git_process::output(&mut command(dir, index, args), Some(input.to_vec()), &Stop::default(), Some(git_process::LOOK)).ok()?;
     out.status.success().then_some(out.stdout)
 }
 
@@ -194,11 +187,12 @@ pub fn changed_now(s: &Snapshot) -> Option<Vec<ChangedFile>> {
 /// The list from git's `--name-status -z` and `--numstat -z` of one diff.
 fn changed_files(names: &[u8], numstat: &[u8]) -> Vec<ChangedFile> {
     let names = nul_fields(names);
+    let status: HashMap<&str, char> = names.as_chunks::<2>().0.iter().filter_map(|c| Some((c[1].as_str(), c[0].chars().next()?))).collect();
     let mut files: Vec<ChangedFile> = Vec::new();
     for item in nul_fields(numstat) {
         let mut parts = item.splitn(3, '\t');
         let (Some(a), Some(d), Some(path)) = (parts.next(), parts.next(), parts.next()) else { continue };
-        let status = names.chunks(2).find(|c| c.len() == 2 && c[1] == path).and_then(|c| c[0].chars().next()).unwrap_or('M');
+        let status = status.get(path).copied().unwrap_or('M');
         files.push(ChangedFile { path: path.to_owned(), status, added: a.parse().unwrap_or(0), removed: d.parse().unwrap_or(0), binary: a == "-" });
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
@@ -224,22 +218,12 @@ pub fn entries_in(top: &Path, tree: &str, paths: &[String]) -> Option<HashMap<St
     Some(found)
 }
 
-/// `tree` with each path as `entry` says (none: gone), through `update-index --index-info`.
-fn tree_with(top: &Path, tree: &str, entries: &[(&str, Option<&Entry>)]) -> Option<String> {
-    let index = TempIndex::new(top, false);
-    git_cmd(top, Some(&index.0), &["read-tree", tree])?;
-    let zeros = "0".repeat(tree.len());
-    let mut input = Vec::new();
-    for (path, entry) in entries {
-        let line = match entry {
-            Some((mode, id)) => format!("{mode} {id}\t{path}"),
-            None => format!("0 {zeros}\t{path}"),
-        };
-        input.extend_from_slice(line.as_bytes());
-        input.push(0);
-    }
-    git_stdin(top, Some(&index.0), &["update-index", "-z", "--index-info"], &input)?;
-    git_cmd(top, Some(&index.0), &["write-tree"]).map(|o| String::from_utf8_lossy(&o).trim().to_owned())
+/// The snapshot with these in the snapshot and every snap point.
+fn with(s: &Snapshot, entries: &[(&str, Option<&Entry>)]) -> Option<Snapshot> {
+    let trees: Vec<&str> = std::iter::once(&s.base).chain(&s.points).map(String::as_str).collect();
+    let mut points = trees_with(&s.top, &trees, entries)?;
+    let base = points.remove(0);
+    Some(Snapshot { base, points, ..s.clone() })
 }
 
 /// The snapshot with each of `paths` as it is in tree `now`: into the snapshot and every snap
@@ -247,9 +231,7 @@ fn tree_with(top: &Path, tree: &str, entries: &[(&str, Option<&Entry>)]) -> Opti
 pub fn accept_paths(s: &Snapshot, now: &str, paths: &[String]) -> Option<Snapshot> {
     let want = entries_in(&s.top, now, paths)?;
     let entries: Vec<(&str, Option<&Entry>)> = paths.iter().map(|p| (p.as_str(), want.get(p))).collect();
-    let base = tree_with(&s.top, &s.base, &entries)?;
-    let points = s.points.iter().map(|p| tree_with(&s.top, p, &entries)).collect::<Option<Vec<_>>>()?;
-    Some(Snapshot { base, points, ..s.clone() })
+    with(s, &entries)
 }
 
 /// Accept `paths` as they are on disk now (the working folder as a tree first).
@@ -285,10 +267,7 @@ pub fn put_was(s: &Snapshot, path: &str, was: Was) -> Option<Snapshot> {
             Some((mode, id))
         }
     };
-    let entries = [(path, entry.as_ref())];
-    let base = tree_with(&s.top, &s.base, &entries)?;
-    let points = s.points.iter().map(|p| tree_with(&s.top, p, &entries)).collect::<Option<Vec<_>>>()?;
-    Some(Snapshot { base, points, ..s.clone() })
+    with(s, &[(path, entry.as_ref())])
 }
 
 /// Accept every changed file whose working version is the one `head` (a commit) has (gone from
@@ -363,13 +342,9 @@ pub fn is_ignored(top: &Path, path: &str) -> bool {
     // (The path on stdin: check-ignore doesn't take literal pathspecs from its arguments.)
     let mut input = path.as_bytes().to_vec();
     input.push(0);
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(top).args(["check-ignore", "-q", "--stdin", "-z"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
-    let Ok(mut child) = cmd.spawn() else { return false };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&input);
-    }
-    child.wait().is_ok_and(|s| s.success())
+    let mut cmd = git_process::looking(top);
+    cmd.args(["check-ignore", "-q", "--stdin", "-z"]);
+    git_process::output(&mut cmd, Some(input), &Stop::default(), Some(git_process::LOOK)).is_ok_and(|out| out.status.success())
 }
 
 /// Where a folder is: its repository's top, and whether that is a linked worktree.

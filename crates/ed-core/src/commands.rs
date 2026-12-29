@@ -2,13 +2,14 @@
 
 use std::ops::Range;
 
-use ed_proto::{Design, Key, Lines, List, Pane, Pos, Signal};
+use ed_proto::{Design, Jump, Key, Lines, List, Pane, Pos, Signal};
 use vimlet::{Register, Shape};
 
 use crate::ex::{self, Address, Base};
 use crate::file::Selected;
 use crate::registers::Name;
 use crate::scripts::Call;
+use crate::substitute::{split, Replacement};
 use crate::{search, Ask, Core, Grep, Languages, Macro, OnChange, Out, Panel};
 
 /// Whether a command takes something after its name.
@@ -30,109 +31,139 @@ pub struct About {
     pub what: String,
 }
 
+/// How a command is done.
+#[derive(Clone, Debug)]
+pub enum Does {
+    /// By `execute`.
+    Own,
+    /// By whoever is told this.
+    Tell(Out),
+    /// By a language server.
+    Asks(Ask),
+    /// To the change at the cursor.
+    Change(OnChange),
+}
+
+use Does::{Asks, Change, Own, Tell};
 use Takes::{Maybe, Nothing, Something};
 
-/// The names, the shortest way to write each, and what they do.
-pub const NAMES: &[(&str, &str, Takes, &str)] = &[
-    ("write", "w", Maybe, "Save the file"),
-    ("wall", "wa", Nothing, "Save all files"),
-    ("wq", "wq", Maybe, "Save the file and close it"),
-    ("xit", "x", Maybe, "Save the file if it was changed, and close it"),
-    ("quit", "q", Nothing, "Close the split, or the file if it is its last"),
-    ("close", "clo", Nothing, "Close the split; its file stays open"),
-    ("qall", "qa", Nothing, "Quit"),
-    ("quitall", "quita", Nothing, "Quit"),
-    ("edit", "e", Maybe, "Open a file, or read this one again"),
-    ("bnext", "bn", Nothing, "The next tab"),
-    ("bprevious", "bp", Nothing, "The previous tab"),
-    ("bdelete", "bd", Nothing, "Close the file, in all splits"),
-    ("split", "sp", Maybe, "A split below, with this file or another"),
-    ("vsplit", "vs", Maybe, "A split beside this one, with this file or another"),
-    ("only", "on", Nothing, "Close the other splits"),
-    ("substitute", "s", Something, "Replace what a pattern matches: s/old/new/g"),
-    ("delete", "d", Maybe, "Delete lines"),
-    ("move", "m", Something, "Move lines to after a line"),
-    ("copy", "co", Something, "Copy lines to after a line"),
-    ("t", "t", Something, "Copy lines to after a line"),
-    ("sort", "sor", Maybe, "Sort lines"),
-    ("normal", "norm", Something, "Type keys, on each of the lines given"),
-    ("nohlsearch", "noh", Nothing, "Don't mark what was searched for any more"),
-    ("set", "se", Something, "Change an option: set number"),
-    ("PickFiles", "PickFiles", Nothing, "Go to a file"),
-    ("PickOpen", "PickOpen", Nothing, "Go to an open file"),
-    ("PickRecent", "PickRecent", Nothing, "Go to a file that was open before"),
-    ("PickFolders", "PickFolders", Nothing, "Open a folder that was open before"),
-    ("PickGitFiles", "PickGitFiles", Nothing, "Go to a file that git knows"),
-    ("PickGrep", "PickGrep", Maybe, "Search in files"),
-    ("PickGrepWord", "PickGrepWord", Nothing, "Search in files for the word or the selection"),
-    ("PickGrepOpen", "PickGrepOpen", Nothing, "Search in the open files"),
-    ("PickLines", "PickLines", Nothing, "Go to a line of the file"),
-    ("PickSymbols", "PickSymbols", Nothing, "Go to a name in the file"),
-    ("PickProjectSymbols", "PickProjectSymbols", Nothing, "Go to a name in the project"),
-    ("PickProblems", "PickProblems", Nothing, "Go to a problem"),
-    ("PickMarks", "PickMarks", Nothing, "Go to a mark"),
-    ("PickJumps", "PickJumps", Nothing, "Go back to a place"),
-    ("PickRegisters", "PickRegisters", Nothing, "Paste a register"),
-    ("PickKeymaps", "PickKeymaps", Nothing, "The keymaps, and what they do"),
-    ("PickUndo", "PickUndo", Nothing, "Go back to before a change, or after one again"),
-    ("PickCommands", "PickCommands", Nothing, "Everything that can be done"),
-    ("PickCommandHistory", "PickCommandHistory", Nothing, "Do a : command again"),
-    ("PickSearchHistory", "PickSearchHistory", Nothing, "Search for something again"),
-    ("PickFileHistory", "PickFileHistory", Nothing, "The commits that changed the file"),
-    ("PickLineHistory", "PickLineHistory", Nothing, "The commits that changed the line"),
-    ("PickThemes", "PickThemes", Nothing, "Choose the colors"),
-    ("PickAgain", "PickAgain", Nothing, "The last list again, as it was left"),
-    ("Keys", "Keys", Nothing, "Show what can be typed"),
-    ("Explorer", "Explorer", Nothing, "Show the explorer, or hide it"),
-    ("Outline", "Outline", Maybe, "Show what the file defines, or hide it"),
-    ("Preview", "Preview", Maybe, "Show Markdown as a page, or as text"),
-    ("SourceControl", "SourceControl", Nothing, "Show Source Control, or hide it"),
-    ("Panel", "Panel", Nothing, "Show the panel at the bottom, or hide it"),
-    ("Terminal", "Terminal", Nothing, "Show the terminals, or hide them"),
-    ("TerminalNew", "TerminalNew", Nothing, "Another terminal"),
-    ("Problems", "Problems", Nothing, "Show the problems, or hide them"),
-    ("GitOutput", "GitOutput", Nothing, "Show what git said, or hide it"),
-    ("Agent", "Agent", Nothing, "Show the agent, or hide it"),
-    ("AgentNew", "AgentNew", Nothing, "Another agent"),
-    ("AgentMaximize", "AgentMaximize", Nothing, "Give the agent the splits' room, or take it back"),
-    ("AgentSend", "AgentSend", Nothing, "Send the file or the selection to the agent"),
-    ("AgentDiff", "AgentDiff", Nothing, "Show the edit that the agent waits for an answer about"),
-    ("NextChange", "NextChange", Nothing, "The next change since the last commit"),
-    ("PreviousChange", "PreviousChange", Nothing, "The previous change since the last commit"),
-    ("StageChange", "StageChange", Nothing, "Stage the change at the cursor"),
-    ("UndoChange", "UndoChange", Nothing, "Undo the change at the cursor"),
-    ("Rename", "Rename", Something, "Rename what is at the cursor, wherever it is used"),
-    ("Format", "Format", Nothing, "Format the file"),
-    ("CodeActions", "CodeActions", Nothing, "What can be done about the cursor's place"),
-    ("LspInfo", "LspInfo", Nothing, "The language servers for this file"),
-    ("LspRestart", "LspRestart", Nothing, "Start this file's language servers again"),
-    ("LspLog", "LspLog", Nothing, "Open what the language servers said"),
-    ("Hierarchy", "Hierarchy", Nothing, "Show the design's hierarchy, or hide it"),
-    ("DesignSearch", "DesignSearch", Nothing, "Go to something in the design"),
-    ("TraceDrivers", "TraceDrivers", Nothing, "What drives the signal at the cursor"),
-    ("TraceLoads", "TraceLoads", Nothing, "What the signal at the cursor drives"),
-    ("DriverEndpoints", "DriverEndpoints", Nothing, "Where what drives the signal starts"),
-    ("LoadEndpoints", "LoadEndpoints", Nothing, "Where what the signal drives ends"),
-    ("DesignUp", "DesignUp", Nothing, "Where this module is used"),
-    ("DesignSelect", "DesignSelect", Nothing, "Choose which instance of this module is meant"),
-    ("DesignTop", "DesignTop", Maybe, "Choose the design's top module"),
-    ("DesignBuild", "DesignBuild", Something, "Read the design from a build file"),
-    ("AddToWaves", "AddToWaves", Nothing, "Add the signal at the cursor to the waveforms"),
-    ("OpenWaveform", "OpenWaveform", Something, "Open a file with waveforms"),
-    ("TSInstall", "TSInstall", Something, "Get the colors of a language"),
-    ("TSUpdate", "TSUpdate", Maybe, "Get newer colors for languages"),
-    ("TSUninstall", "TSUninstall", Something, "Remove the colors of a language"),
-    ("lua", "lua", Something, "Run Lua"),
-    ("macro", "mac", Something, "save, run, edit or list macros"),
-    ("Snippets", "Snippets", Nothing, "Open your snippets for this language"),
-    ("ConfigReload", "ConfigReload", Nothing, "Read the settings and plugins again"),
+/// The names, the shortest way to write each, what they take, what they do for a list of them,
+/// and how.
+pub const NAMES: &[(&str, &str, Takes, &str, Does)] = &[
+    ("write", "w", Maybe, "Save the file", Own),
+    ("wall", "wa", Nothing, "Save all files", Own),
+    ("wq", "wq", Maybe, "Save the file and close it", Own),
+    ("xit", "x", Maybe, "Save the file if it was changed, and close it", Own),
+    ("quit", "q", Nothing, "Close the split, or the file if it is its last", Own),
+    ("close", "clo", Nothing, "Close the split; its file stays open", Own),
+    ("qall", "qa", Nothing, "Quit", Own),
+    ("quitall", "quita", Nothing, "Quit", Own),
+    ("edit", "e", Maybe, "Open a file, or read this one again", Own),
+    ("bnext", "bn", Nothing, "The next tab", Own),
+    ("bprevious", "bp", Nothing, "The previous tab", Own),
+    ("bdelete", "bd", Nothing, "Close the file, in all splits", Own),
+    ("split", "sp", Maybe, "A split below, with this file or another", Own),
+    ("vsplit", "vs", Maybe, "A split beside this one, with this file or another", Own),
+    ("only", "on", Nothing, "Close the other splits", Own),
+    ("substitute", "s", Maybe, "Replace what a pattern matches: s/old/new/g", Own),
+    ("global", "g", Something, "Do a command on each line that a pattern matches: g/old/d", Own),
+    ("vglobal", "v", Something, "Do a command on each line that a pattern doesn't match: v/keep/d", Own),
+    ("delete", "d", Maybe, "Delete lines", Own),
+    ("move", "m", Something, "Move lines to after a line", Own),
+    ("copy", "co", Something, "Copy lines to after a line", Own),
+    ("t", "t", Something, "Copy lines to after a line", Own),
+    ("sort", "sor", Maybe, "Sort lines", Own),
+    ("normal", "norm", Something, "Type keys, on each of the lines given", Own),
+    ("nohlsearch", "noh", Nothing, "Don't mark what was searched for any more", Own),
+    ("set", "se", Something, "Change an option: set number", Own),
+    ("PickFiles", "PickFiles", Nothing, "Go to a file", Tell(Out::PickFiles)),
+    ("PickOpen", "PickOpen", Nothing, "Go to an open file", Tell(Out::List(List::OpenFiles))),
+    ("PickRecent", "PickRecent", Nothing, "Go to a file that was open before", Tell(Out::List(List::RecentFiles))),
+    ("PickFolders", "PickFolders", Nothing, "Open a folder that was open before", Tell(Out::List(List::RecentFolders))),
+    ("PickGitFiles", "PickGitFiles", Nothing, "Go to a file that git knows", Tell(Out::List(List::GitFiles))),
+    ("PickGrep", "PickGrep", Maybe, "Search in files", Own),
+    ("PickGrepWord", "PickGrepWord", Nothing, "Search in files for the word or the selection", Own),
+    ("PickGrepOpen", "PickGrepOpen", Nothing, "Search in the open files", Tell(Out::Grep(Grep::OpenFiles))),
+    ("Replace", "Replace", Something, "Replace in all files, after a look at the changes: Replace/old/new/", Own),
+    ("make", "mak", Maybe, "Run the build (:set makeprg=make), and list what is wrong", Own),
+    ("MakeStop", "MakeStop", Nothing, "Stop the build", Tell(Out::StopMake)),
+    ("Found", "Found", Nothing, "Show the places found, or hide them", Tell(Out::Panel(Panel::Found(Pane::Toggle)))),
+    ("copen", "cope", Nothing, "Show the places found", Tell(Out::Panel(Panel::Found(Pane::Focus)))),
+    ("cclose", "ccl", Nothing, "Hide the places found", Tell(Out::Panel(Panel::Found(Pane::Hide)))),
+    ("cnext", "cn", Nothing, "The next place found", Tell(Out::GoToFound(Jump::Next(1)))),
+    ("cprevious", "cp", Nothing, "The place found before", Tell(Out::GoToFound(Jump::Previous(1)))),
+    ("cfirst", "cfir", Nothing, "The first place found", Tell(Out::GoToFound(Jump::First))),
+    ("clast", "cla", Nothing, "The last place found", Tell(Out::GoToFound(Jump::Last))),
+    ("cc", "cc", Maybe, "The place found with this number", Own),
+    ("PickLines", "PickLines", Nothing, "Go to a line of the file", Tell(Out::List(List::Lines))),
+    ("PickSymbols", "PickSymbols", Nothing, "Go to a name in the file", Asks(Ask::Symbols)),
+    ("PickProjectSymbols", "PickProjectSymbols", Nothing, "Go to a name in the project", Asks(Ask::ProjectSymbols)),
+    ("PickProblems", "PickProblems", Nothing, "Go to a problem", Asks(Ask::Problems)),
+    ("PickMarks", "PickMarks", Nothing, "Go to a mark", Tell(Out::List(List::Marks))),
+    ("PickJumps", "PickJumps", Nothing, "Go back to a place", Tell(Out::List(List::Jumps))),
+    ("PickRegisters", "PickRegisters", Nothing, "Paste a register", Tell(Out::List(List::Registers))),
+    ("PickKeymaps", "PickKeymaps", Nothing, "The keymaps, and what they do", Tell(Out::List(List::Keymaps))),
+    ("PickUndo", "PickUndo", Nothing, "Go back to before a change, or after one again", Tell(Out::List(List::Undo))),
+    ("PickCommands", "PickCommands", Nothing, "Everything that can be done", Tell(Out::List(List::Commands))),
+    ("PickCommandHistory", "PickCommandHistory", Nothing, "Do a : command again", Tell(Out::List(List::CommandHistory))),
+    ("PickSearchHistory", "PickSearchHistory", Nothing, "Search for something again", Tell(Out::List(List::SearchHistory))),
+    ("PickFileHistory", "PickFileHistory", Nothing, "The commits that changed the file", Tell(Out::List(List::FileHistory))),
+    ("PickLineHistory", "PickLineHistory", Nothing, "The commits that changed the line", Tell(Out::List(List::LineHistory))),
+    ("PickThemes", "PickThemes", Nothing, "Choose the colors", Tell(Out::List(List::Themes))),
+    ("PickAgain", "PickAgain", Nothing, "The last list again, as it was left", Tell(Out::List(List::Again))),
+    ("Keys", "Keys", Nothing, "Show what can be typed", Tell(Out::NextKeys)),
+    ("Explorer", "Explorer", Nothing, "Show the explorer, or hide it", Tell(Out::Panel(Panel::Explorer))),
+    ("Outline", "Outline", Maybe, "Show what the file defines, or hide it", Own),
+    ("Preview", "Preview", Maybe, "Show Markdown as a page, or as text", Own),
+    ("SourceControl", "SourceControl", Nothing, "Show Source Control, or hide it", Tell(Out::Panel(Panel::SourceControl))),
+    ("Panel", "Panel", Nothing, "Show the panel at the bottom, or hide it", Tell(Out::Panel(Panel::Bottom))),
+    ("Terminal", "Terminal", Nothing, "Show the terminals, or hide them", Tell(Out::Panel(Panel::Terminal))),
+    ("TerminalNew", "TerminalNew", Nothing, "Another terminal", Tell(Out::Panel(Panel::NewTerminal))),
+    ("Problems", "Problems", Nothing, "Show the problems, or hide them", Tell(Out::Panel(Panel::Problems))),
+    ("GitCancel", "GitCancel", Nothing, "Stop what git is doing (a commit, a push)", Tell(Out::Panel(Panel::CancelGit))),
+    ("GitOutput", "GitOutput", Nothing, "Show what git said, or hide it", Tell(Out::Panel(Panel::GitOutput))),
+    ("Agent", "Agent", Nothing, "Show the agent, or hide it", Tell(Out::Panel(Panel::Agent))),
+    ("AgentNew", "AgentNew", Nothing, "Another agent", Tell(Out::Panel(Panel::NewAgent))),
+    ("AgentMaximize", "AgentMaximize", Nothing, "Give the agent the splits' room, or take it back", Tell(Out::Panel(Panel::MaximizeAgent))),
+    ("AgentSend", "AgentSend", Nothing, "Send the file or the selection to the agent", Own),
+    ("AgentDiff", "AgentDiff", Nothing, "Show the edit that the agent waits for an answer about", Tell(Out::Panel(Panel::ProposedEdit))),
+    ("NextChange", "NextChange", Nothing, "The next change since the last commit", Change(OnChange::Next)),
+    ("PreviousChange", "PreviousChange", Nothing, "The previous change since the last commit", Change(OnChange::Previous)),
+    ("StageChange", "StageChange", Nothing, "Stage the change at the cursor", Change(OnChange::Stage)),
+    ("UndoChange", "UndoChange", Nothing, "Undo the change at the cursor", Change(OnChange::Undo)),
+    ("Rename", "Rename", Something, "Rename what is at the cursor, wherever it is used", Own),
+    ("Format", "Format", Nothing, "Format the file", Asks(Ask::Format)),
+    ("CodeActions", "CodeActions", Nothing, "What can be done about the cursor's place", Own),
+    ("LspInfo", "LspInfo", Nothing, "The language servers for this file", Asks(Ask::Info)),
+    ("LspRestart", "LspRestart", Nothing, "Start this file's language servers again", Asks(Ask::Restart)),
+    ("LspLog", "LspLog", Nothing, "Open what the language servers said", Asks(Ask::Log)),
+    ("Log", "Log", Nothing, "Open what Eshvi itself wrote down, for when something goes wrong", Tell(Out::Panel(Panel::Log))),
+    ("Hierarchy", "Hierarchy", Nothing, "Show the design's hierarchy, or hide it", Tell(Out::Design(Design::Hierarchy))),
+    ("DesignSearch", "DesignSearch", Nothing, "Go to something in the design", Tell(Out::Design(Design::Search))),
+    ("TraceDrivers", "TraceDrivers", Nothing, "What drives the signal at the cursor", Tell(Out::Design(Design::Trace(Signal::Drivers)))),
+    ("TraceLoads", "TraceLoads", Nothing, "What the signal at the cursor drives", Tell(Out::Design(Design::Trace(Signal::Loads)))),
+    ("DriverEndpoints", "DriverEndpoints", Nothing, "Where what drives the signal starts", Tell(Out::Design(Design::Endpoints(Signal::Drivers)))),
+    ("LoadEndpoints", "LoadEndpoints", Nothing, "Where what the signal drives ends", Tell(Out::Design(Design::Endpoints(Signal::Loads)))),
+    ("DesignUp", "DesignUp", Nothing, "Where this module is used", Tell(Out::Design(Design::Up))),
+    ("DesignSelect", "DesignSelect", Nothing, "Choose which instance of this module is meant", Tell(Out::Design(Design::Select))),
+    ("DesignTop", "DesignTop", Maybe, "Choose the design's top module", Own),
+    ("DesignBuild", "DesignBuild", Something, "Read the design from a build file", Own),
+    ("AddToWaves", "AddToWaves", Nothing, "Add the signal at the cursor to the waveforms", Own),
+    ("OpenWaveform", "OpenWaveform", Something, "Open a file with waveforms", Own),
+    ("TSInstall", "TSInstall", Something, "Get the colors of a language", Own),
+    ("TSUpdate", "TSUpdate", Maybe, "Get newer colors for languages", Own),
+    ("TSUninstall", "TSUninstall", Something, "Remove the colors of a language", Own),
+    ("lua", "lua", Something, "Run Lua", Own),
+    ("macro", "mac", Something, "save, run, edit or list macros", Own),
+    ("Snippets", "Snippets", Nothing, "Open your snippets for this language", Tell(Out::Snippets)),
+    ("ConfigReload", "ConfigReload", Nothing, "Read the settings and plugins again", Tell(Out::ConfigReload)),
 ];
 
 /// Those that lines can be given to.
-pub const OF_LINES: &[&str] = &["substitute", "delete", "move", "copy", "t", "sort", "normal", "PickGrepWord", "AgentSend", "CodeActions"];
+pub const OF_LINES: &[&str] = &["substitute", "delete", "move", "copy", "t", "sort", "normal", "global", "vglobal", "PickGrepWord", "AgentSend", "CodeActions"];
 
 /// Those that only change the file's text, which is all that a plugin may do.
-const OF_TEXT: &[&str] = &["substitute", "delete", "move", "copy", "t", "sort", "normal", "nohlsearch"];
+pub const OF_TEXT: &[&str] = &["substitute", "delete", "move", "copy", "t", "sort", "normal", "nohlsearch", "global", "vglobal"];
 
 /// The command that `name` is, or is short for.
 pub fn built_in(name: &str) -> Option<&'static str> {
@@ -188,8 +219,10 @@ impl Core {
         if lines.is_some() && !OF_LINES.contains(name) {
             return Err(format!(":{name} takes no lines"));
         }
-        // (A closed fold is all of its lines.)
+        // (A closed fold is all of its lines, but `:g` finds each of them.)
         let within = match *name {
+            "global" | "vglobal" if lines.is_none() => 0..self.file().text.lines(),
+            _ if self.keys.global => within,
             "substitute" | "delete" | "move" | "copy" | "t" | "sort" => {
                 let closed = &self.view().closed;
                 closed.first(within.start)..closed.last(within.end - 1) + 1
@@ -197,6 +230,21 @@ impl Core {
             _ => within,
         };
         let file = self.view().file;
+        match NAMES.iter().find(|(long, ..)| long == name).map(|(.., does)| does) {
+            Some(Tell(out)) => {
+                self.out.push(out.clone());
+                return Ok(());
+            }
+            Some(Asks(ask)) => {
+                self.ask(ask.clone());
+                return Ok(());
+            }
+            Some(Change(what)) => {
+                self.on_change(*what);
+                return Ok(());
+            }
+            Some(Own) | None => {}
+        }
         match *name {
             "write" => return self.write(file, path(), command.bang),
             "wall" => return self.write_all(command.bang),
@@ -239,6 +287,7 @@ impl Core {
             }
             "only" => self.only(),
             "substitute" => return self.substitute(args, within),
+            "global" | "vglobal" => return self.global(args, within, command.bang || *name == "vglobal"),
             "delete" => {
                 let register = match words.chars().next() {
                     None => Name::Unnamed,
@@ -260,7 +309,6 @@ impl Core {
             "normal" => return self.normal(lines.is_some().then_some(within), args),
             "nohlsearch" => self.unlit = true,
             "set" => return self.set(words),
-            "PickFiles" => self.out.push(Out::PickFiles),
             "PickGrep" => self.out.push(Out::Grep(Grep::Pattern(words.to_owned()))),
             "PickGrepWord" => {
                 let text = match lines {
@@ -270,29 +318,6 @@ impl Core {
                 let text = text.filter(|t| !t.is_empty()).ok_or("There is no word here to look for")?;
                 self.out.push(Out::Grep(Grep::Text(text)));
             }
-            "PickGrepOpen" => self.out.push(Out::Grep(Grep::OpenFiles)),
-            "PickSymbols" => drop(self.ask(Ask::Symbols)),
-            "PickProjectSymbols" => drop(self.ask(Ask::ProjectSymbols)),
-            "PickProblems" => drop(self.ask(Ask::Problems)),
-            "PickOpen" => self.out.push(Out::List(List::OpenFiles)),
-            "PickRecent" => self.out.push(Out::List(List::RecentFiles)),
-            "PickFolders" => self.out.push(Out::List(List::RecentFolders)),
-            "PickGitFiles" => self.out.push(Out::List(List::GitFiles)),
-            "PickLines" => self.out.push(Out::List(List::Lines)),
-            "PickMarks" => self.out.push(Out::List(List::Marks)),
-            "PickJumps" => self.out.push(Out::List(List::Jumps)),
-            "PickRegisters" => self.out.push(Out::List(List::Registers)),
-            "PickKeymaps" => self.out.push(Out::List(List::Keymaps)),
-            "PickUndo" => self.out.push(Out::List(List::Undo)),
-            "PickCommands" => self.out.push(Out::List(List::Commands)),
-            "PickCommandHistory" => self.out.push(Out::List(List::CommandHistory)),
-            "PickSearchHistory" => self.out.push(Out::List(List::SearchHistory)),
-            "PickFileHistory" => self.out.push(Out::List(List::FileHistory)),
-            "PickLineHistory" => self.out.push(Out::List(List::LineHistory)),
-            "PickThemes" => self.out.push(Out::List(List::Themes)),
-            "PickAgain" => self.out.push(Out::List(List::Again)),
-            "Keys" => self.out.push(Out::NextKeys),
-            "Explorer" => self.out.push(Out::Panel(Panel::Explorer)),
             "Outline" => {
                 let what = match words {
                     "" | "toggle" => Pane::Toggle,
@@ -307,27 +332,29 @@ impl Core {
                 "" | "side" => self.out.push(Out::Panel(Panel::Preview { beside: !words.is_empty() })),
                 _ => return Err(format!(":Preview is for this split, and :Preview side for one beside it, not {words}")),
             },
-            "SourceControl" => self.out.push(Out::Panel(Panel::SourceControl)),
-            "Panel" => self.out.push(Out::Panel(Panel::Bottom)),
-            "Terminal" => self.out.push(Out::Panel(Panel::Terminal)),
-            "TerminalNew" => self.out.push(Out::Panel(Panel::NewTerminal)),
-            "Problems" => self.out.push(Out::Panel(Panel::Problems)),
-            "GitOutput" => self.out.push(Out::Panel(Panel::GitOutput)),
-            "Agent" => self.out.push(Out::Panel(Panel::Agent)),
-            "AgentNew" => self.out.push(Out::Panel(Panel::NewAgent)),
-            "AgentMaximize" => self.out.push(Out::Panel(Panel::MaximizeAgent)),
-            "AgentDiff" => self.out.push(Out::Panel(Panel::ProposedEdit)),
             "AgentSend" => {
                 let lines = lines.map(|_| (within.start as u32, within.end as u32 - 1));
                 self.out.push(Out::Panel(Panel::SendToAgent(lines)));
             }
-            "NextChange" => drop(self.on_change(OnChange::Next)),
-            "PreviousChange" => drop(self.on_change(OnChange::Previous)),
-            "StageChange" => drop(self.on_change(OnChange::Stage)),
-            "UndoChange" => drop(self.on_change(OnChange::Undo)),
+            "Replace" => {
+                let ([old, new], flags) = split(args).ok_or("It needs what to replace (:Replace/old/new/)")?;
+                if old.is_empty() {
+                    return Err("It needs what to replace (:Replace/old/new/)".into());
+                }
+                if !matches!(flags.trim(), "" | "g") {
+                    return Err(format!(":Replace has no flags, not {}", flags.trim()));
+                }
+                // (What is wrong with it is said before the files are looked through.)
+                Replacement::new(&old, &new)?;
+                self.out.push(Out::Replace { old, new });
+            }
+            "make" => self.out.push(Out::Make(words.to_owned())),
+            "cc" => {
+                let number = path().map(|n| n.parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(|| format!("Not a number: {n}"))).transpose()?;
+                self.out.push(Out::GoToFound(Jump::To(number.map(|n| n - 1))));
+            }
             "Rename" if words.is_empty() => return Err("It needs the new name (:Rename name)".into()),
             "Rename" => drop(self.ask(Ask::Rename(words.to_owned()))),
-            "Format" => drop(self.ask(Ask::Format)),
             "CodeActions" => {
                 let part = match lines {
                     // (What was selected, or else these lines.)
@@ -339,17 +366,6 @@ impl Core {
                 };
                 self.ask(Ask::Actions(part));
             }
-            "LspInfo" => drop(self.ask(Ask::Info)),
-            "LspRestart" => drop(self.ask(Ask::Restart)),
-            "LspLog" => drop(self.ask(Ask::Log)),
-            "Hierarchy" => self.out.push(Out::Design(Design::Hierarchy)),
-            "DesignSearch" => self.out.push(Out::Design(Design::Search)),
-            "TraceDrivers" => self.out.push(Out::Design(Design::Trace(Signal::Drivers))),
-            "TraceLoads" => self.out.push(Out::Design(Design::Trace(Signal::Loads))),
-            "DriverEndpoints" => self.out.push(Out::Design(Design::Endpoints(Signal::Drivers))),
-            "LoadEndpoints" => self.out.push(Out::Design(Design::Endpoints(Signal::Loads))),
-            "DesignUp" => self.out.push(Out::Design(Design::Up)),
-            "DesignSelect" => self.out.push(Out::Design(Design::Select)),
             "DesignTop" => self.out.push(Out::Design(Design::Top(path()))),
             "DesignBuild" => self.out.push(Out::Design(Design::Build(path().ok_or("It needs the build file (:DesignBuild file)")?))),
             "AddToWaves" => self.out.push(Out::Design(Design::AddToWaves { all: command.bang })),
@@ -369,8 +385,6 @@ impl Core {
             "lua" if words.is_empty() => return Err(":lua needs code".into()),
             "lua" => return self.run_script(&Call::Code(words.to_owned())).map(drop).map_err(|stopped| stopped.text),
             "macro" => return self.macros(words, command.bang),
-            "Snippets" => self.out.push(Out::Snippets),
-            "ConfigReload" => self.out.push(Out::ConfigReload),
             _ => unreachable!("a command in the list"),
         }
         Ok(())
@@ -537,7 +551,7 @@ impl Core {
         let id = self.view().file;
         // (An empty text has nothing to delete.)
         if text.len() > 0 {
-            self.registers.delete(register, deleted);
+            self.registers.delete(register, deleted, false);
         }
         self.view_mut().cursor = whole.start;
         self.change(id, vec![(range, String::new())]);
@@ -661,11 +675,14 @@ impl Core {
         if args.is_empty() {
             return Err(":set needs an option".into());
         }
-        for arg in args.split_whitespace() {
+        // (A program has its arguments with it.)
+        let program = ["makeprg=", "mp="].iter().any(|name| args.starts_with(name));
+        let all: Vec<&str> = if program { vec![args] } else { args.split_whitespace().collect() };
+        for arg in all {
             // What it says about indentation and looks is this file's and this split's.
-            let mut options = self.options;
+            let mut options = self.options.clone();
             (options.indent, options.look) = (self.file().indent, self.view().look);
-            let before = options;
+            let before = options.clone();
             let message = options.set(arg)?;
             if options.indent != before.indent {
                 self.options.indent = options.indent;
@@ -676,8 +693,8 @@ impl Core {
                 self.view_mut().look = options.look;
             }
             (options.indent, options.look) = (self.options.indent, self.options.look);
-            self.options = options;
             self.registers.shared = options.clipboard;
+            self.options = options;
             message.into_iter().for_each(|m| self.say(m));
         }
         Ok(())

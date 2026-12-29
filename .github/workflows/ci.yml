@@ -17,25 +17,29 @@ jobs:
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    # (About 15 minutes with everything cached.)
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
           - name: macOS
             os: macos-latest
-            artifact: eshvi-n-macos-arm64
+            artifact: macos-arm64
           # Linux and Windows are off until things settle; their steps below
           # stay, so turning them back on is uncommenting these.
           # - name: Linux
           #   os: ubuntu-latest
-          #   artifact: eshvi-n-linux-x86_64
+          #   artifact: linux-x86_64
           # - name: Windows
           #   os: windows-latest
-          #   artifact: eshvi-n-windows-x86_64
+          #   artifact: windows-x86_64
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
 
@@ -57,7 +61,7 @@ jobs:
         run: nvim --version | head -1
 
       # slang v12.1 with our patch, for svtrace (the signal trace), which the app
-      # ships beside eshvi-n. A cold build is a few minutes; the cache keeps it.
+      # ships beside itself. A cold build is a few minutes; the cache keeps it.
       - name: Cache slang
         if: runner.os == 'macOS'
         uses: actions/cache@v4
@@ -70,7 +74,10 @@ jobs:
         if: runner.os == 'macOS'
         run: scripts/build-slang.sh
 
-      # (The whole workspace: eshvi-n and svtrace.)
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # (The whole workspace: eshvi, eshvi-n and svtrace.)
       - name: Build
         run: cargo build --release --locked
 
@@ -80,28 +87,52 @@ jobs:
       - name: Package (macOS)
         if: runner.os == 'macOS'
         run: |
-          scripts/bundle-macos.sh target/release/eshvi-n dist
-          # (The script leaves the signal trace out, with a note, when they're missing.)
-          test -x dist/Eshvi-n.app/Contents/MacOS/svtrace
-          test -x dist/Eshvi-n.app/Contents/MacOS/slang
-          dist/Eshvi-n.app/Contents/MacOS/slang --help | grep -q -- --ast-json-compact
-          ditto -c -k --keepParent dist/Eshvi-n.app dist/${{ matrix.artifact }}.zip
+          for app in Eshvi:eshvi Eshvi-n:eshvi-n; do
+            name=${app%:*} exe=${app#*:}
+            scripts/bundle-macos.sh target/release/$exe dist
+            # (The script leaves the signal trace out, with a note, when they're missing.)
+            test -x dist/$name.app/Contents/MacOS/svtrace
+            test -x dist/$name.app/Contents/MacOS/slang
+            dist/$name.app/Contents/MacOS/slang --help | grep -q -- --ast-json-compact
+            ditto -c -k --keepParent dist/$name.app dist/$exe-${{ matrix.artifact }}.zip
+          done
       - name: Package (Linux)
         if: runner.os == 'Linux'
         run: |
           mkdir -p dist
-          tar -czf dist/${{ matrix.artifact }}.tar.gz -C target/release eshvi-n
+          for exe in eshvi eshvi-n; do
+            tar -czf dist/$exe-${{ matrix.artifact }}.tar.gz -C target/release $exe
+          done
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: bash
         run: |
           mkdir -p dist
-          cp target/release/eshvi-n.exe dist/${{ matrix.artifact }}.exe
+          for exe in eshvi eshvi-n; do
+            cp target/release/$exe.exe dist/$exe-${{ matrix.artifact }}.exe
+          done
 
-      # One file, uploaded as is: downloading it gives that file, not a zip
+      # One file each, uploaded as is: downloading it gives that file, not a zip
       # of it (a zip inside a zip on macOS).
       - uses: actions/upload-artifact@v7
         with:
-          path: dist/${{ matrix.artifact }}.*
+          path: dist/eshvi-${{ matrix.artifact }}.*
           archive: false
           if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          path: dist/eshvi-n-${{ matrix.artifact }}.*
+          archive: false
+          if-no-files-found: error
+
+  dependencies:
+    name: Dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      # Known holes and versions that were taken back (deny.toml says which are known and why).
+      - run: cargo deny --all-features check advisories

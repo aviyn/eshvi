@@ -11,6 +11,8 @@ use crate::agent_status::AgentState;
 pub struct Busy {
     pub agents: Vec<(String, AgentState)>,
     pub terminals: Vec<Program>,
+    /// What git is doing ("Pushing"), with the folder of its window if that is another one.
+    pub git: Vec<String>,
 }
 
 /// A program a terminal runs.
@@ -54,6 +56,9 @@ pub fn what_ends(busy: &Busy, agent: bool, terminal: bool) -> Option<String> {
             parts.push(format!("{} terminals are running {} and {last}", many.len(), rest.join(", ")));
         }
     }
+    if !busy.git.is_empty() {
+        parts.push(format!("git isn't done yet ({})", busy.git.join(", ")));
+    }
     (!parts.is_empty()).then(|| parts.join(" and "))
 }
 
@@ -67,7 +72,7 @@ mod tests {
 
     fn ask(agents: &[(String, AgentState)], terminals: &[&str], a: bool, t: bool) -> Option<String> {
         let terminals: Vec<Program> = terminals.iter().map(|s| Program { name: s.to_string(), folder: None }).collect();
-        warning(&Busy { agents: agents.to_vec(), terminals }, a, t, "Quit")
+        warning(&Busy { agents: agents.to_vec(), terminals, git: vec![] }, a, t, "Quit")
     }
 
     #[test]
@@ -108,8 +113,14 @@ mod tests {
             Program { name: "npm".into(), folder: None },
             Program { name: "make".into(), folder: Some("two".into()) },
         ];
-        let busy = Busy { agents: vec![], terminals };
+        let busy = Busy { terminals, ..Busy::default() };
         assert_eq!(warning(&busy, true, true, "Quit").unwrap(), "2 terminals are running `npm` and `make` in two. Quit anyway?");
+    }
+
+    #[test]
+    fn what_git_does_is_asked_about() {
+        let busy = Busy { git: vec!["Pushing".into(), "Committing in two".into()], ..Busy::default() };
+        assert_eq!(warning(&busy, false, false, "Quit").unwrap(), "git isn't done yet (Pushing, Committing in two). Quit anyway?");
     }
 
     #[test]

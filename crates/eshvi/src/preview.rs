@@ -39,7 +39,8 @@ impl Previews {
                 while let Ok(newer) = inbox.try_recv() {
                     ask = newer;
                 }
-                if outbox.send(preview(&languages, &ask)).is_err() {
+                let failed = || PickerPreview { req: ask.req, path: ask.path.clone(), first_line: 1, note: "Can't show this file".into(), ..PickerPreview::default() };
+                if outbox.send(guard::job("a preview", || preview(&languages, &ask)).unwrap_or_else(failed)).is_err() {
                     return;
                 }
                 changed();

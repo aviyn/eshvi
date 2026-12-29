@@ -5,12 +5,14 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::process::Output;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use ed_core::{About, Bound, Call, Core, Covered, Kind, Lines, Out, Scripts, Step, Stopped, Takes};
-use ed_lua::{Ed, Macro, Plugin, Run};
+use ed_lua::{Ed, Macro, Plugin, Program, Run};
 use ed_proto::{keys, FileId, Pos};
+use guard::program::Stop;
 
 use crate::disk::{self, Now, Stamp};
 use crate::files::{self, Did};
@@ -42,8 +44,42 @@ pub struct Lua {
     folder: RefCell<PathBuf>,
     store: Rc<RefCell<Store>>,
     stamps: RefCell<HashMap<FileId, Stamp>>,
+    /// What plugins may run (`[plugins] programs`), and what runs.
+    programs: RefCell<Vec<String>>,
+    running: RefCell<HashMap<u64, Running>>,
+    /// Tells the engine that one has ended.
+    ended: Rc<dyn Fn() -> Tell>,
     /// What macros did to files, for the engine to note: by `Out::Did`'s number.
     did: RefCell<HashMap<u64, Did>>,
+}
+
+type Tell = Box<dyn FnOnce(Ended) + Send>;
+
+/// A program that a plugin runs.
+struct Running {
+    plugin: Rc<Plugin>,
+    name: String,
+    file: FileId,
+    /// The text's, when it started; `None`: that doesn't matter.
+    version: Option<u64>,
+    stop: Stop,
+    /// How it ended, once it has.
+    output: Option<Output>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.stop.stop();
+    }
+}
+
+/// So many run at once, at most.
+const PROGRAMS: usize = 8;
+
+/// How a plugin's program ended.
+pub struct Ended {
+    number: u64,
+    output: std::io::Result<Output>,
 }
 
 #[derive(Default)]
@@ -61,8 +97,11 @@ fn of_plugin(name: &str) -> &str {
 }
 
 impl Lua {
-    pub fn new(shipped: &'static [(&'static str, &'static str)], plugins: PathBuf, macros: PathBuf, store: Rc<RefCell<Store>>) -> Lua {
+    pub fn new(shipped: &'static [(&'static str, &'static str)], plugins: PathBuf, macros: PathBuf, store: Rc<RefCell<Store>>, ended: Rc<dyn Fn() -> Tell>) -> Lua {
         Lua {
+            programs: RefCell::default(),
+            running: RefCell::default(),
+            ended,
             store,
             shipped,
             plugins,
@@ -82,9 +121,12 @@ impl Lua {
     // Plugins.
 
     /// Load the plugins, but for `disabled`, in the order of their files' names.
-    /// The keys they have, and what was wrong. `init` is `init.lua` with the settings, whose
+    /// They may run `programs`. The keys they have, and what was wrong. `init` is `init.lua` with the settings, whose
     /// keymaps run functions as a plugin's do.
-    pub fn load(&self, disabled: &[String], init: Option<&(String, serde_json::Value)>, time: Duration) -> (Vec<Bound>, Vec<String>) {
+    pub fn load(&self, disabled: &[String], programs: Vec<String>, init: Option<&(String, serde_json::Value)>, time: Duration) -> (Vec<Bound>, Vec<String>) {
+        self.programs.replace(programs);
+        // (Nobody is there any more for what they say.)
+        self.running.borrow_mut().clear();
         let (mut bound, mut wrong) = (Vec::new(), Vec::new());
         let mut loaded = Loaded::default();
         // The app's have their code here, the user's their path.
@@ -192,6 +234,34 @@ impl Lua {
         let saves: Vec<u64> = self.loaded.borrow().saves.iter().map(|(id, ..)| *id).collect();
         let wrong = core.run_before_save(file, &saves);
         wrong.into_iter().for_each(|w| core.tell(true, &w.text));
+    }
+
+    /// A program has ended: whoever ran it goes on.
+    pub fn ended(&self, core: &mut Core, ended: Ended) {
+        let Ended { number, output } = ended;
+        let mut running = self.running.borrow_mut();
+        let Some(run) = running.get_mut(&number) else { return };
+        let (name, file, plugin) = (run.name.clone(), run.file, run.plugin.clone());
+        let changed = run.version.is_some_and(|v| v != core.version(file));
+        let failed = match output {
+            _ if !core.files().contains(&file) => Some(None),
+            _ if changed => Some(Some(format!("The text was changed while {name} ran, so nothing was done with what it says"))),
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Some(Some(format!("{name} took too long, and was stopped"))),
+            Err(e) => Some(Some(format!("{name} can't be run: {}", disk::why(&e)))),
+            Ok(output) => {
+                run.output = Some(output);
+                None
+            }
+        };
+        drop(running);
+        match failed {
+            Some(why) => {
+                plugin.forget(number);
+                why.into_iter().for_each(|why| core.tell(true, &why));
+            }
+            None => core.run_aside(file, &[Call::Ended { id: number }]).into_iter().for_each(|w| core.tell(true, &w.text)),
+        }
+        self.running.borrow_mut().remove(&number);
     }
 
     pub fn set_language(&self, file: FileId, language: Option<Language>) {
@@ -370,7 +440,7 @@ impl Scripts for Lua {
         let until = self.until.get().unwrap_or_else(|| Instant::now() + MACROS);
         self.until.set(Some(until));
         let read = self.macro_of(name, until)?;
-        read.play(&mut OnCore { core, lua: self }, times, until)
+        read.play(&mut OnCore { core, lua: self, plugin: None }, times, until)
     }
 
     fn variable(&self, core: &Core, file: FileId, name: &str) -> Option<String> {
@@ -398,9 +468,15 @@ impl Scripts for Lua {
                     let (_, plugin, index) = found.ok_or_else(|| Stopped::wrong("The plugin for this isn't loaded any more"))?;
                     (plugin, Run::Save { index })
                 }
-                Call::Code(code) => return ed_lua::run_code(code, &mut OnCore { core, lua: self }, until).map(|()| None),
+                Call::Code(code) => return ed_lua::run_code(code, &mut OnCore { core, lua: self, plugin: None }, until).map(|()| None),
+                Call::Ended { id } => {
+                    let ended = self.running.borrow_mut().get_mut(id).and_then(|run| Some((run.plugin.clone(), run.output.take()?)));
+                    let Some((plugin, output)) = ended else { return Ok(None) };
+                    let run = Run::Ended { number: *id, status: output.status.code(), out: &output.stdout, err: &output.stderr };
+                    return plugin.run(&mut OnCore { core, lua: self, plugin: Some(plugin.clone()) }, run, until);
+                }
             };
-            plugin.run(&mut OnCore { core, lua: self }, run, until)
+            plugin.run(&mut OnCore { core, lua: self, plugin: Some(plugin.clone()) }, run, until)
         })
     }
 }
@@ -409,6 +485,8 @@ impl Scripts for Lua {
 struct OnCore<'a> {
     core: &'a mut Core,
     lua: &'a Lua,
+    /// Whose code it is.
+    plugin: Option<Rc<Plugin>>,
 }
 
 impl OnCore<'_> {
@@ -496,6 +574,37 @@ impl Ed for OnCore<'_> {
 
     fn message(&mut self, text: &str) {
         self.core.tell(false, text);
+    }
+
+    fn path(&mut self) -> Option<String> {
+        Some(self.lua.folder.borrow().join(self.core.path(self.core.here())?).to_string_lossy().into_owned())
+    }
+
+    fn run(&mut self, program: Program) -> Result<u64, Stopped> {
+        let plugin = self.plugin.clone().ok_or_else(|| Stopped::wrong("Only a plugin can run a program"))?;
+        let name = program.argv[0].clone();
+        if !self.lua.programs.borrow().contains(&name) {
+            return Err(Stopped::wrong(format!("Plugins may not run {name}. To allow it, put it into config.toml: [plugins] programs = [\"{name}\"]")));
+        }
+        if self.lua.running.borrow().len() >= PROGRAMS {
+            return Err(Stopped::wrong("Too many programs of plugins run already"));
+        }
+        let path = ed_lsp::program(&name).ok_or_else(|| Stopped::wrong(format!("There is no program {name}")))?;
+        let mut command = std::process::Command::new(path);
+        command.args(&program.argv[1..]);
+        let folder = self.path().and_then(|p| Some(Path::new(&p).parent()?.to_owned())).filter(|f| f.is_dir());
+        command.current_dir(folder.unwrap_or_else(|| self.lua.folder.borrow().clone()));
+        let (number, stop, tell) = (self.lua.number(), Stop::default(), (self.lua.ended)());
+        let stops = stop.clone();
+        let work = move || {
+            let run = guard::job("running a plugin's program", || guard::program::output(&mut command, Some(program.input.into_bytes()), &stops, Some(program.time)));
+            tell(Ended { number, output: run.unwrap_or_else(|| Err(std::io::Error::other("something went wrong in Eshvi itself"))) });
+        };
+        std::thread::Builder::new().name("program".into()).spawn(work).map_err(|e| Stopped::wrong(format!("{name} can't be run: {e}")))?;
+        let file = self.core.here();
+        let version = (!program.if_changed).then(|| self.core.version(file));
+        self.lua.running.borrow_mut().insert(number, Running { plugin, name, file, version, stop, output: None });
+        Ok(number)
     }
 }
 

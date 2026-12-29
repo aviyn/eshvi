@@ -748,7 +748,7 @@ impl VimApp {
             .filter_map(|t| t.foreground.clone())
             .map(|name| crate::quit_confirm::Program { name, folder: None })
             .collect();
-        crate::quit_confirm::Busy { agents, terminals }
+        crate::quit_confirm::Busy { agents, terminals, git: self.git_ops.long().map(str::to_owned).into_iter().collect() }
     }
 
     /// Keep up with the other windows: the menu bar is the front one's, and quitting closes
@@ -776,6 +776,8 @@ impl VimApp {
                     self.bridge.send(UiCommand::OpenFile { path, split: false });
                     self.set_focus(Focus::Editor);
                 }
+                // (No terminal here asks for this.)
+                crate::open_windows::Task::OpenFiles(..) => {}
                 crate::open_windows::Task::NewWindow => self.ask_path(ctx, crate::file_dialog::Purpose::NewWindow),
                 crate::open_windows::Task::ShowFolder(path) => self.show_folder_here(&path),
                 crate::open_windows::Task::LoadSession(name) => self.load_session(name),

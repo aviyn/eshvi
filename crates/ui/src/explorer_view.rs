@@ -2,8 +2,10 @@
 //! icons, mouse and keyboard navigation, the current file revealed, and
 //! file operations (new, rename, move to Trash) from menus or keys.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat, TextWrapping};
 use egui::{Align2, Color32, FontId, Id, Key, Modifiers, Pos2, Rect, ScrollArea, Sense, Stroke, Vec2};
@@ -12,7 +14,7 @@ use crate::decorations::{DecoColors, Decorations};
 use crate::explorer::{Row, Settle, Tree, TreeWatcher};
 use crate::fonts::GridFonts;
 use crate::icons::{IconTextures, IconTheme};
-use crate::side_bar::{pane_body, title_button};
+use crate::side_bar::{in_sight, pane_body, skip_rows, title_button};
 use crate::tree_view::{self, TreeView};
 
 #[derive(Clone, Copy, Debug)]
@@ -166,11 +168,32 @@ struct CachedTree {
 const KEEP_TREES: usize = 8;
 
 /// A row as drawn: a folder's title (with several folders) or a row of its tree.
+#[derive(Clone)]
 struct Line {
     /// Whose it is, in `sections`.
     section: usize,
     title: bool,
     row: Row,
+}
+
+/// What a section's lines are made of.
+struct Shown {
+    name: String,
+    root: PathBuf,
+    /// `None`: it is closed.
+    rows: Option<Rc<[Row]>>,
+}
+
+impl PartialEq for Shown {
+    fn eq(&self, other: &Self) -> bool {
+        // (A tree's rows are the same ones until it changes.)
+        let same = match (&self.rows, &other.rows) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        same && self.name == other.name && self.root == other.root
+    }
 }
 
 /// What a context menu is of.
@@ -198,6 +221,8 @@ pub struct ExplorerView {
     own: bool,
     /// The folders shown (`wanted`): the main one, then the added ones.
     sections: Vec<Section>,
+    /// `lines`, and what they were made of.
+    lines: RefCell<Option<(Vec<Shown>, Rc<[Line]>)>>,
     /// Trees of folders that left, oldest first: one that comes back shows as it was left.
     cache: Vec<CachedTree>,
     /// Open folders and closed sections of a session, for folders that aren't there yet
@@ -296,6 +321,7 @@ impl ExplorerView {
             dir: None,
             own: false,
             sections: Vec::new(),
+            lines: RefCell::default(),
             cache: Vec::new(),
             restored: Default::default(),
             visible,
@@ -598,18 +624,24 @@ impl ExplorerView {
         self.several() && self.multi.is_empty() && self.selected_section().is_some_and(|i| Some(&self.sections[i].tree.root) == self.selected.as_ref())
     }
 
-    /// The rows as drawn, top to bottom.
-    fn lines(&self) -> Vec<Line> {
+    /// The rows as drawn, top to bottom. They are kept until something changes.
+    fn lines(&self) -> Rc<[Line]> {
         let several = self.several();
-        let mut lines = Vec::new();
-        for (section, (s, (name, root))) in self.sections.iter().zip(self.folders()).enumerate() {
-            if several {
-                lines.push(Line { section, title: true, row: Row { path: root, name, depth: 0, is_dir: true, expanded: s.open, nest: None } });
-            }
-            if s.open || !several {
-                lines.extend(s.tree.rows().into_iter().map(|row| Line { section, title: false, row }));
-            }
+        let shown = |s: &Section| (s.open || !several).then(|| s.tree.rows());
+        let of: Vec<Shown> = self.sections.iter().zip(self.folders()).map(|(s, (name, root))| Shown { name, root, rows: shown(s) }).collect();
+        let mut known = self.lines.borrow_mut();
+        if let Some((_, lines)) = known.as_ref().filter(|(was, _)| *was == of) {
+            return lines.clone();
         }
+        let mut lines = Vec::new();
+        for (section, Shown { name, root, rows }) in of.iter().enumerate() {
+            if several {
+                lines.push(Line { section, title: true, row: Row { path: root.clone(), name: name.clone(), depth: 0, is_dir: true, expanded: rows.is_some(), nest: None } });
+            }
+            lines.extend(rows.iter().flat_map(|rows| rows.iter().cloned()).map(|row| Line { section, title: false, row }));
+        }
+        let lines: Rc<[Line]> = lines.into();
+        *known = Some((of, lines.clone()));
         lines
     }
 
@@ -705,7 +737,13 @@ impl ExplorerView {
     pub fn poll(&mut self, ctx: &egui::Context) -> bool {
         let now = std::time::Instant::now();
         let mut changed = false;
+        let mut read = false;
         for s in &mut self.sections {
+            // (A folder on a slow disk.)
+            read |= s.tree.poll();
+            if s.tree.is_waiting() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
             let Some(w) = &s.watcher else { continue };
             s.settle.add(w.changed.try_iter(), now);
             match s.settle.take(now) {
@@ -718,8 +756,12 @@ impl ExplorerView {
                 Err(wait) => ctx.request_repaint_after(wait),
             }
         }
-        if changed {
+        if changed || read {
             self.sync_watched();
+        }
+        // (The current file's row may be there only now.)
+        if read && self.selected.is_some() && self.selected == self.active {
+            self.scroll_to_selected = true;
         }
         changed
     }
@@ -784,7 +826,7 @@ impl ExplorerView {
     fn copy_into(&mut self, paths: &[PathBuf], dir: &Path, ctx: &egui::Context) {
         let (paths, dir, ctx, tx) = (paths.to_vec(), dir.to_path_buf(), ctx.clone(), self.copies.0.clone());
         std::thread::spawn(move || {
-            let (last, errors) = copy_paths(&paths, &dir);
+            let (last, errors) = guard::job("copying files", || copy_paths(&paths, &dir)).unwrap_or_default();
             let _ = tx.send(CopyDone { dir, last, errors });
             ctx.request_repaint();
         });
@@ -889,8 +931,8 @@ impl ExplorerView {
 
     fn selected_row(&self) -> Option<Row> {
         let sel = self.selected.as_ref()?;
-        let mut lines = self.lines();
-        let visible = self.selected_line(&lines).map(|i| lines.swap_remove(i).row);
+        let lines = self.lines();
+        let visible = self.selected_line(&lines).map(|i| lines[i].row.clone());
         // The selection may be inside a collapsed folder.
         visible.or_else(|| {
             sel.exists().then(|| Row {
@@ -1326,7 +1368,6 @@ impl ExplorerView {
 
     /// Draw the explorer contents into the panel's `ui`, below `header`
     /// (the side bar's: the "⋯" goes at its right end).
-    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -1401,13 +1442,35 @@ impl ExplorerView {
         let lists = if self.outline_enabled { (rest - row_h - body).max(row_h * 2.0) } else { rest };
         ScrollArea::vertical().id_salt(&first).max_height(lists).auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
-            for (i, line) in lines.iter().enumerate() {
-                let row = &line.row;
-                if let Some((at, depth)) = new_at {
-                    if at == i {
-                        actions.extend(self.edit_row(ui, None, depth, row_h, &font, colors, ppp));
-                    }
+            let (top, width) = (ui.cursor().min, ui.available_width());
+            // (Items: the lines, with a new entry's row among them.)
+            let item_of = |i: usize| i + usize::from(new_at.is_some_and(|(at, _)| at <= i));
+            let place = |i: usize| Rect::from_min_size(top + Vec2::new(0.0, item_of(i) as f32 * row_h), Vec2::new(width, row_h));
+            if let Some(i) = scroll_to.then(|| self.selected_line(&lines)).flatten() {
+                ui.scroll_to_rect(place(i), None);
+            }
+            // (With its files below it.)
+            let is_folder = |l: &Line| scroll_to_folder.as_ref() == Some(&l.row.path) && (l.title || self.section_for(&l.row.path) == Some(l.section));
+            if let Some(i) = scroll_to_folder.as_ref().and_then(|_| lines.iter().position(is_folder)) {
+                ui.scroll_to_rect(place(i), Some(egui::Align::Min));
+            }
+            let count = lines.len() + usize::from(new_at.is_some());
+            // Only what is in sight is drawn, and a name that is being edited, which has the keyboard.
+            let edited = new_at.map(|(at, _)| at).or_else(|| match &self.edit {
+                Some(Edit { kind: EditKind::Rename(p), .. }) => lines.iter().position(|l| !l.title && l.row.path == *p),
+                _ => None,
+            });
+            let mut next = 0;
+            for item in in_sight(ui.clip_rect(), top.y, row_h, count, edited) {
+                skip_rows(ui, item - next, row_h);
+                next = item + 1;
+                if let Some((_, depth)) = new_at.filter(|(at, _)| *at == item) {
+                    actions.extend(self.edit_row(ui, None, depth, row_h, &font, colors, ppp));
+                    continue;
                 }
+                let i = item - usize::from(new_at.is_some_and(|(at, _)| at < item));
+                let line = &lines[i];
+                let row = &line.row;
                 let renaming = !line.title && matches!(&self.edit, Some(Edit { kind: EditKind::Rename(p), .. }) if p == &row.path);
                 if renaming {
                     actions.extend(self.edit_row(ui, Some(row), row.depth, row_h, &font, colors, ppp));
@@ -1430,17 +1493,6 @@ impl ExplorerView {
                 resp.context_menu(|ui| self.menu(ui, if line.title { Of::Folder(line.section) } else { Of::Row(line) }, &mut actions));
                 // (A file can be in two sections, one folder inside the other: only where it was chosen.)
                 let selected = self.is_selected(&row.path) && (!self.multi.is_empty() || selected_section == Some(line.section));
-                // (With its files below it.)
-                if scroll_to_folder.as_ref() == Some(&row.path) && (line.title || self.section_for(&row.path) == Some(line.section)) {
-                    resp.scroll_to_me(Some(egui::Align::Min));
-                }
-                // (Before the check below: a row out of sight is the one to scroll to.)
-                if selected && scroll_to {
-                    resp.scroll_to_me(None);
-                }
-                if !ui.is_rect_visible(rect) {
-                    continue;
-                }
                 let resp = if line.title { resp.on_hover_text(crate::bookmarks::full(&row.path)) } else { resp };
                 #[cfg(test)]
                 if selected {
@@ -1516,11 +1568,7 @@ impl ExplorerView {
                     }
                 }
             }
-            if let Some((at, depth)) = new_at {
-                if at >= lines.len() {
-                    actions.extend(self.edit_row(ui, None, depth, row_h, &font, colors, ppp));
-                }
-            }
+            skip_rows(ui, count - next, row_h);
             // Below the rows: the folder they are of (the last one) takes drops.
             let rest = ui.available_rect_before_wrap();
             if rest.height() > 0.0 {
@@ -1596,7 +1644,6 @@ impl ExplorerView {
     /// The Outline, pinned at the panel's foot: its title bar (a click folds it;
     /// Collapse All and "⋯" at the right, shown folded or not), the band along its
     /// top edge that resizes it, and the tree.
-    #[allow(clippy::too_many_arguments)]
     fn outline_pane(&mut self, ui: &mut egui::Ui, colors: &ExplorerColors, font: &FontId, row_h: f32, rest: f32, body: f32, actions: &mut Vec<Action>) {
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::CLICK);
         #[cfg(test)]
@@ -1670,7 +1717,6 @@ impl ExplorerView {
     }
 
     /// The inline name field: for a rename (`row`) or a new entry at `depth`.
-    #[allow(clippy::too_many_arguments)]
     fn edit_row(
         &mut self,
         ui: &mut egui::Ui,
@@ -1740,7 +1786,6 @@ impl ExplorerView {
         vec![]
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn paint_row(
         &mut self,
         ui: &egui::Ui,
@@ -1917,6 +1962,9 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
             copy_tree(&entry.path(), &to.join(entry.file_name()))?;
         }
         Ok(())
+    } else if !meta.is_file() {
+        // (Reading a pipe might never end.)
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, format!("{} isn't a file", from.display())))
     } else {
         // Made here first, or not at all: `fs::copy` alone would replace a
         // file that appeared since the caller looked.
@@ -2363,7 +2411,7 @@ mod tests {
             let dest = root.join("dest");
             std::fs::create_dir(&dest).unwrap();
             std::fs::write(dest.join("keep.txt"), "keep").unwrap();
-            let (last, errs) = copy_paths(&[bad.clone()], &dest);
+            let (last, errs) = copy_paths(std::slice::from_ref(&bad), &dest);
             std::fs::set_permissions(bad.join("zz-unreadable"), std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
             // Running as root can read it; nothing to check then.
             if !errs.is_empty() {
@@ -2383,7 +2431,7 @@ mod tests {
             std::fs::write(root.join(f), "").unwrap();
         }
         let mut v = view_with(&root);
-        let line = |name: &str| v.lines().into_iter().find(|l| l.row.name == name).unwrap();
+        let line = |name: &str| v.lines().iter().find(|l| l.row.name == name).cloned().unwrap();
         let (la, lb, lc) = (line("a.rs"), line("b.rs"), line("c.rs"));
         let (a, b, c) = (&la.row, &lb.row, &lc.row);
         v.selected = Some(a.path.clone());
@@ -2426,6 +2474,12 @@ mod tests {
         rename_new(&root.join("a.txt"), &root.join("c.txt")).unwrap();
         assert_eq!(std::fs::read_to_string(root.join("c.txt")).unwrap(), "a");
         // A copy onto a file that is there fails and leaves it.
+        // Reading a pipe would wait for somebody who writes to it.
+        #[cfg(unix)]
+        {
+            assert!(std::process::Command::new("mkfifo").arg(root.join("pipe")).status().unwrap().success());
+            assert!(copy_tree(&root.join("pipe"), &root.join("copy")).is_err() && !root.join("copy").exists());
+        }
         let e = copy_tree(&root.join("c.txt"), &root.join("b.txt")).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read_to_string(root.join("b.txt")).unwrap(), "b");
@@ -2760,10 +2814,10 @@ mod tests {
         v.set_active(dir("two").join("b.rs"));
         assert_eq!(v.active(), Some(dir("two").as_path()));
         // A row chosen by hand (here, the title of the first).
-        let title = v.lines().into_iter().find(|l| l.title && l.row.path == dir("one")).unwrap();
+        let title = v.lines().iter().find(|l| l.title && l.row.path == dir("one")).cloned().unwrap();
         v.select_line(&title);
         assert_eq!(v.active(), Some(dir("one").as_path()));
-        let lib = v.lines().into_iter().find(|l| l.row.path == dir("two").join("lib")).unwrap();
+        let lib = v.lines().iter().find(|l| l.row.path == dir("two").join("lib")).cloned().unwrap();
         v.select_line(&lib);
         assert_eq!(v.active(), Some(dir("two").as_path()));
         // Another tab page in a folder of its own (it joined), its file there.
@@ -3113,7 +3167,7 @@ mod tests {
         h.get_by_label_contains("gone").click();
         h.run();
         h.run();
-        assert_eq!(h.state().view.bookmarks.folders(), [other.clone()]);
+        assert_eq!(h.state().view.bookmarks.folders(), std::slice::from_ref(&other));
         let acts = std::mem::take(&mut h.state_mut().actions);
         assert!(matches!(&acts[..], [Action::Note(n)] if n.contains("gone") && n.contains("removed")), "{acts:?}");
     }

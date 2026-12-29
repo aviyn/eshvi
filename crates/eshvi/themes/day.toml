@@ -12,6 +12,7 @@ gutter = "#ebe5df"
 "line_number" = "#8b7f8a"
 "line_number.current" = "#ac5402"
 cursor_line = "#dbd1dd"
+word = { underline = true }
 "bracket.match" = { bg = "#c9bcae", bold = true }
 popup = { fg = "#3d2b5a", bg = "#e4dcd4" }
 "popup.selection" = "#c9bcae"
@@ -32,6 +33,10 @@ hint = "#396847"
 attribute = "#ac5402"
 boolean = "#955f61"
 comment = { fg = "#837a72", italic = true }
+"comment.error" = { fg = "#a5222f", bold = true }
+"comment.note" = { fg = "#2848a9", bold = true }
+"comment.todo" = { fg = "#396847", bold = true }
+"comment.warning" = { fg = "#ac5402", bold = true }
 constant = "#955f61"
 constructor = "#ac5402"
 function = "#2848a9"

@@ -375,3 +375,27 @@ qcA<C-w>x<Esc>q@c
 qcfoxq@c
 qcd/o<CR>q@c
 qcVyPjq@c
+"ayw
+"Ayw
+"Ayy
+"ap
+"1p
+"2P
+"-p
++
+-
+_
+2+
+d+
+c-x<Esc>
+d_
+g*
+g#
+:s/a/b/<CR>&
+:s/a/b/<CR>j&
+:s/a/b/<CR>
+:s/ /_/g<CR>
+g;
+g,
+gqq
+gwip

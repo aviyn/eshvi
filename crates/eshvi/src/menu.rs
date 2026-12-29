@@ -2,12 +2,17 @@
 
 use std::path::PathBuf;
 
+use ed_proto::{Do, List, Pane, Panel};
+
 use Item::{Line, Of};
 
 /// Something a menu or a shortcut asks for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
-    New,
+    /// What the editor does.
+    Do(Do),
+    /// Show or hide what is around the text.
+    Panel(Panel),
     Open,
     OpenFolder,
     /// The folders that were open last, to choose from.
@@ -17,73 +22,23 @@ pub enum Act {
     CloseWindow,
     Save,
     SaveAs,
-    SaveAll,
     Close,
-    Undo,
-    Redo,
-    Cut,
-    Copy,
     Paste,
-    SelectAll,
-    Find,
-    FindNext,
-    FindPrevious,
-    FindInFiles,
-    AddMatch,
-    CursorAbove,
-    CursorBelow,
     SideBar,
     Explorer,
     SourceControl,
-    Preview,
-    PreviewBeside,
-    Outline,
-    Panel,
-    Problems,
-    GitOutput,
-    Terminal,
-    NewTerminal,
     NextTerminal,
     PreviousTerminal,
     CloseTerminal,
-    Agent,
-    MaximizeAgent,
-    SendToAgent,
     ZoomIn,
     ZoomOut,
     ActualSize,
-    Commands,
     Themes,
-    GoToFile,
-    RecentFiles,
-    Marks,
+    ReplaceInFiles,
     FileHistory,
     LineHistory,
-    Definition,
-    TypeDefinition,
-    Declaration,
-    References,
-    Symbols,
-    ProjectSymbols,
-    GoToProblem,
-    NextProblem,
-    PreviousProblem,
-    CodeActions,
-    InlayHints,
     /// What can be typed next.
     NextKeys,
-    NextChange,
-    PreviousChange,
-    StageChange,
-    UndoChange,
-    NextTab,
-    PreviousTab,
-    Fold,
-    Unfold,
-    FoldAll,
-    UnfoldAll,
-    SplitRight,
-    SplitDown,
     EqualSplits,
     /// Their files stay open.
     CloseOtherSplits,
@@ -95,12 +50,12 @@ impl Act {
     /// Its name where it edits text: a text field that has the keyboard gets it.
     pub fn text_edit(self) -> Option<&'static str> {
         Some(match self {
-            Act::Undo => "undo",
-            Act::Redo => "redo",
-            Act::Cut => "cut",
-            Act::Copy => "copy",
+            Act::Do(Do::Undo) => "undo",
+            Act::Do(Do::Redo) => "redo",
+            Act::Do(Do::Cut) => "cut",
+            Act::Do(Do::Copy) => "copy",
             Act::Paste => "paste",
-            Act::SelectAll => "select_all",
+            Act::Do(Do::SelectAll) => "select_all",
             _ => return None,
         })
     }
@@ -126,7 +81,7 @@ pub const MENUS: [(&str, &[Item]); 6] = [
     (
         "File",
         &[
-            Of("New File", "⌘N", Act::New),
+            Of("New File", "⌘N", Act::Do(Do::New)),
             Of("Open…", "⌘O", Act::Open),
             Of("Open Folder…", "", Act::OpenFolder),
             Of("Open Recent Folder…", "", Act::RecentFolders),
@@ -135,7 +90,7 @@ pub const MENUS: [(&str, &[Item]); 6] = [
             Line,
             Of("Save", "⌘S", Act::Save),
             Of("Save As…", "⇧⌘S", Act::SaveAs),
-            Of("Save All", "⌥⌘S", Act::SaveAll),
+            Of("Save All", "⌥⌘S", Act::Do(Do::SaveAll)),
             Line,
             Of("Close Editor", "⌘W", Act::Close),
             Of("Close Window", "⇧⌘W", Act::CloseWindow),
@@ -144,58 +99,60 @@ pub const MENUS: [(&str, &[Item]); 6] = [
     (
         "Edit",
         &[
-            Of("Undo", "⌘Z", Act::Undo),
-            Of("Redo", "⇧⌘Z", Act::Redo),
+            Of("Undo", "⌘Z", Act::Do(Do::Undo)),
+            Of("Redo", "⇧⌘Z", Act::Do(Do::Redo)),
             Line,
-            Of("Cut", "⌘X", Act::Cut),
-            Of("Copy", "⌘C", Act::Copy),
+            Of("Cut", "⌘X", Act::Do(Do::Cut)),
+            Of("Copy", "⌘C", Act::Do(Do::Copy)),
             Of("Paste", "⌘V", Act::Paste),
-            Of("Select All", "⌘A", Act::SelectAll),
+            Of("Select All", "⌘A", Act::Do(Do::SelectAll)),
             Line,
-            Of("Find", "⌘F", Act::Find),
-            Of("Find Next", "⌘G", Act::FindNext),
-            Of("Find Previous", "⇧⌘G", Act::FindPrevious),
-            Of("Find in Files…", "⇧⌘F", Act::FindInFiles),
+            Of("Find", "⌘F", Act::Do(Do::Find)),
+            Of("Find Next", "⌘G", Act::Do(Do::FindNext)),
+            Of("Find Previous", "⇧⌘G", Act::Do(Do::FindPrevious)),
+            Of("Find in Files…", "⇧⌘F", Act::Do(Do::Grep)),
+            Of("Replace in Files…", "⇧⌘H", Act::ReplaceInFiles),
             Line,
-            Of("Add Cursor at Next Match", "⌘D", Act::AddMatch),
-            Of("Add Cursor Above", "⌥⌘↑", Act::CursorAbove),
-            Of("Add Cursor Below", "⌥⌘↓", Act::CursorBelow),
+            Of("Add Cursor at Next Match", "⌘D", Act::Do(Do::AddMatch)),
+            Of("Add Cursor Above", "⌥⌘↑", Act::Do(Do::CursorAbove)),
+            Of("Add Cursor Below", "⌥⌘↓", Act::Do(Do::CursorBelow)),
             Line,
-            Of("Code Actions…", "⌘.", Act::CodeActions),
+            Of("Code Actions…", "⌘.", Act::Do(Do::Actions)),
             Line,
-            Of("Stage Change", "", Act::StageChange),
-            Of("Undo Change", "", Act::UndoChange),
+            Of("Stage Change", "", Act::Do(Do::StageChange)),
+            Of("Undo Change", "", Act::Do(Do::UndoChange)),
         ],
     ),
     (
         "View",
         &[
-            Of("Commands…", "⇧⌘P", Act::Commands),
+            Of("Commands…", "⇧⌘P", Act::Do(Do::List(List::Commands))),
             Of("Keys", "⇧⌘K", Act::NextKeys),
             Line,
             Of("Side Bar", "⌘B", Act::SideBar),
             Of("Explorer", "⇧⌘E", Act::Explorer),
             Of("Source Control", "⌃⇧G", Act::SourceControl),
-            Of("Outline", "", Act::Outline),
+            Of("Outline", "", Act::Panel(Panel::Outline(Pane::Toggle))),
             Line,
-            Of("Markdown Preview", "⇧⌘V", Act::Preview),
-            Of("Markdown Preview Beside", "⌥⇧⌘V", Act::PreviewBeside),
+            Of("Markdown Preview", "⇧⌘V", Act::Panel(Panel::Preview { beside: false })),
+            Of("Markdown Preview Beside", "⌥⇧⌘V", Act::Panel(Panel::Preview { beside: true })),
             Line,
-            Of("Panel", "⌘J", Act::Panel),
-            Of("Problems", "⇧⌘M", Act::Problems),
-            Of("Git Output", "⇧⌘U", Act::GitOutput),
-            Of("Terminal", "⌃`", Act::Terminal),
+            Of("Panel", "⌘J", Act::Panel(Panel::Bottom)),
+            Of("Problems", "⇧⌘M", Act::Panel(Panel::Problems)),
+            Of("Places Found", "", Act::Panel(Panel::Found(Pane::Toggle))),
+            Of("Git Output", "⇧⌘U", Act::Panel(Panel::GitOutput)),
+            Of("Terminal", "⌃`", Act::Panel(Panel::Terminal)),
             Line,
-            Of("Agent", "⌥⌘B", Act::Agent),
-            Of("Maximize Agent Panel", "⇧⌥⌘B", Act::MaximizeAgent),
-            Of("Send to Agent", "⌥⌘K", Act::SendToAgent),
+            Of("Agent", "⌥⌘B", Act::Panel(Panel::Agent)),
+            Of("Maximize Agent Panel", "⇧⌥⌘B", Act::Panel(Panel::MaximizeAgent)),
+            Of("Send to Agent", "⌥⌘K", Act::Panel(Panel::SendToAgent(None))),
             Line,
-            Of("Inlay Hints", "", Act::InlayHints),
+            Of("Inlay Hints", "", Act::Do(Do::Hints)),
             Line,
-            Of("Fold", "⌥⌘[", Act::Fold),
-            Of("Unfold", "⌥⌘]", Act::Unfold),
-            Of("Fold All", "", Act::FoldAll),
-            Of("Unfold All", "", Act::UnfoldAll),
+            Of("Fold", "⌥⌘[", Act::Do(Do::Fold)),
+            Of("Unfold", "⌥⌘]", Act::Do(Do::Unfold)),
+            Of("Fold All", "", Act::Do(Do::FoldAll)),
+            Of("Unfold All", "", Act::Do(Do::UnfoldAll)),
             Line,
             Of("Theme…", "", Act::Themes),
             Of("Zoom In", "⌘=", Act::ZoomIn),
@@ -206,34 +163,36 @@ pub const MENUS: [(&str, &[Item]); 6] = [
     (
         "Go",
         &[
-            Of("Go to File…", "⌘P", Act::GoToFile),
-            Of("Go to Recent File…", "", Act::RecentFiles),
-            Of("Go to Mark…", "", Act::Marks),
+            Of("Go to File…", "⌘P", Act::Do(Do::Files)),
+            Of("Go to Recent File…", "", Act::Do(Do::List(List::RecentFiles))),
+            Of("Go to Mark…", "", Act::Do(Do::List(List::Marks))),
             Line,
-            Of("Go to Definition", "F12", Act::Definition),
-            Of("Go to Type Definition", "", Act::TypeDefinition),
-            Of("Go to Declaration", "", Act::Declaration),
-            Of("Go to References", "⇧F12", Act::References),
-            Of("Go to Symbol in File…", "⇧⌘O", Act::Symbols),
-            Of("Go to Symbol in Project…", "", Act::ProjectSymbols),
+            Of("Go to Definition", "F12", Act::Do(Do::Definition)),
+            Of("Go to Type Definition", "", Act::Do(Do::TypeDefinition)),
+            Of("Go to Declaration", "", Act::Do(Do::Declaration)),
+            Of("Go to References", "⇧F12", Act::Do(Do::References)),
+            Of("Go to Symbol in File…", "⇧⌘O", Act::Do(Do::Symbols)),
+            Of("Go to Symbol in Project…", "", Act::Do(Do::ProjectSymbols)),
             Line,
-            Of("Go to Problem…", "", Act::GoToProblem),
-            Of("Next Problem", "F8", Act::NextProblem),
-            Of("Previous Problem", "⇧F8", Act::PreviousProblem),
+            Of("Go to Problem…", "", Act::Do(Do::Problems)),
+            Of("Next Problem", "F8", Act::Do(Do::NextProblem)),
+            Of("Previous Problem", "⇧F8", Act::Do(Do::PreviousProblem)),
+            Of("Next Place Found", "F4", Act::Do(Do::NextFound)),
+            Of("Previous Place Found", "⇧F4", Act::Do(Do::PreviousFound)),
             Line,
-            Of("Next Change", "⌥F5", Act::NextChange),
-            Of("Previous Change", "⇧⌥F5", Act::PreviousChange),
+            Of("Next Change", "⌥F5", Act::Do(Do::NextChange)),
+            Of("Previous Change", "⇧⌥F5", Act::Do(Do::PreviousChange)),
             Of("History of the File…", "", Act::FileHistory),
             Of("History of the Line…", "", Act::LineHistory),
             Line,
-            Of("Next Tab", "⇧⌘]", Act::NextTab),
-            Of("Previous Tab", "⇧⌘[", Act::PreviousTab),
+            Of("Next Tab", "⇧⌘]", Act::Do(Do::NextTab)),
+            Of("Previous Tab", "⇧⌘[", Act::Do(Do::PreviousTab)),
         ],
     ),
     (
         "Terminal",
         &[
-            Of("New Terminal", "⌃⇧`", Act::NewTerminal),
+            Of("New Terminal", "⌃⇧`", Act::Panel(Panel::NewTerminal)),
             Line,
             Of("Next Terminal", "", Act::NextTerminal),
             Of("Previous Terminal", "", Act::PreviousTerminal),
@@ -244,8 +203,8 @@ pub const MENUS: [(&str, &[Item]); 6] = [
     (
         "Window",
         &[
-            Of("Split Right", "⌘\\", Act::SplitRight),
-            Of("Split Down", "", Act::SplitDown),
+            Of("Split Right", "⌘\\", Act::Do(Do::SplitRight)),
+            Of("Split Down", "", Act::Do(Do::SplitDown)),
             Of("Make Splits Equal", "", Act::EqualSplits),
             Line,
             Of("Close Other Splits", "", Act::CloseOtherSplits),
@@ -285,7 +244,7 @@ pub struct ItemState {
 
 /// The panels' items, which have a mark while it is shown.
 pub fn is_toggle(act: Act) -> bool {
-    matches!(act, Act::SideBar | Act::Explorer | Act::SourceControl | Act::Outline | Act::Preview | Act::InlayHints | Act::Panel | Act::Problems | Act::GitOutput | Act::Terminal | Act::Agent | Act::MaximizeAgent)
+    matches!(act, Act::SideBar | Act::Explorer | Act::SourceControl | Act::Panel(Panel::Outline(Pane::Toggle)) | Act::Panel(Panel::Preview { beside: false }) | Act::Do(Do::Hints) | Act::Panel(Panel::Bottom) | Act::Panel(Panel::Problems) | Act::Panel(Panel::Found(Pane::Toggle)) | Act::Panel(Panel::GitOutput) | Act::Panel(Panel::Terminal) | Act::Panel(Panel::Agent) | Act::Panel(Panel::MaximizeAgent))
 }
 
 #[cfg(target_os = "macos")]
@@ -493,13 +452,13 @@ mod tests {
         let shift = Modifiers { shift: true, ..cmd };
         assert_eq!(of_key(Key::S, cmd), Some(Act::Save));
         assert_eq!(of_key(Key::S, shift), Some(Act::SaveAs));
-        assert_eq!(of_key(Key::CloseBracket, shift), Some(Act::NextTab));
+        assert_eq!(of_key(Key::CloseBracket, shift), Some(Act::Do(Do::NextTab)));
         assert_eq!(of_key(Key::Comma, cmd), Some(Act::Settings));
         assert_eq!(of_key(Key::Equals, cmd), Some(Act::ZoomIn));
         assert_eq!(of_key(Key::K, cmd), None);
         assert_eq!(of_key(Key::G, Modifiers { ctrl: true, shift: true, ..Default::default() }), Some(Act::SourceControl));
-        assert_eq!(of_key(Key::Backtick, Modifiers::CTRL), Some(Act::Terminal));
-        assert_eq!(of_key(Key::Backtick, Modifiers { ctrl: true, shift: true, ..Default::default() }), Some(Act::NewTerminal));
+        assert_eq!(of_key(Key::Backtick, Modifiers::CTRL), Some(Act::Panel(Panel::Terminal)));
+        assert_eq!(of_key(Key::Backtick, Modifiers { ctrl: true, shift: true, ..Default::default() }), Some(Act::Panel(Panel::NewTerminal)));
         // Vim's own.
         assert_eq!(of_key(Key::W, Modifiers::CTRL), None);
     }

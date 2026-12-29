@@ -96,6 +96,11 @@ impl Folders {
         self.state.join("lsp")
     }
 
+    /// What Eshvi itself writes down.
+    pub fn log(&self) -> PathBuf {
+        self.state.join("eshvi.log")
+    }
+
     /// What was open in each folder: a file each.
     pub fn sessions(&self) -> PathBuf {
         self.state.join("sessions")

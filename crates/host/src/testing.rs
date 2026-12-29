@@ -30,6 +30,9 @@ impl Request for Req {
     fn on(&self) -> On<'_> {
         if self.files.is_empty() { On::Folder(&self.folder) } else { On::Files(&self.folder) }
     }
+    fn files(&self) -> &[PathBuf] {
+        &self.files
+    }
     fn session(&self) -> Option<&str> {
         self.session.as_deref()
     }

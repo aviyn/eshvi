@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use ed_engine::{places, Cells, Shows};
-use ed_proto::{Change, Folding, Layout, Line, Mode, Pos, Room, Scope, Severity, StyledLine, ViewFrame, BRACKET, SEARCH_CURRENT, SEARCH_MATCH, SELECTION};
+use ed_proto::{Change, Folding, Layout, Line, Mode, Pos, Room, Scope, Severity, StyledLine, ViewFrame, BRACKET, SEARCH_CURRENT, SEARCH_MATCH, SELECTION, WORD};
 use grid::{CursorShape, Editor, Grid, HlId, ModeInfo};
 use ui::renderer::{CHEVRONS, GUIDE};
 use unicode_width::UnicodeWidthChar;
@@ -118,7 +118,6 @@ fn laid_out(line: &StyledLine) -> Line<'_> {
 }
 
 /// Put what `view` shows on the grid `id` of this size. `before` is what it shows until now.
-#[allow(clippy::too_many_arguments)]
 pub fn fill(editor: &mut Editor, inks: &mut Inks, theme: &Theme, view: &ViewFrame, lit: &Lit, id: u64, cols: usize, rows: usize, before: Option<&Shown>) -> Shown {
     let gutter = gutter(view).min(cols.saturating_sub(1));
     let columns = cols.saturating_sub(gutter + SPARE).max(1);
@@ -317,6 +316,7 @@ fn name(theme: &Theme, name: &str) -> Style {
     match name {
         SELECTION | SEARCH_MATCH | SEARCH_CURRENT => theme.ui(name),
         BRACKET => theme.bracket(),
+        WORD => theme.word(),
         _ if name.starts_with("diagnostic.") => theme.problem(name),
         _ => theme.syntax(name).unwrap_or_default(),
     }
