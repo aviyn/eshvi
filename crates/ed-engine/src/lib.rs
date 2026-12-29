@@ -15,8 +15,9 @@ mod memory;
 mod recovery;
 mod scripts;
 
+use std::cell::Cell;
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -67,6 +68,8 @@ enum In {
 pub struct Engine {
     commands: Sender<In>,
     events: Receiver<Vec<Event>>,
+    /// There won't be more of them.
+    gone: Cell<bool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -79,7 +82,7 @@ impl Engine {
             let commands = commands.clone();
             move || engine::run(start, commands, inbox, outbox)
         });
-        Engine { commands, events, thread: Some(thread.expect("a thread")) }
+        Engine { commands, events, gone: Cell::new(false), thread: Some(thread.expect("a thread")) }
     }
 
     pub fn send(&self, command: Command) {
@@ -89,14 +92,36 @@ impl Engine {
 
     /// What happened since the last time.
     pub fn events(&self) -> Vec<Event> {
-        self.events.try_iter().flatten().collect()
+        let mut events = Vec::new();
+        loop {
+            match self.events.try_recv() {
+                Ok(more) => events.extend(more),
+                Err(end) => {
+                    self.gone.set(end == TryRecvError::Disconnected);
+                    return events;
+                }
+            }
+        }
+    }
+
+    /// It has ended, and all it said was heard: after `Exited`, or without that when something
+    /// went wrong in Eshvi itself. Then there are copies of what wasn't saved.
+    pub fn is_gone(&self) -> bool {
+        self.gone.get()
     }
 
     /// The same, but wait for something to happen.
     pub fn wait(&self, most: std::time::Duration) -> Vec<Event> {
-        let mut events = self.events.recv_timeout(most).unwrap_or_default();
-        events.extend(self.events());
-        events
+        match self.events.recv_timeout(most) {
+            Ok(mut events) => {
+                events.extend(self.events());
+                events
+            }
+            Err(end) => {
+                self.gone.set(end == RecvTimeoutError::Disconnected);
+                Vec::new()
+            }
+        }
     }
 }
 

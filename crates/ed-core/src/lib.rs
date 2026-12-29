@@ -391,6 +391,11 @@ impl Core {
         self.get(file).map_or(ropey::Rope::new(), |f| f.text.rope().clone())
     }
 
+    /// Whether the last line ends with a line break on disk. (It has none in `rope`.)
+    pub fn ends_with_break(&self, file: FileId) -> bool {
+        self.get(file).is_some_and(File::ends_with_break)
+    }
+
     /// The text as it is written to disk.
     pub fn contents(&self, file: FileId) -> String {
         self.get(file).map_or(String::new(), |f| f.contents())
@@ -706,16 +711,26 @@ impl Core {
 
     /// Give a file another text, which isn't saved. It is a change to undo.
     pub fn replace(&mut self, file: FileId, contents: &str) {
-        let Some(old) = self.get(file) else { return };
-        let new = File::new(file, None, contents, self.options.indent);
-        let (old, new) = (old.text.to_text(), new.text.to_text());
+        if self.get(file).is_none() {
+            return;
+        }
+        // (What is typed into several lines, or over others, counts on those being there.)
+        if self.view().file == file && (self.is_inserting() && self.keys.in_block || self.view().state.mode() == vimlet::Mode::Replace) {
+            self.leave_insert();
+        }
+        let like = File::new(file, None, contents, self.options.indent);
+        let (old, new) = (self.text(file), like.text.to_text());
         if old != new {
             // Only what is between the start and the end they share, so that marks stay.
             let start = alike(old.chars(), new.chars());
             let end = alike(old[start..].chars().rev(), new[start..].chars().rev());
-            self.change(file, vec![(start..old.len() - end, new[start..new.len() - end].to_owned())]);
+            self.change_elsewhere(file, vec![(start..old.len() - end, new[start..new.len() - end].to_owned())]);
         }
         let file = self.files.iter_mut().find(|f| f.id == file).expect("it was there");
+        if file.end_lines_as(&like) {
+            // (Undo gives the old text, but not the old line breaks.)
+            file.history.never_saved();
+        }
         file.history.close();
         self.sync();
     }
@@ -744,18 +759,22 @@ impl Core {
             all.push((start + head..end - tail, new[head..new.len() - tail].to_owned()));
         }
         all.retain(|(range, new)| !range.is_empty() || !new.is_empty());
-        // A cursor in a changed part stays in its line.
-        let inside = |at: usize| all.iter().any(|(r, _)| r.start < at && at < r.end);
-        let cursors: Vec<(ViewId, Pos)> = self.views.iter().filter(|(_, v)| v.file == id && inside(v.cursor)).map(|(view, v)| (*view, file.text.pos(v.cursor))).collect();
-        if inserting {
-            let start = self.keys.insert_start;
-            let before = all.iter().filter(|(r, _)| r.end <= start && r.start < start);
-            self.keys.insert_start = before.fold(start, |at, (r, new)| at + new.len() - r.len());
+        // A cursor in a changed part stays in that part's line, and in its column.
+        let mut cursors = Vec::new();
+        for (view, v) in self.views.iter().filter(|(_, v)| v.file == id) {
+            let Some(i) = all.iter().position(|(r, _)| r.start < v.cursor && v.cursor < r.end) else { continue };
+            let (range, new) = &all[i];
+            let start = all[..i].iter().fold(range.start, |at, (r, new)| at + new.len() - r.len());
+            cursors.push((*view, file.text.pos(range.start), file.text.pos(v.cursor), start..start + new.len()));
         }
-        self.change(id, all);
-        for (view, pos) in cursors {
-            let at = self.get(id).map_or(0, |f| f.text.at(pos));
-            self.views.get_mut(&view).expect("it was there").cursor = at;
+        self.change_elsewhere(id, all);
+        for (view, from, at, part) in cursors {
+            let text = &self.files.iter().find(|f| f.id == id).expect("it was there").text;
+            let start = text.pos(part.start);
+            let byte = if at.line == from.line { at.byte - from.byte + start.byte } else { at.byte };
+            let view = self.views.get_mut(&view).expect("it was there");
+            view.cursor = text.at(Pos::new(at.line - from.line + start.line, byte)).min(part.end);
+            view.settle(text);
         }
         if !inserting && self.view().file == id {
             let on = self.on_character(self.view().cursor);
@@ -765,6 +784,15 @@ impl Core {
         self.sync();
         self.reveal(self.active);
         Ok(())
+    }
+
+    /// Make changes that nobody typed.
+    fn change_elsewhere(&mut self, id: FileId, changes: ops::Changes) {
+        if self.view().file == id {
+            self.keys.insert_start = moved_with(self.keys.insert_start, &changes);
+        }
+        self.change(id, changes);
+        self.look_for_leaps_again(id);
     }
 
     /// Write a file to its own path, or to `path`.
@@ -806,7 +834,8 @@ impl Core {
                 if of.path.get_or_insert_with(|| path.to_owned()) == path {
                     state.into_iter().for_each(|s| of.history.set_saved(s));
                 }
-                if let Some(view) = closing {
+                // (It can be gone meanwhile, or show another file.)
+                if let Some(view) = closing.filter(|v| self.file_of(*v) == Some(file)) {
                     if let Err(error) = self.close(view, false) {
                         self.complain(error);
                     }
@@ -837,7 +866,10 @@ impl Core {
 
     /// End what goes on in the active split, and note where its cursor is.
     fn leave_file(&mut self) {
+        self.stop_asking();
         self.one_cursor();
+        // (Or the rest of a command that began here would be done there.)
+        self.keys.forget_begun();
         let pos = self.pos();
         let closed = self.view().closed.clone();
         let file = self.file_mut();
@@ -862,7 +894,7 @@ impl Core {
         let count = self.files.len();
         let now = self.files.iter().position(|f| f.id == self.view().file).unwrap_or(0);
         let to = match to {
-            Some(to) if to > count => return false,
+            Some(to) if !(1..=count).contains(&to) => return false,
             Some(to) => to - 1,
             None => (now as isize + by).rem_euclid(count as isize) as usize,
         };
@@ -969,6 +1001,18 @@ impl Core {
         self.global_marks.values_mut().filter(|m| m.file == Some(file)).for_each(|m| m.file = None);
         self.out.push(Out::Closed { file, path, pos: cursor });
     }
+}
+
+/// Where `at` is after `changes`, which are in order. Inside of one, it is where that starts.
+fn moved_with(at: usize, changes: &ops::Changes) -> usize {
+    let mut to = at;
+    for (range, new) in changes.iter().take_while(|(r, _)| r.start < at) {
+        if range.end > at {
+            return to - (at - range.start);
+        }
+        to = to + new.len() - range.len();
+    }
+    to
 }
 
 /// How many bytes both start with.

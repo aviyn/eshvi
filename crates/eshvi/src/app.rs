@@ -225,6 +225,8 @@ pub struct Window {
     saving: Option<dialogs::Saving>,
     /// The engine is through, so the window can close.
     leaving: bool,
+    /// It ended by itself, by an error in Eshvi; that was said.
+    lost_engine: bool,
 }
 
 /// A split's text as it is on its grid.
@@ -359,6 +361,7 @@ impl Window {
             questions: VecDeque::new(),
             saving: None,
             leaving: false,
+            lost_engine: false,
             folder: None,
             theme: Arc::new(theme),
             config,
@@ -522,6 +525,11 @@ impl Window {
         for event in self.engine.events() {
             self.event(ctx, event);
         }
+        if self.engine.is_gone() && !self.leaving && !self.lost_engine {
+            self.lost_engine = true;
+            self.saving = None;
+            self.complain("Something went wrong in Eshvi itself, and this window can't edit any more. There are copies of what wasn't saved: close the window, and open its files again to restore them.");
+        }
         for news in self.setup.hear() {
             match news {
                 News::Languages => {
@@ -601,7 +609,7 @@ impl Window {
                 if self.setting_saved(ctx, &path) {
                     self.seat.tell_others(&Task::Saved(path.clone()));
                 }
-                self.saved(&path);
+                self.saved(ctx, &path);
             }
             Event::Staged(_) => self.scm.again = true,
             Event::Unsaved { files, closing } => self.ask(dialogs::Question::Unsaved { files, closing }),
@@ -637,19 +645,22 @@ impl Window {
             Event::Arranged(text) => self.session.text = text,
             Event::Selected(selected) => self.claude.set_selected(selected),
             Event::Progress(progress) => self.help.progress = progress,
-            Event::Exited => {
-                self.leaving = true;
-                self.keep_session(ctx, true);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
+            Event::Exited => self.leave(ctx),
         }
     }
 
-    fn saved(&mut self, path: &Path) {
+    /// Nothing is left to be asked.
+    fn leave(&mut self, ctx: &egui::Context) {
+        self.leaving = true;
+        self.keep_session(ctx, true);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn saved(&mut self, ctx: &egui::Context, path: &Path) {
         self.scm.saved = true;
         self.claude.saved(Ok(path));
         self.agents.changes.saved(path);
-        self.saved_one();
+        self.saved_one(ctx);
     }
 
     /// If this file says how windows are, go by what is in it now. (It can have been saved in
@@ -728,7 +739,7 @@ impl Window {
             Act::OpenFolder => self.wanted = Some(Purpose::OpenFolder),
             Act::RecentFolders => self.list(ctx, List::RecentFolders),
             Act::NewWindow => self.wanted = Some(Purpose::NewWindow),
-            Act::CloseWindow => self.quit(false),
+            Act::CloseWindow => self.quit(ctx, false),
             Act::AddFolder => self.wanted = Some(Purpose::AddFolder),
             // (A file without a name gets one first.)
             Act::Save if self.active_tab().is_some_and(|t| t.path.is_none()) => self.wanted = Some(Purpose::SaveAs),
@@ -820,7 +831,7 @@ impl Window {
                 frame.views.iter().filter(|v| v.view != frame.active).for_each(|v| self.send(Command::CloseView(v.view)));
             }
             Act::Settings => self.open_settings(),
-            Act::Quit => self.quit(true),
+            Act::Quit => self.quit(ctx, true),
         }
     }
 

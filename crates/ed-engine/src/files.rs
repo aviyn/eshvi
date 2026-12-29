@@ -58,6 +58,7 @@ pub struct Target {
     /// As the core has it: `:w` can name the same file in another way.
     name: String,
     to_own: bool,
+    force: bool,
 }
 
 /// Where `to` is, or the file's own path. Not if there is something that the user hasn't seen,
@@ -85,14 +86,16 @@ pub fn target(core: &Core, folder: &Path, known: Option<Stamp>, file: FileId, to
         return Err(format!("{name} is open in another tab"));
     }
     let name = own.filter(|_| to_own).and_then(|p| p.to_str().map(str::to_owned)).unwrap_or(name);
-    Ok(Target { file, path, name, to_own })
+    Ok(Target { file, path, name, to_own, force })
 }
 
 impl Target {
     /// The path that it was written to; nothing is to be noted for a copy.
     pub fn write(self, core: &mut Core) -> Result<(String, Option<Did>), String> {
-        let Target { file, path, name, to_own } = self;
-        let stamp = disk::write(&path, &core.contents(file)).map_err(|why| format!("{name} wasn't saved: {why}"))?;
+        let Target { file, path, name, to_own, force } = self;
+        let contents = core.contents(file);
+        let fits = if force { Ok(()) } else { disk::fits(&path, &contents) };
+        let stamp = fits.and_then(|()| disk::write(&path, &contents)).map_err(|why| format!("{name} wasn't saved: {why}"))?;
         if !to_own {
             core.tell(false, &format!("Written to {name}"));
             return Ok((name, None));

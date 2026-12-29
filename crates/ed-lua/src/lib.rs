@@ -19,6 +19,7 @@ pub type Fields = serde_json::Map<String, Json>;
 
 mod config;
 mod ed;
+mod patterns;
 mod sandbox;
 mod script;
 

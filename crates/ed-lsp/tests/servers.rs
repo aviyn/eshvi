@@ -229,6 +229,17 @@ fn a_server_that_ends_is_started_again_three_times() {
 }
 
 #[test]
+fn crashes_of_long_ago_dont_count() {
+    let mut e = Editor::one(&[], "crash text");
+    e.servers.well = Duration::ZERO;
+    for _ in 0..5 {
+        e.hover("crash");
+        e.until("it runs again", |e| e.servers.can(FileId(0), "hoverProvider"));
+    }
+    assert!(!e.messages().iter().any(|m| m.contains("stays off")));
+}
+
+#[test]
 fn several_servers_and_one_that_never_answers() {
     let mut e = Editor::new(vec![server("a", &[("FAKE_NAME", "a:")]), server("b", &[("FAKE_NAME", "b:"), ("FAKE_CANNOT", "hoverProvider")]), server("c", &[("FAKE_NAME", "c:"), ("FAKE_DEAF", "1")])], &["wrong"]);
     e.until("all run", |e| e.servers.info(FileId(0)).matches(": running").count() == 3);

@@ -287,6 +287,7 @@ impl Core {
         let active = self.active;
         if self.view().file == id {
             edits.iter().for_each(|edit| self.keys.edited(edit));
+            self.edited_while_asking();
         }
         for (view_id, view) in &mut self.views {
             for edit in &edits {
@@ -315,8 +316,13 @@ impl Core {
                 mark.pos = crate::marks::moved(mark.pos, edit).unwrap_or(edit.start);
             }
         }
-        let version = self.get(id).map_or(0, |f| f.version);
-        self.out.push(Out::Edited { file: id, version, edits });
+        // (What was beside a cursor can have become one character with what is there now.)
+        let Some(file) = self.files.iter().find(|f| f.id == id) else { return };
+        self.views.values_mut().filter(|v| v.file == id).for_each(|v| v.settle(&file.text));
+        if let Some(cursors) = self.cursors.as_mut().filter(|c| self.views.get(&c.view).is_some_and(|v| v.file == id)) {
+            cursors.others.iter_mut().for_each(|one| one.settle(&file.text));
+        }
+        self.out.push(Out::Edited { file: id, version: file.version, edits });
     }
 
     /// Undo or redo `count` steps. Where the cursor goes, or `None` if there was none.
@@ -416,6 +422,7 @@ impl Core {
         if outcome == HostOutcome::Rejected {
             self.keys.failed = true;
         }
+        self.settle_view();
         Some(self.result(op, outcome))
     }
 
@@ -584,6 +591,10 @@ impl Core {
                 // The new line starts where this one does.
                 let [(range, new)] = &mut changes[..] else { return };
                 let line = text.line_of(range.start);
+                // (`.` of what was done to a selection, with only a line break here.)
+                if range.end > text.end(line) {
+                    return;
+                }
                 let indent = self.indentation(range.start);
                 let rest = text.slice(range.end..text.end(line));
                 let kept = rest.trim_start_matches([' ', '\t']).len();
@@ -680,8 +691,10 @@ impl Core {
                     self.keys.unclosed.clear();
                     self.keys.indented = false;
                     self.keys.opened = None;
-                    self.keys.in_block = self.view().selection.is_some_and(|s| matches!(s.shape, Shape::Block { .. }));
-                    self.keys.block = self.keys.in_block
+                    // (After a key that moved the cursor the other lines still wait for Esc.)
+                    let block = self.view().selection.is_some_and(|s| matches!(s.shape, Shape::Block { .. }));
+                    self.keys.in_block = block || self.keys.in_block && self.is_inserting();
+                    self.keys.block = block
                         && matches!(command.map(|c| c.action), Some(Action::Operate { .. }));
                     match command.map(|c| (c.action, c.count)) {
                         Some((Action::Insert(style @ (InsertStyle::OpenBelow | InsertStyle::OpenAbove)), count)) => {
@@ -715,6 +728,7 @@ impl Core {
             }
             Transaction::BreakInsert => (self.keys.indented, self.keys.repeats) = (false, false),
             Transaction::End => {
+                self.keys.in_block = false;
                 let at = self.view().cursor;
                 let (mut end, mut empty_lines) = (at, 0);
                 if let Some((count, indent)) = self.keys.opened.take() {
@@ -1008,10 +1022,11 @@ impl Core {
         let geometry = TerminalGeometry { tabstop: self.file().indent.tab() };
         let (view, text) = (self.view(), &self.file().text);
         let resolver = MotionResolver::from_view(document(self.file(), view.cursor, view.selection, &geometry));
-        let columns = resolver.block_columns(selection);
+        // (For `.` vimlet can want lines after the last.)
+        let (a, b) = (selection.anchor.0.min(text.len()), selection.cursor.0.min(text.len()));
+        let columns = resolver.block_columns(vimlet::Selection { anchor: ByteOffset(a), cursor: ByteOffset(b), ..selection });
         // (vimlet counts the width from here.)
         let left = columns.start;
-        let (a, b) = (selection.anchor.0, selection.cursor.0);
         let mut lines = text.line_of(a.min(b))..text.line_of(a.max(b)) + 1;
         let (mut from, mut to) = (left, columns.end);
         if self.keys.repeating {

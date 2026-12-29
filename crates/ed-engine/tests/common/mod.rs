@@ -65,6 +65,10 @@ pub struct App {
 
 impl App {
     pub fn new(folder: &Folder) -> App {
+        App::with(folder, Box::new(Cells), Box::new(|| {}))
+    }
+
+    pub fn with(folder: &Folder, layout: Box<dyn Layout>, wake: Box<dyn Fn() + Send>) -> App {
         let languages = Arc::new(ed_syntax::Languages::new(folder.0.join("grammars"), folder.0.join("languages")));
         let engine = Engine::start(Start {
             folder: folder.0.join("work"),
@@ -75,9 +79,9 @@ impl App {
             plugins: folder.0.join("plugins"),
             macros: folder.0.join("macros"),
             clipboard: Box::new(Private::default()),
-            layout: Box::new(Cells),
+            layout,
             languages: languages.clone(),
-            wake: Box::new(|| {}),
+            wake,
         });
         App { engine, languages, frame: None, tabs: Vec::new(), line: None, names: None, news: Vec::new() }
     }

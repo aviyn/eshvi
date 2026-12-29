@@ -707,6 +707,34 @@ fn the_block_that_the_mouse_or_the_cursor_is_in_has_an_edge() {
 }
 
 #[test]
+fn a_window_whose_engine_is_gone_says_so_and_closes() {
+    let home = Home::new(&[("work/a.txt", "one\n")]);
+    let mut w = home.open(&["a.txt"]);
+    // (An error where the engine can't go on.)
+    let start = ed_engine::Start {
+        folder: home.0.join("work"),
+        recovery: home.0.join("recovery"),
+        files: home.0.join("files.json"),
+        logs: home.0.join("logs"),
+        shipped: &[],
+        plugins: home.0.join("plugins"),
+        macros: home.0.join("macros"),
+        clipboard: Box::new(Private::default()),
+        layout: Box::new(ed_engine::Cells),
+        languages: w.w().languages.clone(),
+        wake: Box::new(|| panic!("the test wants it")),
+    };
+    w.h.state_mut().as_mut().unwrap().engine = Engine::start(start);
+    let said = |w: &Window| w.editor.messages.iter().filter(|m| m.text().contains("this window can't edit any more")).count();
+    w.until("it says so", |w| said(w) > 0);
+    w.typed("x");
+    w.settle();
+    assert_eq!((said(w.w()), w.w().leaving), (1, false));
+    w.act(Act::Quit);
+    w.until("it closes", |w| w.leaving);
+}
+
+#[test]
 fn closing_asks_about_what_is_not_saved() {
     let home = Home::new(&[("work/a.txt", "one\n"), ("work/b.txt", "two\n")]);
     let mut w = home.open(&["a.txt", "b.txt"]);

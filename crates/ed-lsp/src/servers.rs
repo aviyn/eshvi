@@ -10,7 +10,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ed_proto::{Diagnostic, Edit, FileId, Hint, Pos, Problems, Progress, Running, Severity, Signatures, Symbol};
+use ed_proto::{Diagnostic, Edit, FileId, Hint, Pos, Problem, Problems, Progress, Running, Severity, Signatures, Symbol};
 use ropey::Rope;
 use serde_json::{json, Value};
 
@@ -22,6 +22,8 @@ use crate::{uri, Config};
 
 /// How often a server that ended by itself is started again, and how long after.
 const RESTARTS: [Duration; 3] = [Duration::from_millis(100), Duration::from_secs(1), Duration::from_secs(3)];
+/// After it ran for this long, what was before doesn't count.
+const WELL: Duration = Duration::from_secs(5 * 60);
 /// Once one server answered, the others have this long.
 const PATIENCE: Duration = Duration::from_secs(1);
 /// How many changes are remembered, to move along what was said of the text before them.
@@ -199,6 +201,8 @@ pub struct Servers {
     /// Where each server's log is.
     logs: PathBuf,
     news: Vec<News>,
+    /// How long a server has to run until what was before doesn't count.
+    pub well: Duration,
 }
 
 impl Servers {
@@ -216,6 +220,7 @@ impl Servers {
             wake: Arc::new(wake),
             logs,
             news: Vec::new(),
+            well: WELL,
         }
     }
 
@@ -720,6 +725,9 @@ impl Servers {
         client.tasks.clear();
         client.said.clear();
         client.can = Value::Null;
+        if client.since.take().is_some_and(|t| t.elapsed() >= self.well) {
+            client.crashes = 0;
+        }
         client.crashes += 1;
         let (id, name, crashes) = (client.id, client.config.name.clone(), client.crashes);
         client.state = match RESTARTS.get(crashes as usize - 1) {
@@ -911,6 +919,7 @@ impl Servers {
         client.can = result["capabilities"].clone();
         client.encoding = if client.can["positionEncoding"] == "utf-8" { Encoding::Utf8 } else { Encoding::Utf16 };
         client.state = State::Running;
+        client.since = Some(Instant::now());
         client.name = result["serverInfo"]["name"].as_str().unwrap_or(&client.config.name).to_owned();
         client.notify("initialized", json!({}));
         if let Some(settings) = &client.config.settings {
@@ -986,15 +995,20 @@ impl Servers {
     }
 
     /// What is wrong with each file, open or not, in the order of their paths.
-    pub fn all_diagnostics(&self) -> Vec<(PathBuf, Vec<Diagnostic>)> {
-        let open: BTreeMap<&Path, FileId> = self.docs.iter().map(|(file, d)| (&*d.path, *file)).collect();
-        let mut all: BTreeMap<PathBuf, Vec<Diagnostic>> = open.iter().map(|(path, file)| (path.to_path_buf(), self.diagnostics(*file))).collect();
+    pub fn all_diagnostics(&self) -> Vec<(PathBuf, Vec<Problem>)> {
+        let problem = |is: Diagnostic, text: &Rope| {
+            let units = |at| position::column(text, at, Encoding::Utf16) as u32;
+            Problem { utf16: (units(is.start), units(is.end)), is }
+        };
+        let open: BTreeMap<&Path, (FileId, &Rope)> = self.docs.iter().map(|(file, d)| (&*d.path, (*file, &d.text))).collect();
+        let of = |file, text| self.diagnostics(file).into_iter().map(|d| problem(d, text)).collect();
+        let mut all: BTreeMap<PathBuf, Vec<Problem>> = open.iter().map(|(path, (file, text))| (path.to_path_buf(), of(*file, text))).collect();
         let mut texts = Texts { open: &|_| None, read: HashMap::new() };
         for client in &self.clients {
             for (path, said) in client.said.iter().filter(|(p, _)| !open.contains_key(&***p)) {
                 let Some(text) = texts.of(path) else { continue };
                 let found = said.iter().filter_map(|d| read::diagnostic(d, text, client.encoding));
-                all.entry(path.clone()).or_default().extend(found);
+                all.entry(path.clone()).or_default().extend(found.map(|d| problem(d, text)));
             }
         }
         all.into_iter().filter(|(_, found)| !found.is_empty()).collect()

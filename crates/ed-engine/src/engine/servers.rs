@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use ed_core::Ask;
 use ed_lsp::{Action, Answer, Asker, Change, Config, Location, News, Question, Servers};
-use ed_proto::{About, Command, Completion, Diagnostic, Edit, Event, FileId, Hint, Listed, Names, Offer, Picker, PickerItem, Popup, Pos, Problems, Progress, Running, Server, Severity, Signatures, Symbol, ViewId};
+use ed_proto::{About, Command, Completion, Diagnostic, Edit, Event, FileId, Hint, Listed, Names, Offer, Picker, PickerItem, Popup, Pos, Problem, Problems, Progress, Running, Server, Severity, Signatures, Symbol, ViewId};
 
 use super::State;
 use crate::completion::Menu;
@@ -23,7 +23,7 @@ const HINTS: &str = "inlayHintProvider";
 const AROUND: u32 = 100;
 
 /// By file.
-type AllProblems = Vec<(PathBuf, Vec<Diagnostic>)>;
+type AllProblems = Vec<(PathBuf, Vec<Problem>)>;
 
 /// The language servers, what they were asked, and what of theirs is shown.
 pub struct Help {
@@ -54,6 +54,15 @@ struct Offered {
     /// Of the text that they are for.
     version: u64,
     all: Vec<Action>,
+}
+
+/// The changes to several files that were made.
+#[derive(Default)]
+struct Made {
+    places: usize,
+    files: Vec<PathBuf>,
+    /// Why there are files that weren't changed.
+    wrong: Option<String>,
 }
 
 /// What the GUI has.
@@ -696,13 +705,18 @@ impl State {
 
     /// Make changes to an open file, a server's or git's.
     pub(super) fn change(&mut self, file: FileId, changes: Vec<Change>) {
-        if changes.is_empty() {
-            return;
-        }
-        if let Err(why) = self.core.apply(file, changes) {
+        if let Err(why) = self.try_change(file, changes) {
             self.complain(why);
         }
+    }
+
+    fn try_change(&mut self, file: FileId, changes: Vec<Change>) -> Result<(), String> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let result = self.core.apply(file, changes);
         self.carry_out();
+        result
     }
 
     /// Do what was chosen of what `Event::Actions` offered.
@@ -755,34 +769,38 @@ impl State {
     /// The same as `apply_all`. That others than the active file were changed is said.
     fn change_all(&mut self, changes: Vec<(PathBuf, Vec<Change>)>) -> Result<(), String> {
         let own = self.path(self.file());
-        let others = changes.iter().filter(|(path, _)| Some(path) != own.as_ref()).count();
-        self.apply_all(changes).map_err(|why| format!("Nothing was changed: {why}"))?;
-        match others {
+        let made = self.apply_all(changes).map_err(|why| format!("Nothing was changed: {why}"))?;
+        match made.files.iter().filter(|path| Some(*path) != own.as_ref()).count() {
             0 => {}
             1 => self.say("One other file was changed, which isn't saved yet (:wa saves it)"),
             n => self.say(format!("{n} other files were changed, which aren't saved yet (:wa saves them)")),
         }
-        Ok(())
+        made.wrong.map_or(Ok(()), Err)
     }
 
     fn rename(&mut self, name: &str, changes: Vec<(PathBuf, Vec<Change>)>) {
-        let (places, count) = match self.apply_all(changes) {
-            Ok(done) => done,
+        let Made { places, files, wrong } = match self.apply_all(changes) {
+            Ok(made) => made,
             Err(why) => return self.complain(format!("Nothing was renamed: {why}")),
         };
+        let is_wrong = wrong.is_some();
+        wrong.into_iter().for_each(|why| self.complain(why));
+        if places == 0 && is_wrong {
+            return;
+        }
         if places == 0 {
             return self.nothing(None, "There is nothing to rename here");
         }
         let places = if places == 1 { "one place".into() } else { format!("{places} places") };
-        self.say(match count {
+        self.say(match files.len() {
             1 => format!("Renamed to {name} in {places}"),
-            _ => format!("Renamed to {name} in {places} in {count} files, which aren't saved yet (:wa saves them)"),
+            count => format!("Renamed to {name} in {places} in {count} files, which aren't saved yet (:wa saves them)"),
         });
     }
 
-    /// Make the changes to each file: how many places, in how many files. Those that aren't open
-    /// are opened; none is saved. If one can't be read, nothing is done.
-    fn apply_all(&mut self, changes: Vec<(PathBuf, Vec<Change>)>) -> Result<(usize, usize), String> {
+    /// Make the changes to each file. Those that aren't open are opened; none is saved. If one
+    /// can't be read, nothing is done.
+    fn apply_all(&mut self, changes: Vec<(PathBuf, Vec<Change>)>) -> Result<Made, String> {
         let mut files = Vec::new();
         for (path, changes) in changes {
             let read = match self.opened(&path) {
@@ -795,18 +813,24 @@ impl State {
             };
             files.push((path, read, changes));
         }
-        let places: usize = files.iter().map(|(_, _, changes)| changes.len()).sum();
-        let count = files.len();
+        let mut made = Made::default();
         for (path, read, changes) in files {
             let file = match read {
                 Some((text, stamp)) => self.add(&path, &text, stamp),
                 None => self.opened(&path),
             };
-            if let Some(file) = file {
-                self.change(file, changes);
+            let Some(file) = file else { continue };
+            let count = changes.len();
+            match self.try_change(file, changes) {
+                Ok(()) if count == 0 => {}
+                Ok(()) => {
+                    made.places += count;
+                    made.files.push(path);
+                }
+                Err(why) => made.wrong = Some(format!("{}: {why}", path.display())),
             }
         }
-        Ok((places, count))
+        Ok(made)
     }
 
     // What there is to show.
@@ -918,9 +942,9 @@ impl State {
         let mut all = self.help.servers.all_diagnostics();
         // This file first, and there the next one from here on.
         all.sort_by_key(|(path, _)| Some(path) != own.as_ref());
-        let next = all.first().filter(|(path, _)| Some(path) == own.as_ref()).and_then(|(_, found)| found.iter().position(|d| d.end >= at));
+        let next = all.first().filter(|(path, _)| Some(path) == own.as_ref()).and_then(|(_, found)| found.iter().position(|d| d.is.end >= at));
         for (path, found) in all {
-            items.extend(found.into_iter().filter(|d| d.severity <= Severity::Warning || Some(&path) == own.as_ref()).map(|d| PickerItem { path: path.clone(), pos: d.start, what: Listed::Diagnostic(d) }));
+            items.extend(found.into_iter().map(|d| d.is).filter(|d| d.severity <= Severity::Warning || Some(&path) == own.as_ref()).map(|d| PickerItem { path: path.clone(), pos: d.start, what: Listed::Diagnostic(d) }));
         }
         if items.is_empty() {
             return self.nothing(None, "Nothing is wrong");

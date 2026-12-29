@@ -27,6 +27,8 @@ pub struct Confirm {
     /// How much longer the text became before the next one.
     shift: isize,
     replaced: usize,
+    /// It is changing the text itself.
+    changing: bool,
 }
 
 impl Confirm {
@@ -174,7 +176,7 @@ impl Core {
             return Err(search::with_hint(format!("Not found: {}", search.source), &search.source));
         }
         self.keys_jump();
-        self.confirm = Some(Confirm { left, shift: 0, replaced: 0 });
+        self.confirm = Some(Confirm { left, shift: 0, replaced: 0, changing: false });
         if ask {
             self.ask_next(None);
         } else {
@@ -188,7 +190,7 @@ impl Core {
     fn ask_next(&mut self, put: Option<usize>) {
         match self.confirm.as_ref().and_then(Confirm::asked) {
             Some(range) => {
-                self.view_mut().cursor = range.start;
+                self.view_mut().cursor = self.file().text.between_characters(range.start, false);
                 self.reveal(self.active);
             }
             None => {
@@ -218,8 +220,7 @@ impl Core {
                 // (Undo goes back to the line's start.)
                 let line = self.pos().line as usize;
                 self.view_mut().cursor = self.file().text.start(line);
-                let id = self.view().file;
-                self.change(id, vec![(at, new)]);
+                self.put_asked(vec![(at, new)]);
                 self.ask_next(Some(end));
             }
             Key::Char('n') => {
@@ -251,9 +252,28 @@ impl Core {
             let text = &self.file().text;
             self.view_mut().cursor = text.start(text.line_of(range.start));
         }
-        let id = self.view().file;
-        self.change(id, changes);
+        self.put_asked(changes);
         self.end_substitute(Some(end));
+    }
+
+    fn put_asked(&mut self, changes: crate::ops::Changes) {
+        let set = |core: &mut Core, changing| core.confirm.iter_mut().for_each(|c| c.changing = changing);
+        set(self, true);
+        self.change(self.view().file, changes);
+        set(self, false);
+    }
+
+    /// Its file was changed. If that was something else, the places are others now.
+    pub(crate) fn edited_while_asking(&mut self) {
+        if self.confirm.as_ref().is_some_and(|c| !c.changing) {
+            self.confirm = None;
+            self.say("The text was changed, so :s doesn't ask any further");
+        }
+    }
+
+    /// Another file or split is about to be the active one.
+    pub(crate) fn stop_asking(&mut self) {
+        self.end_substitute(None);
     }
 
     /// `end` is where the last text that was put ends. Without it the cursor stays at the match

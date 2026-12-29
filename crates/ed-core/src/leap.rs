@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use ed_proto::{Key, Pos, ViewId};
+use ed_proto::{FileId, Key, Pos, ViewId};
 use vimlet::{BindingContext, HostOutcome};
 
 use crate::keys::Did;
@@ -54,11 +54,7 @@ impl Core {
         let place = match key {
             Key::Enter => {
                 let count = self.keys.take_count().unwrap_or(1).max(self.keys.motion_count());
-                let mut at = Some(self.view().cursor);
-                for _ in 0..count {
-                    at = at.and_then(|at| self.next_leap(&leap, at));
-                }
-                at.filter(|_| !leap.typed.is_empty())
+                self.leap_from(&leap, self.view().cursor, count)
             }
             Key::Char(c) => match leap.places.iter().find(|(_, letter)| *letter == Some(c)) {
                 Some((range, _)) => {
@@ -97,13 +93,10 @@ impl Core {
         self.go_nowhere(did, version)
     }
 
-    /// The places that have what is typed now.
-    fn look_for_leaps(&mut self, mut leap: Leap) -> Did {
+    /// The places on the screen that have what is typed now, the nearest first.
+    fn find_leaps(&self, leap: &mut Leap) {
         let before = std::mem::take(&mut leap.places);
-        let Some(pattern) = self.leap_pattern(&leap.typed).filter(|_| !leap.typed.is_empty()) else {
-            self.keys.leap = Some(leap);
-            return Did::More;
-        };
+        let Some(pattern) = self.leap_pattern(&leap.typed) else { return };
         let (text, cursor) = (&self.file().text, self.view().cursor);
         let ahead = |r: &Range<usize>| if leap.back { r.start < cursor } else { r.start > cursor };
         let mut places: Vec<_> = self.shown(self.active).into_iter().flat_map(|lines| pattern.matches(text, lines).filter(ahead).collect::<Vec<_>>()).collect();
@@ -123,8 +116,24 @@ impl Core {
         let mut letters = letters.into_iter();
         given.iter_mut().filter(|g| g.is_none()).for_each(|g| *g = letters.next());
         leap.places = places.into_iter().zip(given).collect();
+    }
+
+    /// The text of `file` was changed, but not by what is typed: the places are others.
+    pub(crate) fn look_for_leaps_again(&mut self, file: FileId) {
+        if self.view().file != file {
+            return;
+        }
+        if let Some(mut leap) = self.keys.leap.take() {
+            self.find_leaps(&mut leap);
+            self.keys.leap = Some(leap);
+        }
+    }
+
+    /// Show the places for what is typed now, or give up if there are none.
+    fn look_for_leaps(&mut self, mut leap: Leap) -> Did {
+        self.find_leaps(&mut leap);
         // (Enter goes to one that doesn't show, too.)
-        if leap.places.is_empty() && self.next_leap(&leap, cursor).is_none() {
+        if !leap.typed.is_empty() && leap.places.is_empty() && self.leap_from(&leap, self.view().cursor, 1).is_none() {
             self.say(format!("There is no {} {} here", leap.typed, if leap.back { "before" } else { "after" }));
             if self.view().state.binding_context() == BindingContext::OperatorPending {
                 self.feed(Key::Esc);
@@ -135,23 +144,32 @@ impl Core {
         Did::More
     }
 
+    /// (`None` for nothing.)
     fn leap_pattern(&self, typed: &str) -> Option<Pattern> {
+        if typed.is_empty() {
+            return None;
+        }
         search::compile(&regex::escape(typed), self.style, Case { ignore: self.options.ignorecase, smart: self.options.smartcase }).ok()
     }
 
-    /// The next place from `at` on, whether it shows or not. Not past the text's end.
-    fn next_leap(&self, leap: &Leap, at: usize) -> Option<usize> {
-        let (found, around) = self.leap_pattern(&leap.typed)?.next(&self.file().text, at, leap.back, false)?;
-        (!around).then_some(found.start)
+    /// The place `count` further from `at`, whether it shows or not. Not past the text's end.
+    fn leap_from(&self, leap: &Leap, at: usize, count: usize) -> Option<usize> {
+        self.leaps_from(leap, at).nth(count.max(1) - 1)
+    }
+
+    fn leaps_from<'a>(&'a self, leap: &Leap, at: usize) -> impl Iterator<Item = usize> + 'a {
+        let (pattern, back) = (self.leap_pattern(&leap.typed), leap.back);
+        let next = move |at: &usize| {
+            let (found, around) = pattern.as_ref()?.next(&self.file().text, *at, back, false)?;
+            (!around).then_some(found.start)
+        };
+        std::iter::successors(next(&at), next)
     }
 
     /// Letters are others another time: a macro gets the number of the place, and Enter.
     fn record_leap(&mut self, leap: &Leap, to: usize) {
         let Some(from) = leap.recorded else { return };
-        let (mut at, mut count) = (Some(self.view().cursor), 0);
-        while let Some(before) = at.filter(|at| *at != to) {
-            (at, count) = (self.next_leap(leap, before), count + 1);
-        }
+        let count = self.leaps_from(leap, self.view().cursor).position(|at| at == to).map_or(1, |i| i + 1);
         let number = if count > 1 { count.to_string() } else { String::new() };
         let keys = number.chars().chain([if leap.back { 'S' } else { 's' }]).chain(leap.typed.chars()).map(Key::Char).collect();
         self.keys.record_instead(from, keys, Key::Enter);
@@ -161,10 +179,6 @@ impl Core {
     pub(crate) fn leap_again(&mut self, count: usize) -> HostOutcome {
         let Some(Search { source, backward, .. }) = self.leapt.clone() else { return HostOutcome::Rejected };
         let leap = Leap { typed: source, back: backward, ..Leap::default() };
-        let mut at = Some(self.view().cursor);
-        for _ in 0..count.max(1) {
-            at = at.and_then(|at| self.next_leap(&leap, at));
-        }
-        at.map_or(HostOutcome::Rejected, |at| self.place_target(at))
+        self.leap_from(&leap, self.view().cursor, count).map_or(HostOutcome::Rejected, |at| self.place_target(at))
     }
 }

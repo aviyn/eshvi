@@ -165,6 +165,11 @@ impl History {
         self.saved = Some(state);
     }
 
+    /// No text that there was is the one on disk.
+    pub fn never_saved(&mut self) {
+        self.saved = None;
+    }
+
     pub fn modified(&self) -> bool {
         self.saved != Some(self.state())
     }

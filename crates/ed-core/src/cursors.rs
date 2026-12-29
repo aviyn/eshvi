@@ -11,6 +11,7 @@ use vimlet::{Action, BindingContext, ByteOffset, EditingState, Mode, Register, S
 use crate::keys::Typing;
 use crate::registers::{Name, Own};
 use crate::search::{self, Case, Pattern};
+use crate::text::Text;
 use crate::{view, Core, Out};
 
 pub(crate) struct Cursors {
@@ -74,6 +75,17 @@ impl One {
         self.want.iter_mut().filter(|(_, at)| *at == was).for_each(|(_, at)| *at = self.cursor);
     }
 
+    /// As `View::settle`.
+    pub fn settle(&mut self, text: &Text) {
+        let inserting = matches!(self.state.mode(), Mode::Insert | Mode::Replace);
+        self.cursor = text.between_characters(self.cursor, inserting);
+        if let Some(selection) = &mut self.selection {
+            for at in [&mut selection.anchor.0, &mut selection.cursor.0] {
+                *at = text.between_characters(*at, false);
+            }
+        }
+    }
+
     fn start(&self) -> usize {
         self.selection.map_or(self.cursor, |s| s.anchor.0.min(s.cursor.0))
     }
@@ -92,7 +104,7 @@ impl Core {
     }
 
     /// Have the main cursor and another one change places.
-    fn swap_cursor(&mut self, with: usize) {
+    pub(crate) fn swap_cursor(&mut self, with: usize) {
         let Some(one) = self.cursors.as_mut().and_then(|c| c.others.get_mut(with)) else { return };
         let view = self.views.get_mut(&self.active).expect("the active split");
         std::mem::swap(&mut view.cursor, &mut one.cursor);
@@ -104,7 +116,7 @@ impl Core {
         self.registers.swap(&mut one.registers);
     }
 
-    fn others(&self) -> &[One] {
+    pub(crate) fn others(&self) -> &[One] {
         self.cursors.as_ref().map_or(&[], |c| &c.others)
     }
 
@@ -129,7 +141,7 @@ impl Core {
         }
         let first = self.begins_command();
         if first && *key == Key::Ctrl('n') {
-            self.end_pending();
+            self.end_pending_at_all();
             return Some(self.add_match());
         }
         self.cursors.as_ref()?;
@@ -157,12 +169,12 @@ impl Core {
         }
         match key {
             Key::Char('n' | 'N') => {
-                self.end_pending();
+                self.end_pending_at_all();
                 self.next_cursor(*key == Key::Char('N'));
                 Some(true)
             }
             Key::Char('q' | 'Q') => {
-                self.end_pending();
+                self.end_pending_at_all();
                 Some(self.leave_out(*key == Key::Char('q')))
             }
             // (After `v` they are for text objects, as ever.)
@@ -272,6 +284,10 @@ impl Core {
             }
         }
         let mode = self.view().state.mode();
+        if let Some(cursors) = &mut self.cursors {
+            let file = self.files.iter().find(|f| f.id == self.views[&cursors.view].file).expect("a split's file is open");
+            cursors.others.iter_mut().for_each(|one| one.settle(&file.text));
+        }
         if mode == Mode::Normal {
             for i in 0..self.others().len() {
                 let at = self.on_character(self.others()[i].cursor);
@@ -329,7 +345,7 @@ impl Core {
             return false;
         }
         if !inserting {
-            self.end_pending();
+            self.end_pending_at_all();
         }
         let text = &self.file().text;
         let line = self.pos().line as usize;

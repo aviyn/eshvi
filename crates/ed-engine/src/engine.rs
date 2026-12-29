@@ -42,12 +42,19 @@ const LOOK: Duration = Duration::from_secs(2);
 const TEXTS: Duration = Duration::from_millis(120);
 /// How long keys that could become others wait for the next.
 const KEYS: Duration = Duration::from_secs(1);
+/// After an error in Eshvi itself it waits this long, so that it doesn't do the same over and
+/// over...
+const PAUSE: Duration = Duration::from_secs(1);
+/// ...and it says so again only if it went well for this long.
+const WELL: Duration = Duration::from_secs(10);
 
 /// What the engine knows of an open file, beside the core.
 #[derive(Default)]
 struct OnDisk {
-    /// As it was read or written last; `None`: there is no such file.
+    /// As it was read or written last; `None`: there was no such file.
     stamp: Option<Stamp>,
+    /// It isn't there any more; that was said.
+    gone: bool,
     /// What it was found changed to, while there are changes here too; that was said.
     other: Option<Stamp>,
     /// The first and the last change that isn't in a recovery copy.
@@ -113,6 +120,8 @@ struct State {
     /// The files whose texts it wants, with the version that it was told, and when.
     texts: HashMap<FileId, Option<(u64, Instant)>>,
     offered: lists::Offered,
+    /// When something went wrong in Eshvi itself.
+    failed: Option<Instant>,
     ended: bool,
 }
 
@@ -146,57 +155,83 @@ pub fn run(start: Start, itself: Sender<In>, inbox: Receiver<In>, outbox: Sender
         arranged: None,
         texts: HashMap::new(),
         offered: lists::Offered::default(),
+        failed: None,
         ended: false,
     };
     state.guarded(State::say_what_was_left);
-    loop {
-        state.show();
-        if !state.events.is_empty() {
-            if outbox.send(std::mem::take(&mut state.events)).is_err() {
-                break;
-            }
-            (start.wake)();
-        }
-        if state.ended {
-            return;
-        }
-        match inbox.recv_timeout(state.next().saturating_duration_since(Instant::now())) {
-            Ok(first) => {
-                // (Keys can come faster than frames are of use.)
-                for next in std::iter::once(first).chain(inbox.try_iter()) {
-                    match next {
-                        In::Command(command) => state.guarded(|s| s.command(command)),
-                        In::Colors | In::Servers | In::Changes => {}
-                        // The window is gone, and nobody said what to do with what isn't saved.
-                        In::Gone => return state.leave(),
-                    }
-                    if state.ended {
-                        break;
-                    }
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
-        state.guarded(State::tick);
+    if caught(|| state.work(&inbox, &outbox, &start.wake)).is_none() {
+        state.leave();
     }
-    state.leave();
+    // (The window sees then that nobody is here any more.)
+    drop(outbox);
+    caught(|| (start.wake)());
+}
+
+/// What `f` returns; `None` if it panicked.
+fn caught<T>(f: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok()
 }
 
 impl State {
-    /// An error in Eshvi itself must not take the text along.
-    fn guarded(&mut self, f: impl FnOnce(&mut State)) {
-        self.begin();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            f(self);
-            self.carry_out();
-            self.find_kinds();
-        }));
-        if result.is_err() {
-            self.core.take();
-            self.complain("Something went wrong in Eshvi itself. Save your files and start it again.");
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.copy_all()));
+    fn work(&mut self, inbox: &Receiver<In>, outbox: &Sender<Vec<Event>>, wake: &dyn Fn()) {
+        loop {
+            self.caught(State::show);
+            if !self.events.is_empty() {
+                if outbox.send(std::mem::take(&mut self.events)).is_err() {
+                    break;
+                }
+                wake();
+            }
+            if self.ended {
+                return;
+            }
+            let next = self.caught(|s| s.next()).unwrap_or_else(Instant::now);
+            // (What there is to do then can be what went wrong.)
+            let next = self.failed.map_or(next, |t| next.max(t + PAUSE));
+            match inbox.recv_timeout(next.saturating_duration_since(Instant::now())) {
+                Ok(first) => {
+                    // (Keys can come faster than frames are of use.)
+                    for next in std::iter::once(first).chain(inbox.try_iter()) {
+                        match next {
+                            In::Command(command) => self.guarded(|s| s.command(command)),
+                            In::Colors | In::Servers | In::Changes => {}
+                            // The window is gone, and nobody said what to do with what isn't saved.
+                            In::Gone => return self.leave(),
+                        }
+                        if self.ended {
+                            break;
+                        }
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            self.guarded(State::tick);
         }
+        self.leave();
+    }
+
+    /// Do something, and what follows from it.
+    fn guarded(&mut self, f: impl FnOnce(&mut State)) {
+        self.caught(|s| {
+            s.begin();
+            f(s);
+            s.carry_out();
+            s.find_kinds();
+        });
+    }
+
+    /// An error in Eshvi itself must not take the text along.
+    fn caught<T>(&mut self, f: impl FnOnce(&mut State) -> T) -> Option<T> {
+        let done = caught(|| f(self));
+        if done.is_none() {
+            caught(|| self.core.take());
+            if self.failed.replace(Instant::now()).is_none_or(|t| t.elapsed() > WELL) {
+                self.complain("Something went wrong in Eshvi itself. Save your files and start it again.");
+            }
+            self.copy_all();
+        }
+        done
     }
 
     /// Before something is typed or done: what macros and plugins have to know.
@@ -820,7 +855,7 @@ impl State {
             Ok(Some(Did::ReadAgain { file, stamp })) => self.is_as_on_disk(file, Some(stamp)),
             Ok(Some(Did::Written { file, path, stamp })) => {
                 let disk = self.disk.entry(file).or_default();
-                (disk.stamp, disk.other, disk.changed) = (Some(stamp), None, None);
+                (disk.stamp, disk.gone, disk.other, disk.changed) = (Some(stamp), false, None, None);
                 self.store.borrow_mut().drop(file);
                 self.help.servers.saved(file);
                 self.events.push(Event::Saved(path));
@@ -845,7 +880,7 @@ impl State {
     fn is_as_on_disk(&mut self, file: FileId, stamp: Option<Stamp>) {
         self.take_edits();
         let disk = self.disk.entry(file).or_default();
-        (disk.stamp, disk.other, disk.changed) = (stamp, None, None);
+        (disk.stamp, disk.gone, disk.other, disk.changed) = (stamp, false, None, None);
         self.store.borrow_mut().drop(file);
     }
 
@@ -913,25 +948,32 @@ impl State {
         self.changes.check();
         for file in self.core.files() {
             let (Some(path), Some(disk)) = (self.path(file), self.disk.get(&file)) else { continue };
-            let (Some(stamp), other) = (disk.stamp, disk.other) else { continue };
+            let (Some(stamp), other, gone) = (disk.stamp, disk.other, disk.gone) else { continue };
             // (What it was found as is what it is compared with from then on.)
-            match disk::now(&path, other.unwrap_or(stamp)) {
+            let now = disk::now(&path, other.unwrap_or(stamp));
+            let disk = self.disk.get_mut(&file).expect("it was there");
+            disk.gone = matches!(now, Now::Gone);
+            match now {
                 Now::Same => {}
                 Now::Touched(new) => {
-                    let disk = self.disk.get_mut(&file).expect("it was there");
                     if other.is_some() { disk.other = Some(new) } else { disk.stamp = Some(new) }
                 }
                 Now::Changed(new, Ok(text)) if !self.core.modified(file) => {
                     self.core.reload(file, &text);
                     self.is_as_on_disk(file, Some(new));
                 }
+                Now::Changed(new, Err(why)) if !self.core.modified(file) => {
+                    disk.other = Some(new);
+                    self.complain(format!("{} was changed on disk, and can't be read again: {why}", path.display()));
+                }
                 Now::Changed(new, _) => {
-                    self.disk.get_mut(&file).expect("it was there").other = Some(new);
+                    disk.other = Some(new);
                     self.complain(format!("{} was changed on disk, and here too. :e! takes what is on disk, :w! writes over it", path.display()));
                 }
+                Now::Gone if gone => {}
+                // (It can come back, as when a branch is changed to and back.)
                 Now::Gone => {
-                    let disk = self.disk.get_mut(&file).expect("it was there");
-                    (disk.stamp, disk.other) = (None, None);
+                    disk.other = None;
                     self.complain(format!("{} isn't on disk any more. :w writes it again", path.display()));
                 }
             }
@@ -946,14 +988,22 @@ impl State {
 
     /// Without `Quit`: what isn't saved is kept.
     fn leave(&mut self) {
-        self.note_open();
+        caught(|| self.note_open());
         self.copy_all();
     }
 
     // Recovery copies.
 
+    /// (Also after an error: what can't be copied doesn't keep the others from it.)
     fn copy_all(&mut self) {
-        self.core.files().into_iter().for_each(|f| self.copy(f));
+        for file in caught(|| self.core.files()).unwrap_or_default() {
+            caught(|| self.copy(file));
+        }
+    }
+
+    /// What `file` is like on disk, if it is there.
+    fn stamp(&self, file: FileId) -> Option<Stamp> {
+        self.disk.get(&file).filter(|d| !d.gone)?.stamp
     }
 
     /// Copy the unsaved text of `file`; with none any more, drop the copy.
@@ -965,8 +1015,7 @@ impl State {
         if changed.is_none() && self.store.borrow().has(file) {
             return;
         }
-        let stamp = self.disk.get(&file).and_then(|d| d.stamp);
-        let path = self.path(file);
+        let (stamp, path) = (self.stamp(file), self.path(file));
         if let Err(why) = self.store.borrow_mut().keep(file, path.as_deref(), stamp, &self.core.contents(file)) {
             log::warn!("no recovery copy of {path:?}: {why}");
         }
@@ -1001,7 +1050,7 @@ impl State {
             self.store.borrow().forget(&found);
             return self.look_for_copy(file);
         }
-        let changed = match (found.disk, self.disk.get(&file).and_then(|d| d.stamp)) {
+        let changed = match (found.disk, self.stamp(file)) {
             (Some(then), Some(_)) => matches!(disk::now(&path, then), Now::Changed(..)),
             (then, now) => then.is_some() != now.is_some(),
         };

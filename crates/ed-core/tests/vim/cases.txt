@@ -274,3 +274,5 @@ x1\nx2\nx3\nx4|qa<C-a>jq2@a
 x1\nx2\nx3\nx4|qaRyy<BS>z<Esc>jq2@a
 x1\nx2\nx3\nx4|qa<C-v>jIab<Esc>jq@a
 x1\nx2\nx3\nx4|qaddpq@a
+a\nb\n|<C-v>jxG.
+ab\ncd\nef\n|<C-v>jlxG.

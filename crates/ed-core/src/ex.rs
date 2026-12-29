@@ -58,7 +58,8 @@ pub fn address(text: &str) -> Result<(Option<Address>, &str), String> {
         };
         let by;
         (by, rest) = if after.starts_with(|c: char| c.is_ascii_digit()) { digits(after) } else { (1, after) };
-        offset = Some(offset.unwrap_or(0) + sign * by as i64);
+        let by = i64::try_from(by).unwrap_or(i64::MAX);
+        offset = Some(offset.unwrap_or(0_i64).saturating_add(sign * by));
     }
     let address = match (base, offset) {
         (None, None) => None,
@@ -127,6 +128,10 @@ mod tests {
         assert_eq!(range(",5d"), (at(Base::Here, 0), at(Base::Number(5), 0), "d".into()));
         assert_eq!(range("3-+2--d"), (None, at(Base::Number(3), -1), "d".into()));
         assert!(parse("'").is_err() && parse("#").is_err());
+        let much = "9".repeat(19);
+        let offset = |text: String| parse(&text).unwrap().to.unwrap().offset;
+        assert!(offset(format!("+{much}+{much}+{much}d")) > 1 << 60);
+        assert!(offset(format!("{much}-{much}-{much}-{much}d")) < -(1 << 60));
     }
 
     #[test]

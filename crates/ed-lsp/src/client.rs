@@ -50,8 +50,10 @@ pub struct Client {
     /// How many times it was started: what an earlier process says is of no interest.
     pub run: u64,
     pub state: State,
-    /// How often it ended by itself.
+    /// How often it ended by itself, one soon after the other.
     pub crashes: u32,
+    /// Since when it runs.
+    pub since: Option<Instant>,
     pub can: Value,
     /// What it calls itself, or else its name in the settings.
     pub name: String,
@@ -74,6 +76,7 @@ impl Client {
             run: 0,
             state: State::Starting,
             crashes: 0,
+            since: None,
             can: Value::Null,
             encoding: Encoding::default(),
             last_id: 0,

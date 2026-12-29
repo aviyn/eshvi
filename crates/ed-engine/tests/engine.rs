@@ -3,6 +3,8 @@
 mod common;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use common::{App, Folder};
 use ed_proto::*;
@@ -87,6 +89,11 @@ fn changes_by_others() {
     folder.file("a", "again\n");
     app.keys(":e!<CR>");
     assert_eq!((app.text(), app.tabs[0].modified), ("again".into(), false));
+    // (Without changes here, that isn't said.)
+    std::fs::write(&path, b"\xff\xfe").unwrap();
+    app.send(Command::CheckFiles);
+    assert_eq!(app.said(), "a was changed on disk, and can't be read again: it isn't text in UTF-8, the only kind Eshvi can edit yet");
+    assert_eq!(app.text(), "again");
     std::fs::remove_file(&path).unwrap();
     app.send(Command::CheckFiles);
     assert!(app.said().contains("a isn't on disk any more"));
@@ -607,6 +614,19 @@ fn what_git_has_otherwise_is_marked() {
     app.until("what was typed is marked", |a| changes(a) == [None, Some(Modified), Some(Added), Some(RemovedBelow)]);
     app.keys("uuu");
     app.until("undone, there is nothing", |a| changes(a) == [None; 4]);
+    // A blank line at the end is one more too.
+    app.keys("Go<Esc>");
+    app.until("one", |a| changes(a) == [None, None, None, None, Some(Added)]);
+    app.keys("o<Esc>");
+    app.until("two", |a| changes(a) == [None, None, None, None, Some(Added), Some(Added)]);
+    app.keys(":UndoChange<CR>");
+    app.until("they are gone", |a| changes(a) == [None; 4]);
+    app.keys("ggyG:%d<CR>");
+    app.until("all is gone, but for an empty line", |a| changes(a) == [Some(Modified)]);
+    app.keys("uu");
+    app.until("it is back", |a| changes(a).len() == 6);
+    app.keys(":UndoChange<CR>");
+    app.until("they are gone again", |a| changes(a) == [None; 4]);
     // Saved, it is different still, until it is staged.
     app.keys("ggx:w<CR>");
     app.until("the first line", |a| changes(a)[0] == Some(Modified));
@@ -733,4 +753,114 @@ fn what_there_is_to_choose_from() {
     // With nothing to choose from, that is said.
     app.keys(":PickSearchHistory<CR>");
     assert!(matches!(app.news.last(), Some(Event::Message { text, .. }) if text == "Nothing was searched for yet"), "{:?}", app.news);
+}
+
+/// Lines of cells, but one with BOOM in it can't be laid out.
+struct Fragile;
+
+impl Layout for Fragile {
+    fn rows(&self, line: Line, room: Room) -> u32 {
+        assert!(!line.text.contains("BOOM"));
+        ed_engine::Cells.rows(line, room)
+    }
+
+    fn x_of(&self, line: Line, byte: u32, room: Room) -> (u32, f32) {
+        assert!(!line.text.contains("BOOM"));
+        ed_engine::Cells.x_of(line, byte, room)
+    }
+
+    fn byte_at(&self, line: Line, row: u32, x: f32, room: Room) -> u32 {
+        assert!(!line.text.contains("BOOM"));
+        ed_engine::Cells.byte_at(line, row, x, room)
+    }
+}
+
+#[test]
+fn what_cant_be_shown_takes_nothing_along() {
+    let folder = Folder::new();
+    let (path, other) = (folder.file("a", "one\n"), folder.file("b", "BOOM\n"));
+    let mut app = App::with(&folder, Box::new(Fragile), Box::new(|| {}));
+    app.open(&path);
+    app.keys("itwo <Esc>");
+    app.open(&other);
+    assert!(app.said().contains("Something went wrong in Eshvi itself"), "{:?}", app.news);
+    // What isn't saved is copied at once, and it is said once.
+    assert_eq!(folder.copies(), 1);
+    app.keys("j");
+    assert_eq!(app.said(), "");
+    // The file can still be closed, and then it goes on.
+    let file = app.tabs.iter().find(|t| t.path.as_deref() == Some(&*other)).unwrap().file;
+    app.send(Command::CloseTab { file, unsaved: Unsaved::Discard });
+    app.keys("ithree <Esc>");
+    assert_eq!(app.text(), "twothree  one");
+    app.keys(":w<CR>");
+    assert_eq!(folder.read("a"), "twothree  one\n");
+    app.send(Command::Quit(Unsaved::Discard));
+    assert!(app.news.contains(&Event::Exited));
+}
+
+#[test]
+fn an_engine_that_ends_by_itself_leaves_copies_and_says_that_it_is_gone() {
+    let folder = Folder::new();
+    let path = folder.file("a", "one\n");
+    let fails = Arc::new(AtomicBool::new(false));
+    let wake = { let fails = fails.clone(); move || assert!(!fails.load(Ordering::Relaxed)) };
+    let mut app = App::with(&folder, Box::new(ed_engine::Cells), Box::new(wake));
+    app.open(&path);
+    app.keys("itwo <Esc>");
+    assert!(!app.engine.is_gone());
+    fails.store(true, Ordering::Relaxed);
+    app.engine.send(Command::Keys("x".into()));
+    app.until("it is gone", |a| a.engine.is_gone());
+    assert_eq!((folder.copies(), folder.read("a")), (1, "one\n".into()));
+}
+
+#[test]
+fn a_file_that_went_away_and_is_back() {
+    let folder = Folder::new();
+    let path = folder.file("a", "one\n");
+    let mut app = App::new(&folder);
+    app.open(&path);
+    let check = |app: &mut App| {
+        app.send(Command::CheckFiles);
+        app.said()
+    };
+    std::fs::remove_file(&path).unwrap();
+    assert!(check(&mut app).contains("a isn't on disk any more"));
+    assert_eq!(check(&mut app), "");
+    // With another text (as when a branch is changed to and back)...
+    folder.file("a", "two\n");
+    assert_eq!((check(&mut app), app.text(), app.tabs[0].modified), (String::new(), "two".into(), false));
+    app.keys("ix<Esc>:w<CR>");
+    assert_eq!((folder.read("a"), app.said()), ("xtwo\n".into(), String::new()));
+    // ...with the same one...
+    std::fs::remove_file(&path).unwrap();
+    assert!(check(&mut app).contains("isn't on disk"));
+    folder.file("a", "xtwo\n");
+    assert_eq!(check(&mut app), "");
+    std::fs::remove_file(&path).unwrap();
+    assert!(check(&mut app).contains("isn't on disk"));
+    // ...and with another while there are changes here.
+    app.keys("x");
+    folder.file("a", "three\n");
+    assert!(check(&mut app).contains("a was changed on disk, and here too"));
+    assert_eq!(app.text(), "two");
+    app.keys(":w<CR>");
+    assert!(app.said().contains("was changed on disk since it was read"));
+    app.keys(":w!<CR>");
+    assert_eq!(folder.read("a"), "two\n");
+}
+
+#[test]
+fn line_breaks_that_others_changed_are_kept() {
+    for (old, new) in [("a\nb", "a\nb\nc\n"), ("a\r\nb\r\n", "a\nb\nc\n"), ("a\nb\n", "a\r\nb\r\nc\r\n"), ("a\nb\n", "a\nb"), ("a\n", "a\nb")] {
+        let folder = Folder::new();
+        let path = folder.file("a", old);
+        let mut app = App::new(&folder);
+        app.open(&path);
+        folder.file("a", new);
+        app.send(Command::CheckFiles);
+        app.keys("ix<Esc>:w<CR>");
+        assert_eq!(folder.read("a"), format!("x{new}"), "{old:?}");
+    }
 }

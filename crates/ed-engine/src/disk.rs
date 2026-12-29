@@ -75,8 +75,41 @@ pub fn read(path: &Path) -> Result<Option<(String, Stamp)>, String> {
     Ok(Some((text(bytes)?, stamp)))
 }
 
+/// How many bytes still fit on the disk that `path` is on, if the system knows.
+#[cfg(unix)]
+fn room(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = if path.exists() { path } else { path.parent()? };
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut is = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: the path ends with a zero byte, and there is room for the answer.
+    let is = unsafe {
+        if libc::statfs(path.as_ptr(), is.as_mut_ptr()) != 0 {
+            return None;
+        }
+        is.assume_init()
+    };
+    // (Some that are no disk say that they have nothing at all.)
+    (is.f_blocks > 0).then(|| (is.f_bavail as u64).saturating_mul(is.f_bsize as u64))
+}
+
+#[cfg(not(unix))]
+fn room(_path: &Path) -> Option<u64> {
+    None
+}
+
+/// Whether `contents` fits where `path` is. What is there now isn't counted: it can go on
+/// taking its place, as in a snapshot.
+pub fn fits(path: &Path, contents: &str) -> Result<(), String> {
+    match room(path) {
+        Some(room) if room < contents.len() as u64 => Err("there isn't enough room on its disk. What is there is as it was (:w! tries it all the same)".into()),
+        _ => Ok(()),
+    }
+}
+
 /// Write over the file itself, so that it keeps its owner, rights, links and tags. That can
-/// leave half of it when it goes wrong, so the engine writes a recovery copy before.
+/// leave half of it when it goes wrong, so the engine writes a recovery copy before (and see
+/// `fits`).
 pub fn write(path: &Path, contents: &str) -> Result<Stamp, String> {
     let result = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(path).and_then(|mut file| {
         file.write_all(contents.as_bytes())?;
@@ -124,4 +157,18 @@ pub fn absolute(path: &Path, folder: &Path) -> PathBuf {
 /// Whether two paths are the same file.
 pub fn same(a: &Path, b: &Path) -> bool {
     a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn there_is_room_for_a_small_file() {
+        let folder = std::env::temp_dir();
+        assert!(room(&folder).is_some_and(|r| r > 0));
+        assert!(room(&folder.join("no such file")).is_some());
+        assert_eq!((room(Path::new("/no/such/folder")), fits(&folder, "one\n")), (None, Ok(())));
+    }
 }

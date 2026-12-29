@@ -96,10 +96,23 @@ impl File {
         Line { text, hints: self.hints_on(number) }
     }
 
+    /// Its line breaks and the end of its last line are to be as in `other`. Whether they weren't.
+    pub fn end_lines_as(&mut self, other: &File) -> bool {
+        let ends = |f: &File| (f.ending, f.crlf, f.empty);
+        let differ = ends(self) != ends(other);
+        (self.ending, self.crlf, self.empty) = ends(other);
+        differ
+    }
+
+    /// Whether its last line ends with a line break on disk. (That one isn't in `text`.)
+    pub fn ends_with_break(&self) -> bool {
+        self.ending && !(self.empty && self.text.len() == 0)
+    }
+
     /// What goes to disk.
     pub fn contents(&self) -> String {
         let mut text = self.text.to_text();
-        if self.ending && !(self.empty && text.is_empty()) {
+        if self.ends_with_break() {
             text.push('\n');
         }
         if self.crlf {

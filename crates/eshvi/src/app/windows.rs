@@ -96,12 +96,12 @@ impl Window {
         }
         // (A question that is there already is answered first.)
         if self.seat.take_quit_wanted() && self.questions.is_empty() && self.dialog.is_none() {
-            self.quit(true);
+            self.quit(ctx, true);
         }
         if self.seat.is_to_close(ctx, self.leaving) {
             self.questions.retain(|q| !matches!(q, Question::Quit { .. }));
             if self.typing_done() {
-                self.send(Command::Quit(Unsaved::Ask));
+                self.end(ctx, Unsaved::Ask);
             } else {
                 self.seat.stop_quit();
             }
@@ -112,12 +112,12 @@ impl Window {
     pub(super) fn follow_close(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested()) && !self.leaving {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.quit(false);
+            self.quit(ctx, false);
         }
     }
 
     /// Close the window, or `all` of them, unless there is something to be asked first.
-    pub(super) fn quit(&mut self, all: bool) {
+    pub(super) fn quit(&mut self, ctx: &egui::Context, all: bool) {
         if all && self.seat.is_quitting() {
             // (Again, while a window holds up the rest: that one is asked again.)
             return self.seat.quit_all();
@@ -128,16 +128,24 @@ impl Window {
         let busy = if all { self.seat.all_busy(self.busy()) } else { self.busy() };
         match quit_confirm::what_ends(&busy, self.config.agent.confirm_quit, self.config.terminal.confirm_quit) {
             Some(what) => self.ask(Question::Quit { ends: format!("{what}."), all }),
-            None => self.close_windows(all),
+            None => self.close_windows(ctx, all),
         }
     }
 
     /// Close it, or `all`: each asks for itself what isn't saved.
-    pub(super) fn close_windows(&mut self, all: bool) {
+    pub(super) fn close_windows(&mut self, ctx: &egui::Context, all: bool) {
         if all && !self.seat.alone() {
             self.seat.quit_all();
         } else {
-            self.send(Command::Quit(Unsaved::Ask));
+            self.end(ctx, Unsaved::Ask);
+        }
+    }
+
+    /// The engine says when it is through. (If it is gone, nobody would.)
+    pub(super) fn end(&mut self, ctx: &egui::Context, unsaved: Unsaved) {
+        match self.lost_engine {
+            true => self.leave(ctx),
+            false => self.send(Command::Quit(unsaved)),
         }
     }
 

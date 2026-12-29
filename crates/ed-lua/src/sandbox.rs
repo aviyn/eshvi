@@ -8,19 +8,30 @@ use std::time::Instant;
 use ed_proto::Stopped;
 use mlua::{Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Value, VmState};
 
-const MEMORY: usize = 64 << 20;
+use crate::patterns;
+
+pub const MEMORY: usize = 64 << 20;
 /// How many instructions it takes until the time is looked at.
 const STEPS: u32 = 10_000;
 
 /// What `print` calls while there is an `ed`.
 pub const PRINT: &str = "eshvi.print";
 
+/// When what runs is to be stopped.
+#[derive(Clone, Default)]
+pub struct Until(Rc<Cell<Option<Instant>>>);
+
+impl Until {
+    pub fn is_over(&self) -> bool {
+        self.0.get().is_some_and(|t| Instant::now() >= t)
+    }
+}
+
 pub struct Sandbox {
     lua: Lua,
     /// The file that errors are in.
     name: String,
-    /// When what runs is to be stopped.
-    until: Rc<Cell<Option<Instant>>>,
+    until: Until,
 }
 
 impl Sandbox {
@@ -36,7 +47,9 @@ impl Sandbox {
             Value::Function(say) => say.call(values),
             _ => Ok(()),
         })?)?;
-        Ok(Sandbox { lua, name: name.to_owned(), until: Rc::default() })
+        let until = Until::default();
+        patterns::install(&lua, &until)?;
+        Ok(Sandbox { lua, name: name.to_owned(), until })
     }
 
     /// The code, to be called.
@@ -47,10 +60,10 @@ impl Sandbox {
     /// Run something in here, no longer than `until`. (It can be something that runs already
     /// and comes back here.)
     pub fn run<T>(&self, until: Instant, f: impl FnOnce(&Lua) -> mlua::Result<T>) -> Result<T, Stopped> {
-        let before = self.until.get();
-        self.until.set(Some(before.map_or(until, |b| b.min(until))));
+        let before = self.until.0.get();
+        self.until.0.set(Some(before.map_or(until, |b| b.min(until))));
         let result = self.watch().and_then(|()| f(&self.lua));
-        self.until.set(before);
+        self.until.0.set(before);
         if matches!(result, Err(mlua::Error::MemoryError(_))) {
             // (What filled it is garbage now.)
             let _ = self.lua.gc_collect();
@@ -61,7 +74,7 @@ impl Sandbox {
     fn watch(&self) -> mlua::Result<()> {
         let until = self.until.clone();
         self.lua.set_hook(HookTriggers::new().every_nth_instruction(STEPS), move |lua, _| {
-            if until.get().is_none_or(|t| Instant::now() < t) {
+            if !until.is_over() {
                 return Ok(VmState::Continue);
             }
             // (At every instruction from now on: a `pcall` in a loop catches this one, and

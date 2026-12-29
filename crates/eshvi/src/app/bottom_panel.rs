@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ed_proto::{Command, Diagnostic, Panel, Pos, Severity, Side, ViewId};
+use ed_proto::{Command, Diagnostic, Panel, Pos, Problem, Severity, Side, ViewId};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Sense};
 use ui::bottom_panel::{self, clamp_height, BottomPanel, Hit, PanelLook, View};
 use ui::decorations::DecoColors;
@@ -407,9 +407,9 @@ impl Window {
 
     // Problems.
 
-    pub(super) fn set_problems(&mut self, files: &[(PathBuf, Vec<Diagnostic>)]) {
+    pub(super) fn set_problems(&mut self, files: &[(PathBuf, Vec<Problem>)]) {
         self.claude.problems = files.to_vec();
-        let items = files.iter().flat_map(|(file, of)| of.iter().map(|d| item(file, d)));
+        let items = files.iter().flat_map(|(file, of)| of.iter().map(|d| item(file, &d.is)));
         self.bottom.panel.problems.set(items.collect());
         self.bottom.panel.mark_dirty();
     }

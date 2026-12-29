@@ -28,8 +28,29 @@ const LONGEST: Duration = Duration::from_secs(1);
 /// Lines, in order, and what was done to them.
 type Marks = Vec<(Range<usize>, Change)>;
 
+/// A text as the core has it: without the line break that its last line can end with on disk.
+struct Text {
+    rope: Rope,
+    ends: bool,
+}
+
+impl Text {
+    fn of(core: &Core, file: FileId) -> Text {
+        Text { rope: core.rope(file), ends: core.ends_with_break(file) }
+    }
+
+    /// (With that one, a blank last line is a line too.)
+    fn whole(&self) -> String {
+        let mut text = self.rope.to_string();
+        if self.ends {
+            text.push('\n');
+        }
+        text
+    }
+}
+
 enum Job {
-    Compare { file: FileId, path: PathBuf, version: u64, text: Rope },
+    Compare { file: FileId, path: PathBuf, version: u64, text: Text },
     /// Stage the change on this line of `text`, which is as it would be saved.
     Stage { path: PathBuf, text: String, line: usize },
     /// Something may have been staged or committed.
@@ -122,9 +143,9 @@ impl Changes {
                 file.staged = None;
             }
             (file.path, file.asked) = (path, Some(version));
-            let text = core.rope(id);
+            let text = Text::of(core, id);
             match &file.path {
-                Some(path) if text.len_bytes() <= LARGEST => {
+                Some(path) if text.rope.len_bytes() <= LARGEST => {
                     let _ = self.jobs.send(Job::Compare { file: id, path: path.clone(), version, text });
                 }
                 _ => file.marks.clear(),
@@ -137,7 +158,7 @@ impl Changes {
     /// first.
     pub fn next(&self, core: &Core, id: FileId, line: usize, back: bool) -> Option<usize> {
         let old = self.files.get(&id)?.staged.as_deref()?;
-        let starts: Vec<usize> = hunks(old, &core.rope(id).to_string()).iter().map(|h| h.at().start).collect();
+        let starts: Vec<usize> = hunks(old, &Text::of(core, id).whole()).iter().map(|h| h.at().start).collect();
         let found = if back { starts.iter().rev().find(|s| **s < line).or(starts.last()) } else { starts.iter().find(|s| **s > line).or(starts.first()) };
         found.copied()
     }
@@ -145,11 +166,12 @@ impl Changes {
     /// What to put instead of the whole text so that the change on `line` is undone.
     pub fn undone(&self, core: &Core, id: FileId, line: usize) -> Option<(Range<Pos>, String)> {
         let old = self.files.get(&id)?.staged.as_deref()?;
-        let text = core.rope(id).to_string();
+        let text = Text::of(core, id);
+        let (ends, text) = (text.ends, text.whole());
         let hunk = hunk_on(old, &text, line)?;
         let (was, is): (Vec<&str>, Vec<&str>) = (old.lines().collect(), text.lines().collect());
         let mut new = [&is[..hunk.is.start], &was[hunk.was], &is[hunk.is.end..]].concat().join("\n");
-        if text.ends_with('\n') {
+        if !ends && text.ends_with('\n') {
             new.push('\n');
         }
         Some((Pos::new(0, 0)..Pos::new(u32::MAX, u32::MAX), new))
@@ -206,7 +228,7 @@ struct Known {
     /// `None`: git doesn't have the file.
     staged: Option<Arc<str>>,
     version: u64,
-    text: Rope,
+    text: Text,
 }
 
 fn compare(inbox: Receiver<Job>, answer: impl Fn(Answer)) {
@@ -252,7 +274,7 @@ fn compare(inbox: Receiver<Job>, answer: impl Fn(Answer)) {
         }
         for file in todo {
             let Some(known) = files.get(&file) else { continue };
-            let marks = known.staged.as_deref().map_or(Vec::new(), |old| marks(old, &known.text.to_string()));
+            let marks = known.staged.as_deref().map_or(Vec::new(), |old| marks(old, &known.text.whole()));
             answer(Answer::Marks { file, version: known.version, staged: known.staged.clone(), marks });
         }
     }
@@ -408,6 +430,7 @@ mod tests {
         assert_eq!(marks(old, "a\nb\n"), [(1..2, RemovedBelow)]);
         assert_eq!(marks(old, ""), [(0..1, RemovedAbove)]);
         assert_eq!(marks("", "a\nb\n"), [(0..2, Added)]);
+        assert_eq!(marks(old, "a\nb\nc\nd\n\n\n"), [(4..6, Added)]);
     }
 
     #[test]

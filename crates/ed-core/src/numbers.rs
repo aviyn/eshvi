@@ -9,6 +9,11 @@ use vimlet::{Shape, TextSource};
 use crate::keys::Did;
 use crate::{ops, Core};
 
+/// `digits` with zeros before them. (`format!` can't do that many of them.)
+fn padded(digits: &str, width: usize) -> String {
+    "0".repeat(width.saturating_sub(digits.len())) + digits
+}
+
 /// Add `by` to the number at `at` in `line`, or to the first one after it: what to replace,
 /// and by what.
 pub fn add(line: &str, at: usize, by: i64) -> Option<(Range<usize>, String)> {
@@ -24,18 +29,19 @@ pub fn add(line: &str, at: usize, by: i64) -> Option<(Range<usize>, String)> {
             let width = digits.len();
             // Capitals, if its last letter is one.
             let capital = digits.chars().rev().find(char::is_ascii_alphabetic).is_some_and(|c| c.is_ascii_uppercase());
-            match (hex, capital) {
-                (true, true) => format!("{sign}{value:0width$X}"),
-                (true, false) => format!("{sign}{value:0width$x}"),
-                _ => format!("{sign}{value:0width$b}"),
-            }
+            let digits = match (hex, capital) {
+                (true, true) => format!("{value:X}"),
+                (true, false) => format!("{value:x}"),
+                _ => format!("{value:b}"),
+            };
+            format!("{sign}{}", padded(&digits, width))
         }
         _ => {
             let digits = text.trim_start_matches('-');
             let value = text.parse::<i64>().ok()?.checked_add(by)?;
             // `007` stays three digits.
             let width = if digits.starts_with('0') { digits.len() } else { 1 };
-            format!("{}{:0width$}", if value < 0 { "-" } else { "" }, value.unsigned_abs())
+            format!("{}{}", if value < 0 { "-" } else { "" }, padded(&value.unsigned_abs().to_string(), width))
         }
     };
     Some((found.range(), new))
@@ -104,5 +110,8 @@ mod tests {
         assert_eq!(added("1 2 3", 1, 5), "1 7 3");
         assert_eq!(add("1 a", 1, 1), None);
         assert_eq!(add("99999999999999999999", 0, 1), None);
+        let zeros = "0".repeat(70_000);
+        assert_eq!(added(&format!("{zeros}9"), 0, 1), format!("{}10", &zeros[1..]));
+        assert_eq!(added(&format!("0x{zeros}F"), 0, 1), format!("0x{}10", &zeros[1..]));
     }
 }

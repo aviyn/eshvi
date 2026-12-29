@@ -1,6 +1,7 @@
 //! Which files were open, and where the cursor was in each: a file opens there again, and the
 //! last ones can be chosen from (`:PickRecent`).
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -50,17 +51,18 @@ impl Memory {
 
     /// These files were open until now, the last one last. `None`: the cursor's place is as it was.
     pub fn note(&self, files: impl IntoIterator<Item = (PathBuf, Option<Pos>)>) {
+        let files: Vec<_> = files.into_iter().filter(|(p, _)| !is_gits(p)).collect();
+        if files.is_empty() {
+            return;
+        }
+        // (What another window adds between reading and writing would be lost.)
+        let _lock = self.lock().inspect_err(|why| log::warn!("{} can't be locked: {why}", self.file.display()));
         let mut all = self.all();
         let time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-        let mut new = false;
-        for (path, pos) in files.into_iter().filter(|(p, _)| !is_gits(p)) {
+        for (path, pos) in files {
             let old = all.iter().position(|k| k.path == path).map(|at| all.remove(at));
             let pos = pos.or(old.map(|k| Pos::new(k.line, k.byte))).unwrap_or_default();
             all.insert(0, Kept { path, line: pos.line, byte: pos.byte, time });
-            new = true;
-        }
-        if !new {
-            return;
         }
         all.truncate(MOST);
         if let Err(why) = self.write(&all) {
@@ -68,11 +70,19 @@ impl Memory {
         }
     }
 
+    /// The folder's lock, for as long as that is held. (The file itself is another each time.)
+    fn lock(&self) -> std::io::Result<File> {
+        let folder = self.file.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(folder)?;
+        let folder = File::open(folder)?;
+        folder.lock()?;
+        Ok(folder)
+    }
+
     /// (Another window can read it at any time, so it is put there whole.)
     fn write(&self, all: &[Kept]) -> std::io::Result<()> {
         use std::sync::atomic::{AtomicU32, Ordering};
         static COUNT: AtomicU32 = AtomicU32::new(0);
-        std::fs::create_dir_all(self.file.parent().unwrap_or(Path::new(".")))?;
         let new = self.file.with_extension(format!("{}-{}.new", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
         std::fs::write(&new, serde_json::to_vec(all)?)?;
         std::fs::rename(&new, &self.file)
@@ -97,6 +107,14 @@ mod tests {
         assert_eq!((one.files(), one.place(&a), other.place(&b)), (vec![a, b], Some(Pos::new(7, 2)), Some(Pos::new(3, 1))));
         other.note((0..600).map(|n| (PathBuf::from(format!("/{n}")), None)));
         assert_eq!((one.files().len(), one.files()[0].clone()), (MOST, "/599".into()));
+        // Several at once: none is lost.
+        std::thread::scope(|s| {
+            for window in 0..8 {
+                let file = dir.join("state/files.json");
+                s.spawn(move || (0..20).for_each(|n| Memory::new(file.clone()).note([(PathBuf::from(format!("/{window}/{n}")), None)])));
+            }
+        });
+        assert_eq!(one.files().iter().filter(|f| f.components().count() == 3).count(), 160);
         assert_eq!(std::fs::read_dir(dir.join("state")).unwrap().count(), 1);
         std::fs::write(dir.join("state/files.json"), "[{").unwrap();
         assert_eq!(one.files(), Vec::<PathBuf>::new());

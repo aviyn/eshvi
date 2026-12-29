@@ -40,13 +40,6 @@ enum Answer {
     Cancel,
 }
 
-fn close(closing: Option<FileId>, unsaved: Unsaved) -> Command {
-    match closing {
-        Some(file) => Command::CloseTab { file, unsaved },
-        None => Command::Quit(unsaved),
-    }
-}
-
 /// How long ago, in words.
 fn ago(time: SystemTime, now: SystemTime) -> String {
     let past = now.duration_since(time).unwrap_or(Duration::ZERO).as_secs();
@@ -134,11 +127,18 @@ impl Window {
             None => return,
         };
         let question = self.questions.pop_front().expect("it was shown");
-        self.answer(question, answer);
+        self.answer(ctx, question, answer);
         ctx.request_repaint();
     }
 
-    fn answer(&mut self, question: Question, answer: Answer) {
+    fn close(&mut self, ctx: &egui::Context, closing: Option<FileId>, unsaved: Unsaved) {
+        match closing {
+            Some(file) => self.send(Command::CloseTab { file, unsaved }),
+            None => self.end(ctx, unsaved),
+        }
+    }
+
+    fn answer(&mut self, ctx: &egui::Context, question: Question, answer: Answer) {
         match (question, answer) {
             (Question::Recover { file, .. }, answer) => self.send(Command::Recover { file, restore: answer == Answer::Yes }),
             (Question::Macro { from, to }, Answer::Yes) => self.send(Command::SaveMacro { from, to }),
@@ -149,19 +149,19 @@ impl Window {
                     self.seat.stop_quit();
                 }
             }
-            (Question::Quit { all, .. }, Answer::Yes) => self.close_windows(all),
+            (Question::Quit { all, .. }, Answer::Yes) => self.close_windows(ctx, all),
             (Question::Quit { .. }, _) => {}
-            (Question::Unsaved { closing, .. }, Answer::No) => self.send(close(closing, Unsaved::Discard)),
+            (Question::Unsaved { closing, .. }, Answer::No) => self.close(ctx, closing, Unsaved::Discard),
             (Question::Unsaved { files, closing }, Answer::Yes) => {
                 let nameless = files.iter().filter(|t| t.path.is_none()).map(|t| t.file).collect();
                 self.saving = Some(Saving { closing, nameless });
-                self.save_next();
+                self.save_next(ctx);
             }
         }
     }
 
     /// Ask for the next name; with all named, save and close.
-    fn save_next(&mut self) {
+    fn save_next(&mut self, ctx: &egui::Context) {
         let Some(saving) = &self.saving else { return };
         match saving.nameless.front() {
             Some(file) => {
@@ -169,9 +169,9 @@ impl Window {
                 self.wanted = Some(Purpose::SaveAs);
             }
             None => {
-                let command = close(saving.closing, Unsaved::Save);
+                let closing = saving.closing;
                 self.saving = None;
-                self.send(command);
+                self.close(ctx, closing, Unsaved::Save);
             }
         }
     }
@@ -184,10 +184,10 @@ impl Window {
     }
 
     /// A file was saved: on to the next that needs a name.
-    pub(super) fn saved_one(&mut self) {
+    pub(super) fn saved_one(&mut self, ctx: &egui::Context) {
         if let Some(saving) = &mut self.saving {
             saving.nameless.pop_front();
-            self.save_next();
+            self.save_next(ctx);
         }
     }
 

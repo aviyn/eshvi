@@ -43,16 +43,21 @@ pub fn pos(text: &Rope, at: usize) -> Pos {
     Pos::new(line as u32, (at - start(text, line)) as u32)
 }
 
-pub fn to_server(text: &Rope, at: Pos, encoding: Encoding) -> Value {
+/// How far into its line `at` is.
+pub fn column(text: &Rope, at: Pos, encoding: Encoding) -> usize {
     let from = start(text, (at.line as usize).min(text.len_lines() - 1));
     let to = byte(text, at);
-    let character = match encoding {
+    match encoding {
         Encoding::Utf8 => to - from,
         Encoding::Utf16 => {
             let units = |byte| text.char_to_utf16_cu(text.byte_to_char(byte));
             units(to) - units(from)
         }
-    };
+    }
+}
+
+pub fn to_server(text: &Rope, at: Pos, encoding: Encoding) -> Value {
+    let character = column(text, at, encoding);
     json!({ "line": at.line, "character": character })
 }
 

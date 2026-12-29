@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 use serde_json::Value;
 
-use crate::{Area, Arrangement, Choices, Completion, Cursor, Diagnostic, Divider, FileId, Hint, List, Mode, Names, Offer, Picker, PickerItem, Popup, Pos, Problems, Progress, Running, Scope, Server, Severity, Side, Signatures, ViewId};
+use crate::{Area, Arrangement, Choices, Completion, Cursor, Divider, FileId, Hint, List, Mode, Names, Offer, Picker, PickerItem, Popup, Pos, Problem, Problems, Progress, Running, Scope, Server, Severity, Side, Signatures, ViewId};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -249,7 +249,7 @@ pub enum Event {
     /// The files that have problems, open or not.
     Problems(Vec<Problems>),
     /// All of them, by file, while `ListProblems` has it so.
-    ProblemList(Vec<(PathBuf, Vec<Diagnostic>)>),
+    ProblemList(Vec<(PathBuf, Vec<Problem>)>),
     /// After `FollowArrangement`, when it is another one.
     Arranged(Arrangement),
     /// What is selected, when that is another thing, while `FollowSelection` has it so. Nothing

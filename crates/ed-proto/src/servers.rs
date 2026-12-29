@@ -69,6 +69,14 @@ pub struct Diagnostic {
     pub unused: bool,
 }
 
+/// One of a list, with the columns where it starts and ends as other programs count them: in
+/// UTF-16 units.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    pub is: Diagnostic,
+    pub utf16: (u32, u32),
+}
+
 /// How many problems a file has.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Problems {

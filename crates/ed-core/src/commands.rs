@@ -441,12 +441,12 @@ impl Core {
     fn line_at(&self, address: Address) -> Result<usize, String> {
         let text = &self.file().text;
         let base = match address.base {
-            Base::Number(n) => n as i64,
+            Base::Number(n) => i64::try_from(n).unwrap_or(i64::MAX),
             Base::Here => self.pos().line as i64 + 1,
             Base::Last => text.lines() as i64,
             Base::Mark(name) => self.mark(name).ok_or_else(|| format!("The mark {name} isn't set"))?.line as i64 + 1,
         };
-        let line = base + address.offset;
+        let line = base.saturating_add(address.offset);
         match usize::try_from(line) {
             Ok(line) if line <= text.lines() => Ok(line),
             _ => Err(format!("There is no line {line}")),

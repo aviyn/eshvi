@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ed_proto::{Command, Diagnostic, Pos, Selected, Severity};
+use ed_proto::{Command, Pos, Problem, Selected, Severity};
 use ide::{Ask, Ide, Local};
 use serde_json::{json, Value as Json};
 use ui::diff_view::{reverted, Edit, FileSpec, Files, Mode, Request, Side, Status};
@@ -29,7 +29,7 @@ pub struct Claude {
     connected: bool,
     /// What to tell next, and when.
     selected: Option<(Selected, Instant)>,
-    pub problems: Vec<(PathBuf, Vec<Diagnostic>)>,
+    pub problems: Vec<(PathBuf, Vec<Problem>)>,
     /// Files that are being saved for an agent.
     saves: Vec<(Ask, PathBuf, Instant)>,
     /// What waits for the user, the first of it first.
@@ -123,8 +123,9 @@ fn selection(s: &Selected) -> Json {
     })
 }
 
-fn problem(d: &Diagnostic) -> Json {
-    let place = |p: Pos| json!({ "line": p.line, "character": p.byte });
+fn problem(problem: &Problem) -> Json {
+    let d = &problem.is;
+    let place = |p: Pos, character: u32| json!({ "line": p.line, "character": character });
     let severity = match d.severity {
         Severity::Error => "Error",
         Severity::Warning => "Warning",
@@ -132,7 +133,7 @@ fn problem(d: &Diagnostic) -> Json {
         Severity::Hint => "Hint",
     };
     let some = |s: &str| if s.is_empty() { Json::Null } else { s.into() };
-    json!({ "message": d.message, "severity": severity, "source": some(&d.source), "code": some(&d.code), "range": { "start": place(d.start), "end": place(d.end) } })
+    json!({ "message": d.message, "severity": severity, "source": some(&d.source), "code": some(&d.code), "range": { "start": place(d.start, problem.utf16.0), "end": place(d.end, problem.utf16.1) } })
 }
 
 /// Where `text` starts in the file.

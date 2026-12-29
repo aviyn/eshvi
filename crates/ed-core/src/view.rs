@@ -6,6 +6,7 @@ use vimlet::{Capabilities, EditingState, Mode};
 use crate::folds::Closed;
 use crate::marks::Jumps;
 use crate::options::Look;
+use crate::text::Text;
 
 pub struct View {
     pub file: FileId,
@@ -55,6 +56,20 @@ impl View {
             want: None,
             x: None,
             scroll: None,
+        }
+    }
+
+    /// The cursor and what is selected aren't inside of a character of its file's text. Where
+    /// something is typed, that goes on after it.
+    pub fn settle(&mut self, text: &Text) {
+        let inserting = matches!(self.state.mode(), Mode::Insert | Mode::Replace);
+        let at = text.between_characters(self.cursor, inserting);
+        self.want.iter_mut().filter(|(_, of)| *of == self.cursor).for_each(|(_, of)| *of = at);
+        self.cursor = at;
+        if let Some(selection) = &mut self.selection {
+            for at in [&mut selection.anchor.0, &mut selection.cursor.0] {
+                *at = text.between_characters(*at, false);
+            }
         }
     }
 }

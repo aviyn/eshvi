@@ -1330,6 +1330,7 @@ dependencies = [
  "ed-lua",
  "ed-proto",
  "ed-syntax",
+ "libc",
  "log",
  "pulldown-cmark",
  "serde",
@@ -1354,6 +1355,7 @@ name = "ed-lua"
 version = "0.2.0"
 dependencies = [
  "ed-proto",
+ "memchr",
  "mlua",
  "serde_json",
 ]

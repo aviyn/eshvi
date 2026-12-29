@@ -22,7 +22,8 @@ impl Core {
         } else if view != self.active {
             return;
         }
-        let at = self.file().text.at(pos);
+        let text = &self.file().text;
+        let at = text.between_characters(text.at(pos), false);
         match press {
             Press::Down(times) => {
                 self.end_visual();
@@ -70,7 +71,7 @@ impl Core {
             self.press(Key::Esc);
         }
         if !self.is_inserting() && self.is_pending() {
-            self.end_pending();
+            self.end_pending_at_all();
         }
     }
 
@@ -86,7 +87,7 @@ impl Core {
         }
     }
 
-    fn leave_insert(&mut self) {
+    pub(crate) fn leave_insert(&mut self) {
         if matches!(self.view().state.mode(), Mode::Insert | Mode::Replace) {
             self.press(Key::Esc);
         }
@@ -146,8 +147,7 @@ impl Core {
         let to = self.in_margins(view, top, now);
         let view = self.views.get_mut(&id).expect("it was there");
         (view.top, view.skip) = (top, 0);
-        // (While something is typed after `/`, the cursor is where the search starts.)
-        if to != now && self.line.is_none() {
+        if to != now {
             self.put_in_view(id, to, None);
         }
     }
@@ -163,14 +163,25 @@ impl Core {
         if self.cursors.as_ref().is_some_and(|c| c.view == id) {
             return;
         }
+        if id == self.active {
+            // (While something is typed after `/`, the cursor is where the search starts. And
+            // `:s` asks about where it is.)
+            if self.line.is_some() || self.confirm.is_some() {
+                return;
+            }
+            self.cancel();
+        }
         // (Its file may be another than the active split's.)
         let active = std::mem::replace(&mut self.active, id);
         self.keys.column = x.map_or_else(|| self.column(), |x| x as f32);
         let at = self.same_column(line);
-        if matches!(self.view().state.mode(), Mode::Insert | Mode::Replace) {
-            self.put_cursor(at);
-        } else if id == active {
-            self.go_to_line(Some(line));
+        if id == active {
+            if self.is_inserting() {
+                self.put_cursor(at);
+            } else {
+                self.go_to_line(Some(line));
+            }
+            self.settle_view();
         } else {
             let at = self.on_character(at);
             let want = (self.keys.column, at);

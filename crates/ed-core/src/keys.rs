@@ -297,6 +297,14 @@ impl Typing {
         !self.begun.is_empty() || self.prefix.is_some() || self.count.is_some() || self.first_count.is_some() || self.register.is_some() || self.inserting_register || self.leap.is_some()
     }
 
+    /// What was typed of a command that isn't complete.
+    pub fn forget_begun(&mut self) {
+        self.begun.clear();
+        self.inserting_register = false;
+        (self.prefix, self.count, self.first_count, self.register) = (None, None, None, None);
+        (self.operator, self.operator_of, self.leap) = (None, None, None);
+    }
+
     /// An operator that waits for a motion, and how many times that is to be done.
     pub fn lines_operator(&self) -> Option<(LinesOperator, usize)> {
         self.operator.map(|(c, count)| ((c, self.operator_of.clone()), count.max(1).saturating_mul(self.motion_count.max(1))))
@@ -373,6 +381,7 @@ impl Core {
         if !inserting && self.confirm.is_none() {
             self.files.iter_mut().for_each(|f| f.history.close());
         }
+        self.settle_view();
         self.settle_cursors();
     }
 
@@ -591,12 +600,20 @@ impl Core {
         self.clear_command();
     }
 
+    /// The same for all cursors, of which each has begun it.
+    pub(crate) fn end_pending_at_all(&mut self) {
+        self.end_pending();
+        for i in 0..self.others().len() {
+            self.swap_cursor(i);
+            self.end_pending();
+            self.swap_cursor(i);
+        }
+    }
+
     fn clear_command(&mut self) {
         let keys = &mut self.keys;
-        keys.inserting_register = false;
-        (keys.prefix, keys.count, keys.first_count, keys.register) = (None, None, None, None);
+        keys.forget_begun();
         (keys.repeating, keys.operating, keys.jump) = (false, false, None);
-        (keys.operator, keys.operator_of, keys.leap) = (None, None, None);
     }
 
     /// The text object of a plugin's for these keys.
@@ -1525,7 +1542,17 @@ impl Core {
         self.command(Action::Visual(last.shape))
     }
 
+    /// What was changed or put somewhere leaves the cursor between two characters, and after the
+    /// place where the insertion began.
+    pub(crate) fn settle_view(&mut self) {
+        let view = self.views.get_mut(&self.active).expect("the active split");
+        let file = self.files.iter().find(|f| f.id == view.file).expect("a split's file is open");
+        view.settle(&file.text);
+        self.keys.insert_start = self.keys.insert_start.min(view.cursor);
+    }
+
     fn input(&mut self, key: Key, binding: Binding) -> Did {
+        self.settle_view();
         // (If this key ends the selection, an edit that it makes moves this along.)
         if let Some(s) = self.view().selection {
             let text = &self.file().text;

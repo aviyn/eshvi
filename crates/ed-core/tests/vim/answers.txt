@@ -274,3 +274,5 @@ x2\nx3\nx4\nx4|4,2|V:x1\n
 yz\nxyz\nxyz\nx4|4,2|V:x1\n
 abx1\nababx2\nabx3\nx4|3,1|V:x1\n
 x2\nx3\nx1\nx4|3,1|V:x1\n
+\n\n|3,1|v:a\nb
+\n\nef\n|4,1|v:ab\ncd

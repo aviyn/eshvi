@@ -294,6 +294,70 @@ fn closing() {
 }
 
 #[test]
+fn a_split_that_is_gone_before_its_file_is_written_closes_no_other() {
+    let (mut core, a) = with("one\n");
+    let b = core.open("/b", "two\n", None, None);
+    // Gone, and the only one left shows the other file...
+    core.keys("<C-w>vgtx:wq<CR>");
+    let first = core.active();
+    core.keys("<C-w>c");
+    assert!(core.active() != first && core.file_of(core.active()) == Some(b));
+    core.take();
+    core.written(a, Ok("/a"));
+    assert_eq!((core.files(), core.take()), (vec![a, b], vec![]));
+    // ...or there still, but with another file.
+    core.keys("x:wq<CR>gt");
+    assert_eq!(core.file_of(core.active()), Some(a));
+    core.take();
+    core.written(b, Ok("/b"));
+    assert_eq!((core.files(), core.take()), (vec![a, b], vec![]));
+}
+
+#[test]
+fn the_places_to_jump_to_are_those_of_the_text_as_it_is() {
+    let (mut core, a) = with("one two\nthree\ntwelve\n");
+    core.keys("st");
+    let places = |core: &Core| core.leaping(core.active()).map(|l| l.places.iter().map(|(r, _)| (r.start.line, r.start.byte)).collect::<Vec<_>>());
+    assert_eq!(places(&core), Some(vec![(0, 4), (1, 0), (2, 0)]));
+    core.apply(a, vec![(Pos::new(0, 0)..Pos::new(1, 0), "x\ny\n".into())]).unwrap();
+    assert_eq!(places(&core), Some(vec![(2, 0), (3, 0)]));
+    core.reload(a, "a t\n");
+    assert_eq!(places(&core), Some(vec![(0, 2)]));
+    // With none left it goes on being typed.
+    core.reload(a, "x\n");
+    assert_eq!((places(&core), said(&mut core)), (Some(vec![]), vec![]));
+    core.keys("<Esc>x");
+    assert_eq!(core.text(a), "");
+}
+
+#[test]
+fn a_command_that_isnt_complete_stays_in_its_split() {
+    for typed in ["d", "2", "\"a", "z", "g", "r", "s", "so", "S", "<C-w>", "m", "q", "gs", "gsd", "i<C-r>", "gsaiw", "c", "gu"] {
+        let (mut core, a) = with("one two\nthree\n");
+        let b = core.open("/b", "x\n  y\nz\nz\n", Some(Side::Right), None);
+        let (right, left) = (core.active(), core.areas()[0].0);
+        core.toggle_fold(right, 0);
+        core.focus(left);
+        core.keys(typed);
+        core.focus(right);
+        assert!(core.leaping(right).is_none() && !core.is_pending() && core.begun().is_none(), "{typed}");
+        core.keys("jx");
+        assert_eq!((core.text(a).as_str(), core.text(b).as_str()), ("one two\nthree", "x\n  y\n\nz"), "{typed}");
+    }
+}
+
+#[test]
+fn lines_far_after_the_end() {
+    let (mut core, a) = with("one\ntwo\n");
+    let much = "9".repeat(19);
+    for line in [format!("{much}+{much}"), format!("+{much}+{much}"), format!("$-{much}-{much}-{much}"), format!("{much}{much},{much}{much}+{much}d"), format!(".,+{much}m0"), format!("1,2t{much}"), format!("1,2t-{much}-{much}")] {
+        core.keys(&format!(":{line}<CR>"));
+        assert_eq!(core.text(a), "one\ntwo", "{line}");
+        core.take();
+    }
+}
+
+#[test]
 fn closing_that_cannot_be_written_stays_open() {
     let (mut core, a) = with("one\n");
     core.keys("x:x<CR>");
@@ -1086,4 +1150,162 @@ fn keys_that_mean_nothing_do_nothing() {
     assert_eq!(core.text(file), "one");
     core.keys("A<S-CR>x<M-e>Y<S-BS><C-Up><Esc>");
     assert_eq!(core.text(file), "one\nx");
+}
+
+// What isn't typed: other programs, servers and the mouse.
+
+#[test]
+fn a_text_read_again_brings_its_line_breaks() {
+    for (old, new) in [("a\nb", "a\nb\nc\n"), ("a\r\nb\r\n", "a\nb\nc\n"), ("a\nb\n", "a\r\nb\r\nc\r\n"), ("a\nb\n", "a\nb"), ("a\nb\n", "a\r\nb\r\n"), ("a\n", ""), ("", "a"), ("a\r\nb\r\n", "a\r\nb\n")] {
+        let (mut core, file) = with(old);
+        core.reload(file, new);
+        assert_eq!((core.contents(file).as_str(), core.modified(file)), (new, false), "{old:?}");
+        core.keys("ix<Esc>");
+        assert_eq!(core.contents(file).trim_end(), format!("x{new}").trim_end(), "{old:?}");
+        // What isn't saved, such as a recovery copy.
+        let (mut core, file) = with(old);
+        core.replace(file, new);
+        assert_eq!((core.contents(file).as_str(), core.modified(file)), (new, true), "{old:?}");
+    }
+}
+
+#[test]
+fn a_question_ends_when_the_text_is_changed_otherwise() {
+    let text: String = (1..=9).map(|n| format!("line {n} abc\n")).collect();
+    let on_line = |line, new: &str| vec![(Pos::new(line, 0)..Pos::new(line, 0), new.to_owned())];
+    type Way<'a> = &'a dyn Fn(&mut Core, FileId);
+    let ways: [(&str, Way); 3] = [
+        ("read again", &|core, file| core.reload(file, "one\n")),
+        ("a server", &|core, file| core.apply(file, on_line(0, "new\n")).unwrap()),
+        ("another split", &|core, _| {
+            let other = core.areas().into_iter().map(|(view, _)| view).find(|v| *v != core.active()).unwrap();
+            core.focus(other);
+        }),
+    ];
+    for (what, change) in ways {
+        let (mut core, file) = with(&text);
+        core.open("/b", "one\n", Some(Side::Left), None);
+        core.keys("<C-w>l:%s/abc/x/gc<CR>y");
+        assert_eq!(core.mode(), Mode::Confirm);
+        change(&mut core, file);
+        assert_eq!((core.mode(), core.asked()), (Mode::Normal, None), "{what}");
+        let now = core.text(file);
+        core.keys("y<Esc>");
+        assert_eq!(core.text(file), now, "{what}");
+    }
+    // In another file it goes on.
+    let (mut core, file) = with(&text);
+    let other = core.add_file("/b", "abc\n");
+    core.keys(":%s/abc/x/gc<CR>y");
+    core.apply(other, on_line(0, "new\n")).unwrap();
+    core.keys("a");
+    assert_eq!(core.text(file), text.replace("abc", "x").trim_end());
+    // What was replaced before is one step to undo.
+    let (mut core, file) = with(&text);
+    core.keys(":%s/abc/x/gc<CR>yy");
+    core.apply(file, on_line(0, "new\n")).unwrap();
+    assert_eq!(said(&mut core), ["The text was changed, so :s doesn't ask any further"]);
+    core.keys("u");
+    assert_eq!(core.text(file), text.trim_end());
+}
+
+#[test]
+fn typing_in_front_of_a_mark_that_joins() {
+    // (A vowel sign, half a flag, an accent, a skin color.)
+    for (text, keys) in [("\u{93e}\u{92e}", "i\u{915}"), ("\u{1f1f8}b", "i\u{1f1fa}"), ("\u{301}b", "iw"), ("\u{1f3fd}b", "i\u{1f44d}"), ("\u{301}b", "3iw"), ("\u{1f1f8}b", "R\u{1f1fa}\u{1f1fa}")] {
+        let (mut core, file) = with(&format!("{text}\n"));
+        core.keys(keys);
+        core.keys("x");
+        assert!(core.text(file).contains('x'), "{text:?} {keys}: {:?}", core.text(file));
+        core.keys("<Esc>");
+        assert_eq!(core.mode(), Mode::Normal, "{text:?} {keys}");
+        core.keys("u");
+        assert_eq!(core.text(file), text, "{text:?} {keys}");
+    }
+    // What is taken away can join what is around it.
+    let (mut core, _) = with("\u{1f1f8}x\u{1f1fa}b\n");
+    core.keys("a<Right><BS>y<Esc>");
+    assert_eq!(core.mode(), Mode::Normal);
+    // The cursor of another split, and one that a server's edit is in front of.
+    let (mut core, file) = with("a\u{301}b\n");
+    core.keys("<C-w>v");
+    core.apply(file, vec![(Pos::new(0, 0)..Pos::new(0, 1), String::new())]).unwrap();
+    for _ in 0..2 {
+        core.keys("ix<Esc><C-w>h");
+        assert_eq!(core.mode(), Mode::Normal);
+    }
+    assert_eq!(core.text(file).matches('x').count(), 2);
+}
+
+#[test]
+fn scrolling_ends_a_command_that_isnt_complete() {
+    let text: String = (1..=60).map(|n| format!("{}\n", "word ".repeat(1 + n % 2 * 5).trim_end())).collect();
+    for begun in ["r", "d", "c", "2d", "f", "\"a", "g", "z", "<C-w>", "ds", "m", "vi"] {
+        let (mut core, file) = with(&text);
+        core.resize(core.active(), 10, 40);
+        core.keys("$");
+        core.keys(begun);
+        core.scroll(core.active(), 21, 0);
+        assert!(!core.is_pending(), "{begun}");
+        core.keys("w<Esc>");
+        assert_eq!((core.text(file).as_str(), core.mode()), (text.trim_end(), Mode::Normal), "{begun}");
+    }
+    // Where the cursor needn't move, it goes on.
+    let (mut core, file) = with(&text);
+    core.resize(core.active(), 10, 40);
+    core.keys("5Gd");
+    core.scroll(core.active(), 1, 0);
+    core.keys("d");
+    assert_eq!(core.line_count(file), 59);
+    // What `:s` asks about stays that.
+    core.keys("gg:%s/word/x/c<CR>");
+    core.scroll(core.active(), 30, 0);
+    core.keys("yq");
+    assert!(core.text(file).starts_with('x'));
+}
+
+#[test]
+fn the_cursor_stays_in_its_line_when_a_server_changes_it() {
+    let text: String = (1..=30).map(|n| format!("line {n} abc\n")).collect();
+    let part = |a: (u32, u32), b: (u32, u32), new: &str| (Pos::new(a.0, a.1)..Pos::new(b.0, b.1), new.to_owned());
+    let own = part((9, 0), (9, 8), "LINE ten");
+    let ways = [
+        (vec![own.clone()], (9, 5)),
+        (vec![part((0, 0), (0, 0), "x\ny\n"), own.clone()], (11, 5)),
+        (vec![part((0, 0), (3, 0), ""), own.clone()], (6, 5)),
+        // The whole of it is one change, as some servers say it.
+        (vec![part((7, 0), (10, 0), "a\nb\nLINE ten\n")], (9, 5)),
+        // Its line is gone.
+        (vec![part((0, 0), (0, 0), "x\n"), part((7, 0), (11, 0), "line 8 abc\n")], (9, 0)),
+    ];
+    for typing in [false, true] {
+        for (changes, to) in &ways {
+            let (mut core, file) = with(&text);
+            core.keys(if typing { "10Gfni" } else { "10Gfn" });
+            assert_eq!(at(&core), (9, 2));
+            core.keys(if typing { "<Right><Right><Right>" } else { "lll" });
+            core.apply(file, changes.clone()).unwrap();
+            assert_eq!(at(&core), *to, "{typing} {changes:?}: {:?}", core.text(file).lines().nth(to.0 as usize));
+        }
+    }
+}
+
+#[test]
+fn a_server_changes_the_place_where_typing_began() {
+    for new in ["", "日本語", "a\nb"] {
+        let (mut core, file) = with("one two three\n");
+        core.keys("wianb");
+        core.apply(file, vec![(Pos::new(0, 1)..Pos::new(0, 9), new.to_owned())]).unwrap();
+        core.keys("<C-w>x<C-u><Esc>");
+        assert_eq!(core.mode(), Mode::Normal);
+    }
+    // The same for a text read again.
+    for keys in ["$ianb", "$Rab", "l<C-v>$Aab"] {
+        let (mut core, file) = with("one two three\nmore\n");
+        core.keys(keys);
+        core.reload(file, "日\n");
+        assert_eq!(core.contents(file), "日\n", "{keys}");
+        core.keys("<C-w>x<C-u><Esc>");
+        assert_eq!(core.mode(), Mode::Normal, "{keys}");
+    }
 }

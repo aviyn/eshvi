@@ -139,7 +139,7 @@ fn claude_hears_what_is_selected_and_named() {
 
 #[test]
 fn claude_asks_for_files_and_problems() {
-    let home = home(&[("work/a.fake", "def one\nis wrong\n"), ("work/b.txt", "b\nhere it is\n"), (".config/eshvi/init.lua", &servers::init(&[]))]);
+    let home = home(&[("work/a.fake", "def one\nés wrong\n"), ("work/b.txt", "b\nhere it is\n"), (".config/eshvi/init.lua", &servers::init(&[]))]);
     let mut w = home.open(&["a.fake"]);
     let mut claude = Claude::connect(&home, &mut w);
     w.until("there is a problem", |w| w.claude.problems.iter().any(|(_, of)| !of.is_empty()));

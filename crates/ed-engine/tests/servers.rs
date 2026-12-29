@@ -160,7 +160,7 @@ fn problems() {
     let of = |app: &App| last(app, |e| if let Event::Problems(p) = e { Some(p.iter().map(|p| (p.path.file_name().unwrap().to_str().unwrap().to_owned(), p.errors, p.warnings)).collect::<Vec<_>>()) } else { None });
     app.until("they are counted", |a| of(a) == Some(vec![("a.fake".into(), 2, 1)]));
     // All of them are only said to who wants to know, from when that is.
-    let list = |app: &App| last(app, |e| if let Event::ProblemList(l) = e { Some(l.iter().flat_map(|(_, of)| of).map(|d| (d.start.line, d.message.clone())).collect::<Vec<_>>()) } else { None });
+    let list = |app: &App| last(app, |e| if let Event::ProblemList(l) = e { Some(l.iter().flat_map(|(_, of)| of).map(|d| (d.is.start.line, d.is.message.clone())).collect::<Vec<_>>()) } else { None });
     assert_eq!(list(&app), None);
     app.send(Command::ListProblems(true));
     let (odd, wrong) = ("odd is odd".to_owned(), "wrong is wrong".to_owned());
@@ -252,6 +252,18 @@ fn renaming_over_files_saves_none() {
     assert_eq!((app.text().as_str(), app.tabs[1].modified), ("old é old\nx", false));
     app.keys(":Rename bad<CR>");
     app.until("it says why", |a| message(a, "a: bad is no name"));
+}
+
+#[test]
+fn a_file_that_cant_be_renamed_in_isnt_counted() {
+    let folder = Folder::new();
+    folder.file("b.fake", "old\n");
+    folder.file("c.fake", "odd old\n");
+    let mut app = with(&folder, "an old one\n", vec![server("a", &[])]);
+    app.keys("w:Rename twice<CR>");
+    app.until("it is done", |a| message(a, "Renamed to twice in 2 places in 2 files"));
+    assert!(message(&app, "c.fake: The changes don't fit together, and none was made"), "{:?}", app.news);
+    assert_eq!(app.tabs.iter().filter(|t| t.modified).count(), 2);
 }
 
 #[test]
