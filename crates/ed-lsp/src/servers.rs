@@ -10,7 +10,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ed_proto::{Diagnostic, Edit, FileId, Hint, Pos, Problem, Problems, Progress, Running, Severity, Signatures, Symbol};
+use ed_proto::{Diagnostic, Edit, FileId, Hint, Pos, Problem, Problems, Progress, Running, Severity, Signatures, Span, Symbol};
 use ropey::Rope;
 use serde_json::{json, Value};
 
@@ -53,6 +53,8 @@ pub enum Question {
     Actions(Range<Pos>),
     /// What it has to say between the words of this part.
     Hints(Range<Pos>),
+    /// What the words of this part are, or of all of the text.
+    Tokens(Option<Range<Pos>>),
 }
 
 /// What a request was for.
@@ -73,6 +75,8 @@ pub enum What {
     /// The rest of an action.
     Action,
     Hints,
+    /// From here to there.
+    Tokens(Pos, Pos),
     /// Something for others.
     Other,
 }
@@ -95,6 +99,9 @@ pub enum Answer {
     /// What an action is: these changes to each file, and then this command (`run_command`).
     Action { changes: Vec<(PathBuf, Vec<Change>)>, command: Option<Value> },
     Hints(Vec<Hint>),
+    /// What the words in `lines` are, each with its line, in the order of the text that the server
+    /// had. `since` is what was changed after that.
+    Tokens { server: u64, lines: Range<u32>, words: Vec<(u32, Span)>, since: Vec<Edit> },
     /// To `ask_server`, as it is, or why there is none.
     Other(Result<Value, String>),
     /// It has none, or won't say, and why if that is known.
@@ -117,6 +124,8 @@ pub enum News {
     Change { by: Asker, changes: Vec<(PathBuf, Vec<Change>)> },
     /// Its hints are others now.
     Hints,
+    /// The same for what it says of words.
+    Tokens,
     /// A notification that isn't known here.
     Said { server: String, method: String, params: Value },
 }
@@ -168,6 +177,13 @@ impl Doc {
     fn range_now(&self, version: u64, range: Range<Pos>) -> Range<Pos> {
         let (start, end) = (self.now(version, range.start, false), self.now(version, range.end, true));
         start..end.max(start)
+    }
+
+    /// The changes since `version`, unless that was too long ago.
+    fn since(&self, version: u64) -> Option<Vec<Edit>> {
+        let count = (self.version - version.min(self.version)) as usize;
+        let first = self.past.len().checked_sub(count)?;
+        Some(self.past.range(first..).map(|(_, _, edit)| edit.clone()).collect())
     }
 
     /// The text of `version`, unless that was too long ago.
@@ -464,6 +480,7 @@ impl Servers {
             Question::Format { .. } => ("documentFormattingProvider", "textDocument/formatting", What::Format),
             Question::Actions(_) => ("codeActionProvider", "textDocument/codeAction", What::Actions),
             Question::Hints(_) => ("inlayHintProvider", "textDocument/inlayHint", What::Hints),
+            Question::Tokens(_) => ("semanticTokensProvider", "textDocument/semanticTokens/full", What::Tokens(Pos::default(), Pos::default())),
         };
         let mut able = self.of(file).into_iter().filter(|at| self.clients[*at].has(needs)).collect::<Vec<_>>();
         if able.is_empty() {
@@ -480,7 +497,7 @@ impl Servers {
         for at in &able {
             let client = &mut self.clients[*at];
             // Only the last of these is of interest.
-            if matches!(what, What::Complete(_) | What::Signature | What::Symbols | What::ProjectSymbols | What::Actions | What::Hints) {
+            if matches!(what, What::Complete(_) | What::Signature | What::Symbols | What::ProjectSymbols | What::Actions | What::Hints | What::Tokens(..)) {
                 let same = |w: What| std::mem::discriminant(&w) == std::mem::discriminant(&what);
                 let old: Vec<i64> = client.pending.iter().filter(|(_, p)| same(p.what) && p.file == Some(file)).map(|(id, _)| *id).collect();
                 for id in old {
@@ -491,6 +508,7 @@ impl Servers {
             let encoding = client.encoding;
             let place = |pos: Pos| position::to_server(&doc.text, pos, encoding);
             let mut params = json!({ "textDocument": { "uri": doc.uri } });
+            let (mut method, mut what) = (method, what);
             match question {
                 Question::Hover(at) | Question::Definition(at) | Question::Implementation(at) | Question::TypeDefinition(at) | Question::Declaration(at) => params["position"] = place(*at),
                 Question::References(at) => (params["position"], params["context"]) = (place(*at), json!({ "includeDeclaration": true })),
@@ -509,6 +527,19 @@ impl Servers {
                 Question::ProjectSymbols(query) => params = json!({ "query": query }),
                 Question::Rename(at, name) => (params["position"], params["newName"]) = (place(*at), name.as_str().into()),
                 Question::Format { columns, spaces } => params["options"] = json!({ "tabSize": columns, "insertSpaces": spaces }),
+                Question::Tokens(part) => {
+                    // (Not every server can do both.)
+                    let can = |how: &str| !matches!(client.can[needs][how], Value::Null | Value::Bool(false));
+                    let all = Pos::default()..position::pos(&doc.text, doc.text.len_bytes());
+                    let some = part.clone().filter(|_| can("range"));
+                    let is_part = some.is_some() || !can("full");
+                    let part = some.unwrap_or(all);
+                    what = What::Tokens(part.start, part.end);
+                    if is_part {
+                        method = "textDocument/semanticTokens/range";
+                        params["range"] = json!({ "start": place(part.start), "end": place(part.end) });
+                    }
+                }
                 Question::Hints(part) => params["range"] = json!({ "start": place(part.start), "end": place(part.end) }),
                 Question::Actions(part) => {
                     let wrong = doc.diagnostics.iter().filter(|(id, _)| *id == client.id).flat_map(|(_, all)| all);
@@ -774,6 +805,10 @@ impl Servers {
                         self.news.push(News::Hints);
                         Some(Value::Null)
                     }
+                    "workspace/semanticTokens/refresh" => {
+                        self.news.push(News::Tokens);
+                        Some(Value::Null)
+                    }
                     "window/showDocument" => {
                         let open = |path: &Path| self.docs.values().find(|d| d.path == *path).map(|d| d.text.clone());
                         let place = json!({ "uri": params["uri"], "range": params["selection"] });
@@ -908,6 +943,15 @@ impl Servers {
                 hints.iter_mut().for_each(|h| h.at = doc.map_or(h.at, |d| d.now(version, h.at, !h.of_next)));
                 Answer::Hints(hints)
             }
+            // (One that isn't ready may have nothing yet, which is no reason to forget what it said.)
+            What::Tokens(..) if result.is_null() => Answer::Nothing(None),
+            What::Tokens(start, end) => match doc.and_then(|d| d.since(version)) {
+                Some(since) => {
+                    let words = read::tokens(result, &self.clients[at].can["semanticTokensProvider"]["legend"], &text, encoding);
+                    Answer::Tokens { server: id, lines: start.line..end.line + 1, words, since }
+                }
+                None => Answer::Nothing(None),
+            },
             What::Other => Answer::Other(Ok(result.clone())),
         };
         self.answered(ask, answer, stale);
@@ -1121,7 +1165,7 @@ fn tell_of(client: &Client, doc: &Doc) {
 }
 
 /// A language's name in the protocol, where that isn't its grammar's.
-fn language_id(language: &str) -> &str {
+pub fn language_id(language: &str) -> &str {
     match language {
         "bash" => "shellscript",
         "c_sharp" => "csharp",

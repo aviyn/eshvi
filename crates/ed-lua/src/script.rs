@@ -273,6 +273,7 @@ pub fn source(steps: &[Step]) -> String {
             Step::Cmd(text) => format!("cmd({})", quoted(text)),
             Step::Keys(keys) => format!("keys({})", quoted(keys)),
             Step::Paste(text) => format!("paste({})", quoted(text)),
+            Step::Snippet(text) => format!("snippet({})", quoted(text)),
         };
         out.push_str(&format!("  ed.{call}\n"));
     }

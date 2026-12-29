@@ -719,6 +719,7 @@ fn a_window_whose_engine_is_gone_says_so_and_closes() {
         shipped: &[],
         plugins: home.0.join("plugins"),
         macros: home.0.join("macros"),
+        snippets: home.0.join("snippets"),
         clipboard: Box::new(Private::default()),
         layout: Box::new(ed_engine::Cells),
         languages: w.w().languages.clone(),

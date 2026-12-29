@@ -9,6 +9,7 @@ use ed_proto::{Key, Mode, Pos};
 use super::servers::Wants;
 use super::State;
 use crate::completion::{self, is_word, word_start, Menu};
+use crate::snippets::typed_before;
 
 impl State {
     /// A key that no keymap has. The completion menu takes some, which so aren't in a macro: what
@@ -26,6 +27,9 @@ impl State {
         } else if free && !self.core.is_pending() {
             // (Not the key that began the insertion.)
             self.typed(&key);
+        } else {
+            // (A plugin's snippet.)
+            self.open_choices();
         }
     }
 
@@ -44,14 +48,26 @@ impl State {
 
     /// The menu is there: whether this key was for it. Without it, some keys open it.
     fn menu_key(&mut self, key: &Key) -> bool {
+        let filling = self.core.in_snippet();
         let Some(menu) = self.help.menu.as_mut().filter(|m| m.is_shown()) else {
             let opens = matches!(key, Key::Ctrl(' ' | '@' | 'n' | 'p'));
-            if opens {
+            if opens && !self.open_choices() {
+                // (What is selected of a snippet is what the item is instead of.)
+                self.core.empty_field();
+                self.carry_out();
                 self.open_menu(None);
             }
             return opens;
         };
         match key {
+            // (In a snippet they go to its places, and what was chosen is taken before that.)
+            Key::Tab | Key::ShiftTab if filling => {
+                let snippet = menu.chosen().is_some_and(|c| c.item.snippet);
+                return menu.moved() && {
+                    self.accept();
+                    snippet
+                };
+            }
             Key::Tab | Key::Down | Key::Ctrl('n') => menu.go(1),
             Key::ShiftTab | Key::Up | Key::Ctrl('p') => menu.go(-1),
             Key::Ctrl('e') => self.help.menu = None,
@@ -61,10 +77,10 @@ impl State {
                 // The first item is selected by itself. It isn't meant when nothing was typed for
                 // it, or all of it.
                 let (moved, start) = (menu.moved(), menu.start.byte as usize);
-                let text = menu.chosen().map(|c| c.item.text);
+                let (choosing, text) = (menu.choosing, menu.chosen().filter(|c| !c.item.snippet).map(|c| c.item.text));
                 let (line, at) = self.line();
                 let typed = line.get(start..at).unwrap_or_default();
-                if !moved && (typed.is_empty() || text.as_deref() == Some(typed)) {
+                if !moved && !choosing && (typed.is_empty() || text.as_deref() == Some(typed)) {
                     self.help.menu = None;
                     return false;
                 }
@@ -84,8 +100,22 @@ impl State {
     /// `key` was typed into the text.
     fn typed(&mut self, key: &Key) {
         self.sign(key);
+        if self.open_choices() {
+            return;
+        }
         let at = self.cursor();
         let (line, byte) = self.line();
+        if let Some(menu) = self.help.menu.as_mut().filter(|m| m.choosing) {
+            menu.typed_on();
+            let goes_on = menu.file == self.core.here() && menu.start.line == at.line && menu.start.byte as usize <= byte && !matches!(key, Key::Tab | Key::ShiftTab | Key::Enter);
+            if goes_on {
+                self.narrow_menu();
+            }
+            if goes_on && self.help.menu.as_ref().is_some_and(Menu::is_shown) {
+                return;
+            }
+            self.help.menu = None;
+        }
         let start = word_start(&line, byte);
         let file = self.file();
         let opens = matches!(key, Key::Char(c) if !is_word(*c) && self.help.servers.triggers(file, "completionProvider").contains(*c));
@@ -111,6 +141,14 @@ impl State {
 
     // The menu.
 
+    /// Show what the selected place of a snippet can be, if it says that.
+    fn open_choices(&mut self) -> bool {
+        let Some(field) = self.core.field().filter(|_| !self.core.choices().is_empty()) else { return false };
+        self.help.menu = Some(Menu::choices(self.core.active(), self.file(), field.start, self.core.choices()));
+        self.narrow_menu();
+        true
+    }
+
     /// `typed`: the character that brought it up, unless that is part of a word.
     fn open_menu(&mut self, typed: Option<char>) {
         let (line, byte) = self.line();
@@ -135,13 +173,26 @@ impl State {
 
     /// Show what fits the word as it is now, with the files' words once it is time for them.
     pub(super) fn narrow_menu(&mut self) {
-        let (line, byte) = self.line();
+        let (line, mut byte) = self.line();
         let (file, at) = (self.file(), self.cursor());
         let Some(menu) = &mut self.help.menu else { return };
+        let mut wrong = Vec::new();
         if menu.needs_words() && menu.next().is_none_or(|t| t <= Instant::now()) {
-            menu.add_words(completion::words(&self.core, file, at));
+            let language = self.kinds.get(&file).and_then(|k| k.language.as_deref());
+            let (mut snippets, why) = self.snippets.of(language);
+            for item in &mut snippets {
+                let before = typed_before(&line, menu.start.byte as usize, &item.filter);
+                item.start = (before > 0).then(|| Pos::new(at.line, menu.start.byte - before as u32));
+            }
+            menu.add_words(snippets, completion::words(&self.core, file, at));
+            wrong = why;
+        }
+        // (What is selected isn't typed: all of them can be instead of it.)
+        if menu.choosing && self.core.field().is_some() {
+            byte = menu.start.byte as usize;
         }
         menu.narrow(&line, byte);
+        wrong.into_iter().for_each(|w| self.complain(w));
         self.ask_for_docs();
     }
 
@@ -181,8 +232,17 @@ impl State {
             self.ask_of_item(server, &item, Wants::Import, view, file, at);
         }
         let blanks = &line[..line.len() - line.trim_start_matches([' ', '\t']).len()];
-        let text = if item.indented { item.text.clone() } else { item.text.replace('\n', &format!("\n{blanks}")) };
-        let rest = match text.strip_prefix(typed) {
+        let break_there = format!("\n{blanks}");
+        // (The core indents snippets.)
+        let text = match (item.snippet, item.indented) {
+            (true, true) => item.text.replace(&break_there, "\n"),
+            (false, false) => item.text.replace('\n', &break_there),
+            _ => item.text.clone(),
+        };
+        // (What is selected goes by itself.)
+        let selected = self.core.field().is_some();
+        let rest = match text.strip_prefix(typed).filter(|_| !item.snippet) {
+            _ if selected => &text,
             Some(rest) => rest,
             None => {
                 while self.cursor().line == at.line && self.cursor().byte as usize > start {
@@ -196,19 +256,20 @@ impl State {
             }
         };
         // What it replaces after the cursor.
-        let after = line.get(byte..byte + item.after).unwrap_or_default();
+        let after = line.get(byte..byte + item.after).filter(|_| !selected).unwrap_or_default();
         after.chars().for_each(|_| self.core.key(Key::Delete));
         if !rest.is_empty() {
-            self.core.key(Key::Text(rest.to_owned()));
-        }
-        // Into the brackets that a server puts in with a name, for one.
-        let behind = item.text.get(item.cursor..).unwrap_or_default();
-        if !behind.contains('\n') {
-            behind.chars().for_each(|_| self.core.key(Key::Left));
+            self.core.key(if item.snippet { Key::Snippet(rest.to_owned()) } else { Key::Text(rest.to_owned()) });
         }
         self.carry_out();
         let more = item.more.into_iter().map(|(range, new)| (self.help.servers.now(file, chosen.version, range), new)).collect();
         self.change(file, more);
+        // (A call, most of the time.)
+        if item.snippet && self.core.in_snippet() {
+            let at = self.cursor();
+            self.question(&Question::Signature { at, typed: None, again: false }, Wants::Signatures, view, file, at, true);
+        }
+        self.open_choices();
     }
 
     // The signature.

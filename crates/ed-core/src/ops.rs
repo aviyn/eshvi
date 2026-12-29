@@ -133,7 +133,7 @@ pub fn key(key: Key) -> vimlet::Key {
         Key::ShiftTab => vimlet::Key::Named("BackTab".into()),
         Key::PageUp => vimlet::Key::Named("PageUp".into()),
         Key::PageDown => vimlet::Key::Named("PageDown".into()),
-        Key::Text(text) => vimlet::Key::Text(text),
+        Key::Text(text) | Key::Snippet(text) => vimlet::Key::Text(text),
         Key::Named(name) => vimlet::Key::Named(name),
     }
 }
@@ -288,6 +288,9 @@ impl Core {
         if self.view().file == id {
             edits.iter().for_each(|edit| self.keys.edited(edit));
             self.edited_while_asking();
+        }
+        for fields in self.fields.iter_mut().filter(|f| f.file == id) {
+            edits.iter().for_each(|edit| fields.edited(edit));
         }
         for (view_id, view) in &mut self.views {
             for edit in &edits {

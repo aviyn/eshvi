@@ -272,6 +272,7 @@ impl Window {
             shipped: crate::config::PLUGINS,
             plugins: folders.plugins(),
             macros: folders.macros(),
+            snippets: folders.snippets(),
             clipboard,
             layout: Box::new(Cells),
             languages: languages.clone(),

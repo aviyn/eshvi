@@ -14,6 +14,8 @@ mod keymaps;
 mod memory;
 mod recovery;
 mod scripts;
+mod snippets;
+mod tokens;
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -44,6 +46,8 @@ pub struct Start {
     /// Where plugins are, and macros: a file each.
     pub plugins: PathBuf,
     pub macros: PathBuf,
+    /// Where the user's snippets are, in files as VS Code has them.
+    pub snippets: PathBuf,
     pub clipboard: Box<dyn Clipboard>,
     pub layout: Box<dyn Layout>,
     /// Which languages there are. The GUI has the same ones.

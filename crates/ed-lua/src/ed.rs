@@ -304,6 +304,7 @@ impl<'a> Desk<'a> {
             set("cmd", scope.create_function(|lua, text: Value| self.step(lua, Step::Cmd(self.one_line(lua, &text, "ed.cmd")?)))?)?;
             set("keys", scope.create_function(|lua, keys: Value| self.step(lua, Step::Keys(self.text(lua, &keys, "ed.keys")?)))?)?;
             set("paste", scope.create_function(|lua, text: Value| self.step(lua, Step::Paste(self.text(lua, &text, "ed.paste")?)))?)?;
+            set("snippet", scope.create_function(|lua, text: Value| self.step(lua, Step::Snippet(self.text(lua, &text, "ed.snippet")?)))?)?;
             set("filetype", scope.create_function(|lua, ()| self.with(lua, |ed| Ok(ed.filetype())))?)?;
             set("comment", scope.create_function(|lua, ()| self.with(lua, |ed| Ok(ed.comment())))?)?;
             set("indent", scope.create_function(|lua, ()| self.with(lua, |ed| Ok(ed.indent())))?)?;

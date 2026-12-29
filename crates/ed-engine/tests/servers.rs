@@ -407,6 +407,66 @@ fn words_without_a_server_and_with_a_slow_one() {
 }
 
 #[test]
+fn a_servers_item_with_places_to_fill_in() {
+    let folder = Folder::new();
+    let mut app = with(&folder, "one words\n\n", vec![server("a", &[])]);
+    app.keys("jica");
+    app.until("the menu", |a| items(a) == ">call");
+    app.keys("<CR>");
+    assert_eq!((app.text().as_str(), menu(&app)), ("one words\ncall(first, one)", None));
+    app.until("the signature", |a| signature(a).is_some());
+    // The first place is selected: what is typed goes instead of it, and has its own menu.
+    app.keys("wo");
+    app.until("the menu", |a| items(a) == ">words");
+    assert_eq!(app.text(), "one words\ncall(wo, one)");
+    // Tab goes on without the first item, which nobody chose, to a place that says what it can be.
+    app.keys("<Tab>");
+    assert_eq!((app.text().as_str(), items(&app).as_str()), ("one words\ncall(wo, one)", ">one two"));
+    app.keys("<Down>");
+    assert_eq!(items(&app), "one >two");
+    app.keys("<Tab>;<Esc>");
+    assert_eq!(app.text(), "one words\ncall(wo, two);");
+    app.keys("9u");
+    assert_eq!(app.text(), "one words\n");
+}
+
+#[test]
+fn what_was_chosen_is_taken_before_tab_goes_on() {
+    let folder = Folder::new();
+    let mut app = with(&folder, "one words\n\n", vec![server("a", &[])]);
+    app.keys("jica");
+    app.until("the menu", |a| items(a) == ">call");
+    app.keys("<Tab><CR>fo");
+    app.until("the menu", |a| items(a) == ">format formula Fold");
+    app.keys("<Down><Tab>t");
+    // (What is typed of a choice narrows them, and Enter takes the one that is left.)
+    assert_eq!((app.text().as_str(), items(&app).as_str()), ("one words\ncall(formula, t)", ">two"));
+    app.keys("<CR>");
+    assert_eq!(app.text(), "one words\ncall(formula, two)");
+    // One in another: that one's places come first.
+    app.keys("<S-Tab>ca");
+    app.until("the menu", |a| items(a) == ">call");
+    app.keys("<Down><Tab>x<Tab><CR><Tab><Tab><Tab>;");
+    assert_eq!(app.text(), "one words\ncall(call(x, one), two);");
+}
+
+#[test]
+fn a_selected_place_is_completed_from_nothing() {
+    let folder = Folder::new();
+    let mut app = with(&folder, "one words\n\n", vec![server("a", &[])]);
+    app.keys("jica");
+    app.until("the menu", |a| items(a) == ">call");
+    app.keys("<CR><C-Space>");
+    app.until("the menu", |a| items(a).starts_with(">format formula imported"));
+    assert_eq!(app.text(), "one words\ncall(, one)");
+    app.keys("<CR>");
+    app.keys("<Tab><C-e>");
+    assert_eq!(menu(&app), None);
+    app.keys("<C-Space>");
+    assert_eq!(items(&app), ">one two");
+}
+
+#[test]
 fn the_signature_of_a_call() {
     let folder = Folder::new();
     let mut app = with(&folder, "\n", vec![server("a", &[])]);
@@ -541,6 +601,36 @@ fn hinted(app: &App) -> String {
     let mut text = line.text.to_string();
     line.hints.iter().rev().for_each(|h| text.insert_str(h.at.byte as usize, &format!("[{}]", h.text)));
     text
+}
+
+#[test]
+fn words_are_colored_as_servers_say() {
+    let folder = Folder::new();
+    let more = "class\n".repeat(6000);
+    let mut app = with(&folder, "a class fixed later\nmethod K refresh\n", vec![server("a", &[])]);
+    let names = |a: &App, line| a.names(line).into_iter().map(|(text, name)| format!("{text}:{name}")).collect::<Vec<_>>().join(" ");
+    app.until("they are there", |a| names(a, 0) == "class:type" && names(a, 1) == "method:function.method");
+    // They stay with their text, and come for what is new.
+    app.keys("ggixx <Esc>");
+    assert_eq!(names(&app, 0), "class:type");
+    app.keys("oparameter class<Esc>");
+    assert_eq!(names(&app, 2), "method:function.method");
+    app.until("the new ones are there", |a| names(a, 1) == "parameter:variable.parameter class:type");
+    app.keys("GfrK");
+    app.until("it says others", |a| names(a, 0) == "class:type later:type");
+    app.keys(":set nosemantictokens<CR>");
+    assert_eq!((names(&app, 0), names(&app, 2)), (String::new(), String::new()));
+    app.settle();
+    app.keys(":set semantictokens<CR>");
+    app.until("they are back", |a| names(a, 0) == "class:type later:type");
+    app.send(Command::Servers(vec![]));
+    app.until("nobody says them", |a| names(a, 0).is_empty());
+    // Of many lines only those are asked for that show.
+    drop(app);
+    let mut app = with(&folder, &more, vec![server("a", &[])]);
+    app.until("the first ones are there", |a| names(a, 0) == "class:type");
+    app.keys("G");
+    app.until("and the last ones", |a| names(a, 5999) == "class:type");
 }
 
 #[test]

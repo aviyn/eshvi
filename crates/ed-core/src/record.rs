@@ -116,7 +116,7 @@ impl Recorder {
     fn step(self) -> Vec<Step> {
         let keys = &self.keys;
         let normal = |keys: &[Key], text| vec![Step::Normal { keys: notation(keys), text }];
-        let has_text = |keys: &[Key]| keys.iter().any(|k| matches!(k, Key::Text(_)));
+        let has_text = |keys: &[Key]| keys.iter().any(|k| matches!(k, Key::Text(_) | Key::Snippet(_)));
         let given_up = matches!(keys.last(), Some(Key::Esc | Key::Ctrl('c')));
         if self.exact || self.began_selecting {
             return exactly(keys);
@@ -142,15 +142,16 @@ impl Recorder {
 
 fn exactly(keys: &[Key]) -> Vec<Step> {
     let mut steps = Vec::new();
-    for part in keys.split_inclusive(|k| matches!(k, Key::Text(_))) {
+    for part in keys.split_inclusive(|k| matches!(k, Key::Text(_) | Key::Snippet(_))) {
         let (text, keys) = match part.split_last() {
-            Some((Key::Text(text), keys)) => (Some(text.clone()), keys),
+            Some((Key::Text(text), keys)) => (Some(Step::Paste(text.clone())), keys),
+            Some((Key::Snippet(text), keys)) => (Some(Step::Snippet(text.clone())), keys),
             _ => (None, part),
         };
         if !keys.is_empty() {
             steps.push(Step::Keys(notation(keys)));
         }
-        steps.extend(text.map(Step::Paste));
+        steps.extend(text);
     }
     steps
 }

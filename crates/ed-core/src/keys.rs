@@ -146,6 +146,9 @@ pub struct Typing {
     pub call: Option<Call>,
     /// A plugin runs: it can't leave its file.
     pub confined: bool,
+    /// A plugin's that can put in a snippet, which it does once it has ended: this one.
+    pub may_snippet: bool,
+    pub snippet: Option<String>,
     /// It is only asked for a text object.
     pub reading: bool,
 
@@ -383,6 +386,7 @@ impl Core {
         }
         self.settle_view();
         self.settle_cursors();
+        self.settle_fields();
     }
 
     /// `:normal`: type `keys`, and end what they leave open.
@@ -433,7 +437,8 @@ impl Core {
             self.keys.begun.push(key);
             return self.take_bound(false);
         }
-        self.do_key(key)
+        let done = self.do_key(key);
+        self.begin_snippet(done)
     }
 
     /// A key that isn't a plugin's.
@@ -441,6 +446,15 @@ impl Core {
         if matches!(key, Key::Named(_)) {
             return above_or_below(&key).is_none_or(|up| self.add_cursor_away(up));
         }
+        if self.fields_key(&key) {
+            return true;
+        }
+        let done = self.do_at_cursors(key);
+        self.settle_fields();
+        done
+    }
+
+    fn do_at_cursors(&mut self, key: Key) -> bool {
         // (Plugins have only the main cursor.)
         if self.line.is_none() && !self.keys.confined {
             if let Some(done) = self.cursors_key(&key) {
@@ -449,6 +463,17 @@ impl Core {
         }
         self.keys.from_register = None;
         self.do_one(key)
+    }
+
+    /// After a key: what a plugin that ran asked for. `done`: whether the key could be done.
+    fn begin_snippet(&mut self, done: bool) -> bool {
+        let Some(snippet) = self.keys.snippet.take() else { return done };
+        // (What is typed after it isn't only text, for a macro.)
+        self.keys.exact = true;
+        if self.view().state.mode().is_visual() {
+            self.do_key(Key::Esc);
+        }
+        (self.is_inserting() || self.do_key(Key::Char('i'))) && self.do_key(Key::Snippet(snippet))
     }
 
     /// The same for the main cursor only.
@@ -519,6 +544,7 @@ impl Core {
                     done
                 }
             };
+            let done = self.begin_snippet(done);
             if !done {
                 self.keys.begun.clear();
                 return false;
@@ -625,6 +651,9 @@ impl Core {
     /// A key in normal or visual mode.
     pub(crate) fn command_key(&mut self, key: Key) -> Did {
         let key = if key == Key::Ctrl('c') { Key::Esc } else { key };
+        if matches!(key, Key::Snippet(_)) {
+            return Did::Failed;
+        }
         if let Some(leap) = self.keys.leap.take() {
             return self.leap_key(leap, key);
         }
@@ -1659,6 +1688,7 @@ impl Core {
             // (Whoever has a completion menu takes them.)
             Key::Ctrl('n' | 'p' | ' ' | '@') => Did::Done,
             Key::Text(text) => self.feed(Key::Text(text.replace("\r\n", "\n"))),
+            Key::Snippet(snippet) => self.insert_snippet(&snippet),
             _ => {
                 self.feed(key);
                 Did::Done

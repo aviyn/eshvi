@@ -124,6 +124,7 @@ pub const NAMES: &[(&str, &str, Takes, &str)] = &[
     ("TSUninstall", "TSUninstall", Something, "Remove the colors of a language"),
     ("lua", "lua", Something, "Run Lua"),
     ("macro", "mac", Something, "save, run, edit or list macros"),
+    ("Snippets", "Snippets", Nothing, "Open your snippets for this language"),
     ("ConfigReload", "ConfigReload", Nothing, "Read the settings and plugins again"),
 ];
 
@@ -368,6 +369,7 @@ impl Core {
             "lua" if words.is_empty() => return Err(":lua needs code".into()),
             "lua" => return self.run_script(&Call::Code(words.to_owned())).map(drop).map_err(|stopped| stopped.text),
             "macro" => return self.macros(words, command.bang),
+            "Snippets" => self.out.push(Out::Snippets),
             "ConfigReload" => self.out.push(Out::ConfigReload),
             _ => unreachable!("a command in the list"),
         }

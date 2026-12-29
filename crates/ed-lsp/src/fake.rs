@@ -9,9 +9,12 @@
 //! It can put any `wrong` right (a quick fix), and in what is selected swap the first two words
 //! (which it says how only when asked), add a line to all `.fake` files by a command, or
 //! fail. After each `let name` it has the hint `: fake`, and before what is in brackets `it:`.
+//! Words that are the name of a kind of word are of that kind (`KINDS`), a `fixed` is a variable
+//! that can't be changed, and a `later` is a class once there was a `K` on a `refresh`.
 //!
 //! In the environment: `FAKE_NAME` is before what it says; `FAKE_CANNOT` lists what it can't do;
-//! `FAKE_FULL` makes it want whole texts, `FAKE_UTF16` count in UTF-16; `FAKE_SLOW` is how many
+//! `FAKE_PART` makes it say of all words only what those in a part of the text are; `FAKE_FULL`
+//! makes it want whole texts, `FAKE_UTF16` count in UTF-16; `FAKE_SLOW` is how many
 //! milliseconds each answer takes; `FAKE_DEAF` never answers.
 
 use std::collections::BTreeMap;
@@ -24,6 +27,8 @@ use serde_json::{json, Value};
 
 use crate::position::Encoding;
 use crate::{uri, wire};
+
+const KINDS: [&str; 7] = ["class", "variable", "parameter", "method", "comment", "keyword", "strange"];
 
 /// What starts the server, for `cmd`.
 pub fn command() -> Vec<String> {
@@ -221,6 +226,7 @@ impl Server {
                     "completionProvider": { "triggerCharacters": ["."], "resolveProvider": true },
                     "codeActionProvider": { "resolveProvider": true }, "inlayHintProvider": true,
                     "signatureHelpProvider": { "triggerCharacters": ["(", ","] },
+                    "semanticTokensProvider": { "legend": { "tokenTypes": KINDS, "tokenModifiers": ["readonly"] }, "range": true, "full": set("FAKE_PART").is_none() },
                 });
                 for cannot in set("FAKE_CANNOT").unwrap_or_default().split(',') {
                     can[cannot] = false.into();
@@ -358,6 +364,28 @@ impl Server {
                 }
                 all.into()
             }
+            "textDocument/semanticTokens/full" | "textDocument/semanticTokens/range" => {
+                let text = &self.texts[&uri];
+                let line = |end: &str| params["range"][end]["line"].as_u64().map(|n| n as usize);
+                let lines = line("start").unwrap_or(0)..=line("end").unwrap_or(usize::MAX);
+                let mut all: Vec<((usize, usize), usize, usize, u32)> = Vec::new();
+                let refreshed = self.heard.iter().any(|h| h == "refreshed");
+                for (word, kind, changes) in KINDS.iter().enumerate().map(|(i, k)| (*k, i, 0)).chain([("fixed", 1, 1), ("later", 0, 0)]) {
+                    if word != "later" || refreshed {
+                        all.extend(all_of(text, word).into_iter().map(|at| (at, word.len(), kind, changes)));
+                    }
+                }
+                all.retain(|((line, _), ..)| lines.contains(line));
+                all.sort();
+                let mut before = (0, 0);
+                let mut data = Vec::new();
+                for ((line, at), length, kind, changes) in all {
+                    let column = self.range(text, (line, at), 0)["start"]["character"].as_u64().unwrap();
+                    data.extend([(line - before.0) as u64, if line == before.0 { column - before.1 } else { column }, length as u64, kind as u64, u64::from(changes)]);
+                    before = (line, column);
+                }
+                json!({ "data": data })
+            }
             "textDocument/formatting" => {
                 let text = &self.texts[&uri];
                 let indent = if params["options"]["insertSpaces"] == true { " ".repeat(params["options"]["tabSize"].as_u64().unwrap() as usize) } else { "\t".into() };
@@ -391,6 +419,11 @@ impl Server {
             "done" => {
                 notify("$/progress", json!({ "token": "work", "value": { "kind": "end" } }));
                 say("done".into())
+            }
+            "refresh" => {
+                self.heard.push("refreshed".into());
+                send(json!({ "jsonrpc": "2.0", "id": "refresh", "method": "workspace/semanticTokens/refresh" }));
+                Value::Null
             }
             "tell" => {
                 notify("window/showMessage", json!({ "type": 1, "message": "told you" }));
@@ -436,6 +469,10 @@ impl Server {
                 "textEdit": { "range": { "start": place(start), "end": place(at) }, "newText": word },
             })
         };
-        json!({ "isIncomplete": false, "items": words.iter().enumerate().map(item).collect::<Vec<_>>() })
+        let mut items: Vec<Value> = words.iter().enumerate().map(item).collect();
+        if !text[..start].ends_with('.') {
+            items.push(json!({ "label": "call", "kind": 3, "insertText": "call(${1:first}, ${2|one,two|})$0", "insertTextFormat": 2 }));
+        }
+        json!({ "isIncomplete": false, "items": items })
     }
 }

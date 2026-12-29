@@ -22,7 +22,7 @@ const WAIT: Duration = Duration::from_millis(5);
 pub const LARGEST: usize = 10 << 20;
 
 /// The spans on each line.
-type Lines = BTreeMap<usize, Vec<Span>>;
+pub type Lines = BTreeMap<usize, Vec<Span>>;
 
 enum Job {
     Edited { edits: Vec<Edit>, version: u64, text: Rope },
@@ -214,6 +214,11 @@ impl Colors {
         }
     }
 
+    /// There is something for `file`.
+    pub fn has(&self, file: FileId) -> bool {
+        self.files.get(&file).is_some_and(|f| !f.lines.is_empty())
+    }
+
     /// The spans on a line, as far as they are known.
     pub fn on(&self, file: FileId, line: usize) -> &[Span] {
         self.files.get(&file).and_then(|f| f.lines.get(&line)).map_or(&[], Vec::as_slice)
@@ -265,7 +270,21 @@ fn read(id: u64, mut live: Live, mut version: u64, shared: Shared, wake: Arc<dyn
 
 /// Move the spans along with a change. What is typed in one, or right after it, is taken to be
 /// more of it until it is read.
-fn follow(lines: &mut Lines, edit: &Edit) {
+pub fn follow(lines: &mut Lines, edit: &Edit) {
+    let (first, last, new) = (edit.start.line as usize, edit.old_end.line as usize, edit.new_end.line as usize);
+    // (Mostly nothing goes to another line, of which there can be many.)
+    if last == new && first == last {
+        if let Some(spans) = lines.remove(&first) {
+            let mut one = Lines::from([(first, spans)]);
+            follow_lines(&mut one, edit);
+            lines.append(&mut one);
+        }
+        return;
+    }
+    follow_lines(lines, edit);
+}
+
+fn follow_lines(lines: &mut Lines, edit: &Edit) {
     let (first, last, new) = (edit.start.line as usize, edit.old_end.line as usize, edit.new_end.line as usize);
     let (start, old_end, new_end) = (edit.start.byte, edit.old_end.byte, edit.new_end.byte);
     let mut changed = lines.split_off(&first);

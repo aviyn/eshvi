@@ -18,7 +18,7 @@ mod wire;
 pub use position::moved;
 pub use process::program;
 pub use read::{Action, Change, Item, Location};
-pub use servers::{Answer, Asker, News, Question, Servers};
+pub use servers::{language_id, Answer, Asker, News, Question, Servers};
 
 /// One of `[servers]` in `config.toml`.
 #[derive(Clone, Debug, Default, PartialEq)]

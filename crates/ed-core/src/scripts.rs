@@ -79,6 +79,11 @@ pub trait Scripts {
         None
     }
 
+    /// What a snippet's variable is that has nothing to do with the text: the date, for one.
+    fn variable(&self, _core: &Core, _file: FileId, _name: &str) -> Option<String> {
+        None
+    }
+
     fn run(&self, _core: &mut Core, _call: &Call) -> Result<Option<Range<Pos>>, Stopped> {
         Err(Stopped::wrong("There are no plugins here"))
     }
@@ -243,6 +248,7 @@ impl Core {
             Step::Cmd(text) => self.do_cmd(text),
             Step::Keys(keys) => self.do_keys(keys),
             Step::Paste(text) => self.do_paste(text),
+            Step::Snippet(text) => self.do_snippet(text),
         }
     }
 
@@ -272,6 +278,20 @@ impl Core {
     pub fn do_paste(&mut self, text: &str) -> Result<(), Stopped> {
         self.settle()?;
         self.type_keys(&[Key::Text(text.to_owned())])
+    }
+
+    /// A snippet, which goes on until its last place, or the insertion's end. A plugin's goes in
+    /// once that has ended, where the cursor is then.
+    pub fn do_snippet(&mut self, snippet: &str) -> Result<(), Stopped> {
+        self.settle()?;
+        if !self.is_inserting() && self.keys.may_snippet {
+            self.keys.snippet = Some(snippet.to_owned());
+            return Ok(());
+        }
+        if !self.is_inserting() {
+            return Err(Stopped::wrong("A snippet can only be put in while inserting"));
+        }
+        self.type_keys(&[Key::Snippet(snippet.to_owned())])
     }
 
     /// `/pattern`
@@ -488,7 +508,8 @@ impl Core {
         let (file, active) = (self.here(), self.active);
         let scripts = self.scripts.clone();
         // What a plugin does is no command that `.` repeats or `n` goes on with.
-        let own = self.keys.for_plugin(false);
+        let mut own = self.keys.for_plugin(false);
+        own.may_snippet = matches!(call, Call::Function { .. } | Call::Command { .. } | Call::Code(_));
         let keys = std::mem::replace(&mut self.keys, own);
         let session = std::mem::take(&mut self.session);
         let state = inserting.then(|| std::mem::replace(&mut self.view_mut().state, view::normal()));
@@ -504,7 +525,8 @@ impl Core {
             self.end_open();
         }
         // (`Typing::failed` and the like were its own.)
-        self.keys = keys;
+        let snippet = std::mem::replace(&mut self.keys, keys).snippet;
+        self.keys.snippet = snippet.filter(|_| result.is_ok());
         self.session = session;
         (self.search, self.asked_for, self.unlit, self.lines) = search;
         if let Err(stopped) = &mut result {

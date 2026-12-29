@@ -264,6 +264,7 @@ pub const NEW: &str = r##"# Eshvi's settings. What is commented out is the defau
 # jumplabels = true             # s and S jump by letters
 # keyhints = true               # what can be typed next, shown after a pause
 # inlayhints = true             # what language servers say between the words
+# semantictokens = true         # colors by what they know of a name: a type, a parameter
 # splitright = false
 # splitbelow = false
 # clipboard = ""                # "unnamed": yank to the system's clipboard
@@ -283,6 +284,9 @@ pub const NEW: &str = r##"# Eshvi's settings. What is commented out is the defau
 
 [plugins]                       # Lua files in the folder plugins beside this file
 # disabled = ["align"]         # Eshvi has align (:Align, gA), comment (gc), sort (:SortLines)
+
+# Snippets are in the folder snippets beside this file, as VS Code has them: rust.json for a
+# language, all.json for all. :Snippets opens the one for the file you are in.
 
 [session]
 # auto = true                   # a folder opens as you left it: files, splits, panels

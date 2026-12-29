@@ -76,6 +76,11 @@ impl Folders {
         self.config.join("macros")
     }
 
+    /// The user's own snippets.
+    pub fn snippets(&self) -> PathBuf {
+        self.config.join("snippets")
+    }
+
     /// Copies of text that isn't saved.
     pub fn recovery(&self) -> PathBuf {
         self.state.join("recovery")

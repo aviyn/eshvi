@@ -15,6 +15,8 @@ pub enum Step {
     Keys(String),
     /// `ed.paste(text)`: text that came at once, which isn't indented as typed text is.
     Paste(String),
+    /// `ed.snippet(text)`: a snippet as VS Code has them. Tab goes through its places.
+    Snippet(String),
 }
 
 /// Why a macro or a plugin ended before its end.

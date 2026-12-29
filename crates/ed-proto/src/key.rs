@@ -23,6 +23,8 @@ pub enum Key {
     PageDown,
     /// Text that came at once: pasted, or from an input method.
     Text(String),
+    /// A snippet to insert, as VS Code writes them: `f(${1:x})`.
+    Snippet(String),
     /// Another key, by its name without the `<>`: one with Option (`M-x`) or ⌘ (`D-x`), Ctrl
     /// with one of the above (`C-left`), or `f5`. It does nothing, unless it stands for others.
     Named(String),
@@ -136,8 +138,8 @@ pub fn keys(notation: &str) -> Vec<Key> {
     keys
 }
 
-/// The other way around: `keys` gives the same keys for it, but for a `Text`, which has no name.
-/// That is written as its characters.
+/// The other way around: `keys` gives the same keys for it, but for a `Text` and a `Snippet`,
+/// which have no name. Those are written as their characters.
 pub fn notation(keys: &[Key]) -> String {
     let mut out = String::new();
     for key in keys {
@@ -146,7 +148,7 @@ pub fn notation(keys: &[Key]) -> String {
             Key::Char(c) => out.push(*c),
             Key::Ctrl(' ') => out.push_str("<C-Space>"),
             Key::Ctrl(c) => out.extend(["<C-", c.encode_utf8(&mut [0; 4]), ">"]),
-            Key::Text(text) => out.push_str(&text.replace('<', "<lt>")),
+            Key::Text(text) | Key::Snippet(text) => out.push_str(&text.replace('<', "<lt>")),
             Key::Esc => out.push_str("<Esc>"),
             Key::Enter => out.push_str("<CR>"),
             Key::Tab => out.push_str("<Tab>"),

@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use ed_core::{Core, Out};
-use ed_proto::{Fold, Hint, Mode, Pos, Press, ViewId};
+use ed_proto::{Fold, Hint, Key, Mode, Pos, Press, ViewId};
 use unicode_segmentation::UnicodeSegmentation;
 
 struct Random(u64);
@@ -52,11 +52,15 @@ const KEYS: &str = "h j k l w b e ge W B E 0 ^ $ gg G { } ( ) % H M L f t F T ; 
     v V <C-v> <Esc> <Esc> <Esc> <Esc> > >> <lt> <lt><lt> q qa @a @@ m ma `a 'a '' `` <C-o> <Tab> <C-d> <C-u> <C-f> <C-b> zz zt zb za zc zo zR zM \
     n N * # /a<CR> ?o<CR> /\\w\\+<CR> iw aw i( a( i\" a\" i{ a{ it at ip ap 2 3 10 \"a \"_ \"A <C-a> <C-x> gv gi gsa gsaiw) gsd gsd( gsr gsr(] <CR> <BS> <Del> \
     <Left> <Right> <Up> <Down> <Home> <End> <C-w> <C-w>v <C-w>s <C-w>c <C-w>h <C-w>l <C-w>= <C-w>z <C-n> <C-n> <C-p> <C-h> <C-r>a x y 日 \u{301} 🇸 🇺 🏽 \u{93e} ( ) \" ' { } [ ] \
-    gj gk gn gN sa So se 99999999sx <CR> <C-Up> <C-Down> mI : / y y n a q l";
+    gj gk gn gN sa So se 99999999sx <CR> <Tab> <Tab> <Tab> <S-Tab> <C-Up> <C-Down> mI : / y y n a q l";
 
 const LINES: [&str; 34] = [
     "%s/a/b/g", "s/o/x", r"%s/\(\w\)/\1\1/g", "%s/$/;/", "%s/^/  /", r"%s/e/\r/g", "%s/a/b/gc", "%s/./xy/gc", r"%s/\w\+/日/gc", "d", "1,$d", "m0", "m$", "t.", "1t$",
     "2,3m0", "sort", "sort! u", "%norm Ax", "norm dd", "noh", "set nowrap", "set wrap", "set ts=3", "vs", "sp", "only", "5", "'<,'>d", "'<,'>s/a/b", "e /other", "-1", "set jumplabels", "set nojumplabels noautopairs",
+];
+
+const SNIPPETS: [&str; 9] = [
+    "f(${1:a}, ${2:b})", "$1$1.${1:x}$1", "${1:a ${2:b}} $1 $2$0", "<$1>\n\t$0\n</$1>", "${1|日本,x|}${2:\u{301}}${0:end}", "$2${1:\n}$2${2/(.)/$1$1/g}", "\u{301}$1\u{301}", "x", "",
 ];
 
 /// What happens, and how it is written down.
@@ -151,6 +155,14 @@ fn other(core: &mut Core, what: usize, seed: u64) -> String {
             }
             format!("read again: {text:?}")
         }
+        11..=13 => {
+            let snippet = *random.of(&SNIPPETS);
+            if core.mode() != Mode::Insert {
+                core.keys(random.of(&["<Esc><Esc>i", "<Esc><Esc>A", "<Esc><Esc>o", "<Esc><Esc>viwc"]));
+            }
+            core.key(Key::Snippet(snippet.into()));
+            format!("a snippet: {snippet:?}")
+        }
         _ => {
             let (rows, columns) = (random.below(12) as u32, random.below(40) as u32);
             core.resize(view, rows, columns);
@@ -214,6 +226,7 @@ fn play(text: &str, all: &[Do]) {
         let _ = (core.begun(), core.preview_at(), core.marks(), core.undoable(), core.arrangement());
         core.selected_on(0..core.line_count(core.file_of(core.active()).unwrap()));
         core.asked();
+        let _ = (core.field(), core.choices().len());
     }
     core.keys("<Esc><Esc><Esc><Esc>");
     assert_eq!(core.mode(), Mode::Normal, "it is stuck");
@@ -245,7 +258,7 @@ fn random_keys_and_the_rest() {
         let text = *random.of(&TEXTS);
         let mut all: Vec<Do> = (0..1 + random.below(40))
             .map(|_| match random.below(12) {
-                0..3 => Do::Other(random.below(12), random.below(1 << 40) as u64),
+                0..3 => Do::Other(random.below(15), random.below(1 << 40) as u64),
                 3 => Do::Keys(format!("<Esc>:{}<CR>", random.of(&LINES))),
                 _ => Do::Keys(random.of(&keys).to_string()),
             })

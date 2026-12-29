@@ -78,6 +78,7 @@ impl App {
             shipped: &SHIPPED,
             plugins: folder.0.join("plugins"),
             macros: folder.0.join("macros"),
+            snippets: folder.0.join("snippets"),
             clipboard: Box::new(Private::default()),
             layout,
             languages: languages.clone(),

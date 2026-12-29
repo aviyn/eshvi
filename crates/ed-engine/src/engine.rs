@@ -29,6 +29,7 @@ use crate::keymaps::Keymaps;
 use crate::memory::Memory;
 use crate::recovery::{Found, Store};
 use crate::scripts::Lua;
+use crate::snippets::{self, Snippets};
 use crate::{In, Start};
 use servers::Help;
 
@@ -103,6 +104,7 @@ struct State {
     following: following::Following,
     /// Macros and plugins.
     lua: Rc<Lua>,
+    snippets: Snippets,
     store: Rc<RefCell<Store>>,
     memory: Memory,
     disk: HashMap<FileId, OnDisk>,
@@ -143,6 +145,7 @@ pub fn run(start: Start, itself: Sender<In>, inbox: Receiver<In>, outbox: Sender
         keys_until: None,
         following: Default::default(),
         lua,
+        snippets: Snippets::new(start.snippets),
         store,
         memory: Memory::new(start.files),
         disk: HashMap::new(),
@@ -562,6 +565,21 @@ impl State {
         }
     }
 
+    /// The user's snippets for the language of the active file, with an example if there are none.
+    fn open_snippets(&mut self) {
+        let language = self.kinds.get(&self.file()).and_then(|k| k.language.clone());
+        let path = self.snippets.file(language.as_deref());
+        if let Err(e) = std::fs::create_dir_all(&self.snippets.folder) {
+            return self.complain(format!("There is no folder for snippets: {}", disk::why(&e)));
+        }
+        self.open(&path, None, None);
+        let file = self.file();
+        let is_new = !path.exists() && self.core.path(file).is_some_and(|p| Path::new(p) == path);
+        if is_new && self.core.contents(file).trim().is_empty() {
+            self.change(file, vec![(Pos::default()..Pos::default(), snippets::EXAMPLE.trim_end().to_owned())]);
+        }
+    }
+
     fn save_macro(&mut self, from: char, to: &str) {
         match self.lua.save(from, to) {
             Ok(()) => self.say(format!("The macro {from} is :{to} now")),
@@ -741,6 +759,7 @@ impl State {
                     Out::Design(what) => self.events.push(Event::Design(what)),
                     Out::Leave(side) => self.events.push(Event::Leave(side)),
                     Out::Macro(what) => self.macros(what),
+                    Out::Snippets => self.open_snippets(),
                     Out::ConfigReload => self.events.push(Event::ConfigReload),
                     Out::Closed { file, path, pos } => {
                         self.memory.note(path.map(|p| (PathBuf::from(p), Some(pos))));

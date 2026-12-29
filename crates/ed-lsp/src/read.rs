@@ -4,8 +4,9 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use ed_proto::{Diagnostic, Hint, Parameter, Pos, Severity, Signature, Signatures, Symbol};
+use ed_proto::{Diagnostic, Hint, Parameter, Pos, Severity, Signature, Signatures, Span, Symbol};
 use ropey::Rope;
 use serde_json::{json, Value};
 
@@ -34,9 +35,10 @@ pub struct Item {
     /// What the typed word is compared with.
     pub filter: String,
     pub sort: String,
-    /// What is put in, and where in it the cursor goes.
+    /// What is put in.
     pub text: String,
-    pub cursor: usize,
+    /// That has places to fill in: `f(${1:x})`.
+    pub snippet: bool,
     /// The lines after the first are indented as they should be.
     pub indented: bool,
     /// Where what it replaces starts, if that isn't where the word does.
@@ -75,8 +77,8 @@ impl Item {
             detail: String::new(),
             filter: word.clone(),
             sort: String::new(),
-            cursor: word.len(),
             text: word,
+            snippet: false,
             indented: false,
             start: None,
             after: 0,
@@ -288,6 +290,81 @@ pub fn hints(value: &Value, text: &Rope, encoding: Encoding) -> Vec<Hint> {
     all
 }
 
+/// What a kind of word is called in themes. `None`: there is no name for it.
+fn called(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "namespace" | "module" | "toolModule" => "module",
+        "type" | "class" | "enum" | "interface" | "struct" | "union" | "typeAlias" | "typeParameter" | "concept" => "type",
+        "builtinType" => "type.builtin",
+        "parameter" => "variable.parameter",
+        "variable" => "variable",
+        "property" | "field" | "event" => "property",
+        "enumMember" | "const" | "constParameter" | "static" => "constant",
+        "function" => "function",
+        "method" => "function.method",
+        "macro" => "function.macro",
+        "decorator" | "attribute" | "builtinAttribute" | "derive" | "deriveHelper" => "attribute",
+        "label" | "lifetime" => "label",
+        "selfKeyword" | "selfParameter" | "clsParameter" => "variable.builtin",
+        "comment" => "comment",
+        "keyword" | "modifier" => "keyword",
+        "string" | "character" => "string",
+        "escapeSequence" => "string.escape",
+        "regexp" => "string.regexp",
+        "number" => "number",
+        "boolean" => "boolean",
+        "operator" => "operator",
+        _ => return None,
+    })
+}
+
+/// `SemanticTokens`: what words are, each with its line. Those that themes have no name for are
+/// left out, and so are variables that can't be changed: whether one is a constant or only isn't
+/// changed is better seen by its name.
+pub fn tokens(value: &Value, legend: &Value, text: &Rope, encoding: Encoding) -> Vec<(u32, Span)> {
+    let names: Vec<Option<Arc<str>>> = list(&legend["tokenTypes"]).map(|t| called(t.as_str()?).map(Arc::from)).collect();
+    let readonly = list(&legend["tokenModifiers"]).position(|m| m == "readonly").filter(|n| *n < 64).map_or(0, |n| 1u64 << n);
+    let numbers: Vec<u64> = list(&value["data"]).map(|n| n.as_u64().unwrap_or(0)).collect();
+    let (mut line, mut column) = (0usize, 0usize);
+    // The line's text, if that can't be counted in bytes.
+    let mut wide: Option<String> = None;
+    let mut length = text.line(0).len_bytes();
+    let mut out = Vec::new();
+    for (i, token) in numbers.chunks_exact(5).enumerate() {
+        let (down, right) = (token[0] as usize, token[1] as usize);
+        if down > 0 || i == 0 {
+            (line, column) = (line.saturating_add(down), 0);
+            let Some(of) = text.get_line(line) else { break };
+            length = of.len_bytes() - usize::from(line + 1 < text.len_lines());
+            wide = (encoding == Encoding::Utf16 && of.len_chars() != of.len_bytes()).then(|| of.to_string());
+        }
+        column = column.saturating_add(right);
+        let end = column.saturating_add(token[2] as usize);
+        let Some(name) = names.get(token[3] as usize).cloned().flatten() else { continue };
+        if token[4] & readonly != 0 && matches!(&*name, "variable" | "property") {
+            continue;
+        }
+        let byte = |column: usize| match &wide {
+            None => column.min(length),
+            Some(of) => {
+                let mut units = 0;
+                for (at, c) in of.char_indices() {
+                    if units >= column {
+                        return at.min(length);
+                    }
+                    units += c.len_utf16();
+                }
+                length
+            }
+        };
+        let (start, end) = (byte(column), byte(end));
+        if start < end {
+            out.push((line as u32, Span { start: start as u32, end: end as u32, name }));
+        }
+    }
+    out
+}
+
 /// A `WorkspaceEdit`: the changes to each file. An error is what it needs that can't be done.
 /// `old`: whether there is a newer text of a file than the one with that number.
 pub fn workspace_edit(value: &Value, encoding: Encoding, texts: &mut Texts, old: &dyn Fn(&Path, u64) -> bool) -> Result<Vec<(PathBuf, Vec<Change>)>, String> {
@@ -336,8 +413,6 @@ pub fn item(value: &Value, text: &Rope, cursor: Pos, encoding: Encoding) -> Opti
     let label = value["label"].as_str()?.trim();
     let edit = &value["textEdit"];
     let new = edit["newText"].as_str().or(value["insertText"].as_str()).unwrap_or(label).replace("\r\n", "\n");
-    // (No server is told that Eshvi has snippets. Some send them all the same.)
-    let (new, at) = if value["insertTextFormat"] == 2 { plain(&new) } else { (new.clone(), new.len()) };
     let range = if edit["range"].is_object() { &edit["range"] } else { &edit["insert"] };
     let range = position::range(text, range, encoding).filter(|r| r.start.line == cursor.line && r.start <= cursor && r.end.line == cursor.line);
     let details = &value["labelDetails"];
@@ -350,7 +425,7 @@ pub fn item(value: &Value, text: &Rope, cursor: Pos, encoding: Encoding) -> Opti
         filter: value["filterText"].as_str().unwrap_or(label).to_owned(),
         sort: value["sortText"].as_str().unwrap_or(label).to_owned(),
         text: new,
-        cursor: at,
+        snippet: value["insertTextFormat"] == 2,
         indented: value["insertTextMode"] == 1,
         start: range.as_ref().map(|r| r.start),
         after: range.map_or(0, |r| r.end.byte.saturating_sub(cursor.byte) as usize),
@@ -372,55 +447,6 @@ fn docs(value: &Value) -> String {
     if about.is_empty() { detail } else { format!("{detail}\n\n---\n\n{about}") }
 }
 
-/// A snippet as text, with what its fields have in them at first, and where the first field is.
-fn plain(snippet: &str) -> (String, usize) {
-    /// Up to the `}` that ends the field, if it is in one.
-    fn read(chars: &mut std::iter::Peekable<std::str::Chars>, in_field: bool, out: &mut String, first: &mut Option<(u32, usize)>) {
-        while let Some(c) = chars.next() {
-            match c {
-                '\\' => out.extend(chars.next()),
-                '}' if in_field => return,
-                '$' => {
-                    let braces = chars.next_if_eq(&'{').is_some();
-                    let mut name = String::new();
-                    let number = chars.peek().is_some_and(char::is_ascii_digit);
-                    while let Some(c) = chars.next_if(|c| c.is_ascii_digit() || (!number && (c.is_ascii_alphabetic() || *c == '_'))) {
-                        name.push(c);
-                    }
-                    if name.is_empty() {
-                        out.push_str(if braces { "${" } else { "$" });
-                        continue;
-                    }
-                    // (0 is where it ends: after all others.)
-                    let number = name.parse::<u32>().ok().map(|n| if n == 0 { u32::MAX } else { n });
-                    if let Some(number) = number.filter(|n| first.is_none_or(|(f, _)| *n < f)) {
-                        *first = Some((number, out.len()));
-                    }
-                    if !braces {
-                        continue;
-                    }
-                    match chars.next() {
-                        Some(':') => read(chars, true, out, first),
-                        // `${1|one,two|}`: the first of them.
-                        Some('|') => {
-                            let choices: String = chars.by_ref().take_while(|c| *c != '|').collect();
-                            out.push_str(choices.split(',').next().unwrap_or_default());
-                            chars.next();
-                        }
-                        Some('/') => read(chars, true, &mut String::new(), &mut Some((0, 0))),
-                        _ => {}
-                    }
-                }
-                c => out.push(c),
-            }
-        }
-    }
-    let (mut out, mut first) = (String::new(), None);
-    read(&mut snippet.chars().peekable(), false, &mut out, &mut first);
-    let at = first.map_or(out.len(), |(_, at)| at);
-    (out, at)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,23 +462,6 @@ mod tests {
             (json!(null), ""),
         ] {
             assert_eq!(markdown(&said), is);
-        }
-    }
-
-    #[test]
-    fn snippets_become_text() {
-        for (snippet, is, at) in [
-            ("f($1)$0", "f()", 2),
-            ("f(${1:a}, ${2:b})$0", "f(a, b)", 2),
-            ("${2:x}${1:y}", "xy", 1),
-            ("a$0b", "ab", 1),
-            ("\\$display(\\\\\\})", "$display(\\})", 12),
-            ("${1|one,two|};", "one;", 0),
-            ("${1:a${2:b}}c", "abc", 0),
-            ("$ ${TM_FILE}x", "$ x", 3),
-            ("${1/a/b/}x${", "x${", 0),
-        ] {
-            assert_eq!(plain(snippet), (is.to_owned(), at), "{snippet}");
         }
     }
 
@@ -499,7 +508,7 @@ mod tests {
         let cursor = Pos::new(0, 14);
         let read = |v: Value| item(&v, &text, cursor, Encoding::Utf16).unwrap();
         let word = read(json!({ "label": "bar", "kind": 2, "detail": "fn()" }));
-        assert_eq!((&*word.text, word.cursor, word.start, word.kind, &*word.docs), ("bar", 3, None, "Method", "```\nfn()\n```"));
+        assert_eq!((&*word.text, word.snippet, word.start, word.kind, &*word.docs), ("bar", false, None, "Method", "```\nfn()\n```"));
         let edit = read(json!({
             "label": " bar", "labelDetails": { "detail": "(…)", "description": "i32" }, "detail": "fn() -> i32", "sortText": "1", "filterText": "baz",
             "textEdit": { "range": range((0, 12), (0, 17)), "newText": "bar(${1:a})" }, "insertTextFormat": 2,
@@ -507,7 +516,7 @@ mod tests {
             "documentation": "Bars. fn() -> i32",
         }));
         assert_eq!((&*edit.label, &*edit.detail, &*edit.filter, &*edit.sort), ("bar(…)", "i32", "baz", "1"));
-        assert_eq!((&*edit.text, edit.cursor, edit.start, edit.after), ("bar(a)", 4, Some(Pos::new(0, 12)), 3));
+        assert_eq!((&*edit.text, edit.snippet, edit.start, edit.after), ("bar(${1:a})", true, Some(Pos::new(0, 12)), 3));
         assert_eq!((edit.more.len(), &*edit.docs), (1, "Bars. fn() -> i32"));
         assert!(item(&json!({}), &text, cursor, Encoding::Utf16).is_none());
     }
@@ -541,6 +550,20 @@ mod tests {
         let all = actions(&all, 1, 2);
         let said: Vec<_> = all.iter().map(|a| (&*a.title, &*a.kind, a.preferred, command(&a.raw).map(|c| c["command"].as_str().unwrap()))).collect();
         assert_eq!(said, [("Import x", "quickfix", true, None), ("Run", "", false, Some("run")), ("Both", "refactor", false, Some("after"))]);
+    }
+
+    #[test]
+    fn words_by_what_they_are() {
+        let legend = json!({ "tokenTypes": ["class", "strange", "variable", "method"], "tokenModifiers": ["static", "readonly"] });
+        let text = Rope::from_str("one two\n\né😀 x yy");
+        let data = [[0, 4, 3, 0, 0], [2, 0, 3, 3, 1], [0, 4, 1, 1, 0], [0, 2, 99, 2, 0], [0, 0, 1, 2, 2], [9, 0, 1, 0, 0]];
+        let all = json!({ "data": data.concat() });
+        let span = |line: u32, start, end, name: &str| (line, Span { start, end, name: name.into() });
+        assert_eq!(tokens(&all, &legend, &text, Encoding::Utf16), [span(0, 4, 7, "type"), span(2, 0, 6, "function.method"), span(2, 9, 11, "variable")]);
+        let data = [[2, 0, 6, 3, 0], [0, 7, 1, 0, 0]];
+        assert_eq!(tokens(&json!({ "data": data.concat() }), &legend, &text, Encoding::Utf8), [span(2, 0, 6, "function.method"), span(2, 7, 8, "type")]);
+        assert_eq!(tokens(&json!({ "data": [0, 0, 1] }), &legend, &text, Encoding::Utf8), []);
+        assert_eq!(tokens(&Value::Null, &Value::Null, &text, Encoding::Utf8), []);
     }
 
     #[test]

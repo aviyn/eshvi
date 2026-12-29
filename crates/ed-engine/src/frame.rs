@@ -29,7 +29,7 @@ fn view_frame(core: &Core, colors: &Colors, changes: &Changes, help: &Help, view
         number: n as u32,
         text: core.text_of_line(file, n).into(),
         hints: core.hints_on(file, n).to_vec(),
-        spans: colors.on(file, n).to_vec(),
+        spans: help.tokens.on(file, n, colors.on(file, n), colors.has(file)),
         problem: None,
         change: changes.on(file, n),
         fold: core.folding(view, n),

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ed_lsp::{fake, Answer, Config, News, Question, Servers};
-use ed_proto::{Edit, FileId, Hint, Pos, Running};
+use ed_proto::{Edit, FileId, Hint, Pos, Running, Span};
 use ropey::Rope;
 use serde_json::json;
 
@@ -427,6 +427,22 @@ fn hints_are_moved_along() {
     let (answers, stale) = e.answers(ask);
     let hint = |byte, text: &str, of_next| Hint { at: Pos::new(0, byte), text: text.into(), of_next };
     assert_eq!((answers, stale), (vec![Answer::Hints(vec![hint(14, ": fake", false), hint(19, "it: ", true)])], true));
+}
+
+#[test]
+fn words_of_a_part_or_of_all() {
+    for (env, both) in [(&[][..], true), (&[("FAKE_PART", "1")][..], false)] {
+        let mut e = Editor::one(env, "class\nmethod\nx class");
+        let span = |line: u32, start, end, name: &str| (line, Span { start, end, name: name.into() });
+        let ask = e.servers.ask(FileId(0), &Question::Tokens(None)).unwrap();
+        e.change(0, "method", "a method");
+        let (answers, stale) = e.answers(ask);
+        let [Answer::Tokens { lines, words, since, .. }] = &answers[..] else { panic!("{answers:?}") };
+        assert_eq!((lines.clone(), since.len(), stale), (0..3, 1, true));
+        assert_eq!(*words, [span(0, 0, 5, "type"), span(1, 0, 6, "function.method"), span(2, 2, 7, "type")], "{both}");
+        let Answer::Tokens { lines, words, since, .. } = e.ask(Question::Tokens(Some(Pos::new(1, 0)..Pos::new(1, 8)))) else { panic!() };
+        assert_eq!((lines, words, since.len()), (1..2, vec![span(1, 2, 8, "function.method")], 0));
+    }
 }
 
 #[test]

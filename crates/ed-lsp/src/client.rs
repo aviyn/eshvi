@@ -187,6 +187,7 @@ fn able() -> Value {
             "workspaceEdit": { "documentChanges": true },
             "applyEdit": true,
             "inlayHint": { "refreshSupport": true },
+            "semanticTokens": { "refreshSupport": true },
             "symbol": { "symbolKind": { "valueSet": up_to(26) } },
         },
         "textDocument": {
@@ -196,7 +197,7 @@ fn able() -> Value {
                 "contextSupport": true,
                 "completionItemKind": { "valueSet": up_to(25) },
                 "completionItem": {
-                    "snippetSupport": false,
+                    "snippetSupport": true,
                     "documentationFormat": formats,
                     "labelDetailsSupport": true,
                     "resolveSupport": { "properties": ["documentation", "detail", "additionalTextEdits"] },
@@ -227,6 +228,19 @@ fn able() -> Value {
                 "resolveSupport": { "properties": ["edit", "command"] },
             },
             "inlayHint": {},
+            "semanticTokens": {
+                "requests": { "range": true, "full": true },
+                "tokenTypes": [
+                    "namespace", "type", "class", "enum", "interface", "struct", "typeParameter", "parameter", "variable", "property", "enumMember", "event", "function", "method", "macro",
+                    "keyword", "modifier", "comment", "string", "number", "regexp", "operator", "decorator", "label",
+                ],
+                "tokenModifiers": ["declaration", "definition", "readonly", "static", "deprecated", "abstract", "async", "modification", "documentation", "defaultLibrary"],
+                "formats": ["relative"],
+                "overlappingTokenSupport": false,
+                "multilineTokenSupport": false,
+                // (They go on top of what the grammar says.)
+                "augmentsSyntaxTokens": true,
+            },
         },
     })
 }

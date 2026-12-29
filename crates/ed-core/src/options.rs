@@ -82,6 +82,8 @@ pub struct Options {
     pub keyhints: bool,
     /// What language servers say between the words of a text is shown.
     pub inlayhints: bool,
+    /// Words are colored by what language servers say that they are, not only by the grammar.
+    pub semantictokens: bool,
     /// How long a plugin may run, in milliseconds.
     pub plugintimeout: u32,
 }
@@ -103,6 +105,7 @@ impl Default for Options {
             jumplabels: true,
             keyhints: true,
             inlayhints: true,
+            semantictokens: true,
             plugintimeout: 1000,
         }
     }
@@ -128,6 +131,7 @@ const NAMES: &[(&str, &str)] = &[
     ("jumplabels", "jumplabels"),
     ("keyhints", "keyhints"),
     ("inlayhints", "inlayhints"),
+    ("semantictokens", "semantictokens"),
     ("plugintimeout", "pto"),
 ];
 
@@ -192,6 +196,7 @@ impl Options {
             "ignorecase" => Value::Flag(&mut self.ignorecase),
             "smartcase" => Value::Flag(&mut self.smartcase),
             "inlayhints" => Value::Flag(&mut self.inlayhints),
+            "semantictokens" => Value::Flag(&mut self.semantictokens),
             "cursorline" => Value::Flag(&mut self.look.cursorline),
             "scrolloff" => Value::Number(&mut self.scrolloff),
             "splitright" => Value::Flag(&mut self.splitright),

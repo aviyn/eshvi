@@ -1,5 +1,5 @@
 //! The menu of what a word can be completed to: what the language servers say, and after that
-//! the words of the open files. It opens while typing, and by `Ctrl-Space`.
+//! the user's snippets and the words of the open files. It opens while typing, and by `Ctrl-Space`.
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
@@ -12,7 +12,7 @@ use ed_proto::{Completion, CompletionItem, FileId, Pos, ViewId};
 
 /// More items than this aren't shown: what is typed next says which.
 const MOST: usize = 500;
-/// The words come when the servers haven't answered for this long.
+/// The words and snippets come when the servers haven't answered for this long.
 const PATIENCE: Duration = Duration::from_millis(500);
 /// How much text is looked through for words, in bytes, and how short they can be.
 const LOOKED_AT: usize = 500_000;
@@ -27,12 +27,29 @@ pub fn word_start(line: &str, at: usize) -> usize {
     line[..at].trim_end_matches(is_word).len()
 }
 
-/// What one server said, or the words.
+/// Whose items they are.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Whose {
+    Server(u64),
+    /// The user's snippets, or what a place of one can be.
+    Snippets,
+    Words,
+}
+
+impl Whose {
+    fn server(self) -> Option<u64> {
+        match self {
+            Whose::Server(server) => Some(server),
+            _ => None,
+        }
+    }
+}
+
+/// What one of them has.
 struct List {
     /// To which question.
     ask: u64,
-    /// `None`: the words.
-    server: Option<u64>,
+    whose: Whose,
     items: Vec<Known>,
 }
 
@@ -58,14 +75,16 @@ pub struct Menu {
     pub ask: Option<(u64, Instant)>,
     /// The servers have others once more is typed.
     pub more: bool,
-    /// It has the words of the files too, once the servers answered.
+    /// It has the snippets and the words of the files too, once the servers answered.
     pub with_words: bool,
+    /// It is what a place in a snippet can be, and nothing else.
+    pub choosing: bool,
     shown: Vec<Place>,
     items: Arc<[CompletionItem]>,
     selected: usize,
     /// The user chose the selected one, which is this: whose it is, and its label. Else it is
     /// only the first.
-    kept: Option<(Option<u64>, String)>,
+    kept: Option<(Whose, String)>,
     /// The documentation is shown too.
     pub docs: bool,
 }
@@ -80,7 +99,15 @@ pub struct Accepted {
 
 impl Menu {
     pub fn new(view: ViewId, file: FileId, start: Pos) -> Menu {
-        Menu { view, file, start, lists: Vec::new(), ask: None, more: false, with_words: true, shown: Vec::new(), items: Arc::new([]), selected: 0, kept: None, docs: false }
+        Menu { view, file, start, lists: Vec::new(), ask: None, more: false, with_words: true, choosing: false, shown: Vec::new(), items: Arc::new([]), selected: 0, kept: None, docs: false }
+    }
+
+    /// What there is to choose from for a place in a snippet, that starts at `start`.
+    pub fn choices(view: ViewId, file: FileId, start: Pos, choices: &[String]) -> Menu {
+        let mut menu = Menu::new(view, file, start);
+        (menu.with_words, menu.choosing) = (false, true);
+        menu.add_own(Whose::Snippets, choices.iter().cloned().map(Item::word).collect());
+        menu
     }
 
     pub fn is_shown(&self) -> bool {
@@ -94,27 +121,33 @@ impl Menu {
 
     /// Whether it is to have words, and has none yet.
     pub fn needs_words(&self) -> bool {
-        self.with_words && self.lists.iter().all(|l| l.server.is_some())
+        self.with_words && self.lists.iter().all(|l| l.whose != Whose::Words)
     }
 
     /// What a server said to the question `ask`. `order`: the servers, whichever answers first.
     pub fn add(&mut self, ask: u64, server: u64, order: &[u64], version: u64, items: Vec<Item>, more: bool) {
-        let list = List { ask, server: Some(server), items: items.into_iter().map(|item| Known { item, version, asked: false, whole: false }).collect() };
+        let list = List { ask, whose: Whose::Server(server), items: items.into_iter().map(|item| Known { item, version, asked: false, whole: false }).collect() };
         self.more |= more;
-        self.lists.retain(|l| l.server != Some(server));
+        self.lists.retain(|l| l.whose != list.whose);
         self.lists.push(list);
         // (The words stay last.)
-        self.lists.sort_by_key(|l| (l.server.is_none(), order.iter().position(|s| Some(*s) == l.server)));
+        self.lists.sort_by_key(|l| (l.whose == Whose::Words, l.whose == Whose::Snippets, order.iter().position(|s| Some(*s) == l.whose.server())));
     }
 
     /// All servers answered `ask`.
     pub fn answered(&mut self, ask: u64) {
         self.ask = None;
-        self.lists.retain(|l| l.server.is_none() || l.ask == ask);
+        self.lists.retain(|l| l.whose.server().is_none() || l.ask == ask);
     }
 
-    pub fn add_words(&mut self, words: Vec<String>) {
-        self.lists.push(List { ask: 0, server: None, items: words.into_iter().map(|w| Known { item: Item::word(w), version: 0, asked: true, whole: true }).collect() });
+    /// What there is without a server.
+    pub fn add_words(&mut self, snippets: Vec<Item>, words: Vec<String>) {
+        self.add_own(Whose::Snippets, snippets);
+        self.add_own(Whose::Words, words.into_iter().map(Item::word).collect());
+    }
+
+    fn add_own(&mut self, whose: Whose, items: Vec<Item>) {
+        self.lists.push(List { ask: 0, whose, items: items.into_iter().map(|item| Known { item, version: 0, asked: true, whole: true }).collect() });
     }
 
     /// Show what fits the word as it is now, in `line` with the cursor at `at`.
@@ -126,14 +159,14 @@ impl Menu {
                 let start = item.start.map_or(self.start.byte, |s| s.byte) as usize;
                 let Some(typed) = line.get(start..at) else { continue };
                 // (A word that a server says too is the server's.)
-                if list.server.is_none() && names.contains(&*item.text) {
+                if list.whose == Whose::Words && names.contains(&*item.text) {
                     continue;
                 }
                 let Some(rank) = rank(typed, &item.filter) else { continue };
-                if list.server.is_some() {
-                    names.insert(&*item.text);
-                }
-                fitting.push(((list.server.is_none(), Reverse(rank)), (l, i)));
+                // (Of `call(${1:x})` it is `call`.)
+                let name = if item.snippet { item.text.split(|c| !is_word(c)).next().unwrap_or_default() } else { &*item.text };
+                names.insert(name);
+                fitting.push(((list.whose == Whose::Words, Reverse(rank), list.whose == Whose::Snippets), (l, i)));
             }
         }
         // (Those that fit equally well are in the servers' order, and words by how near they are.)
@@ -144,7 +177,7 @@ impl Menu {
             CompletionItem { label: item.label.clone(), kind: item.kind, detail: item.detail.clone() }
         };
         self.items = self.shown.iter().map(item).collect();
-        let again = self.kept.as_ref().and_then(|(server, label)| self.shown.iter().position(|(l, i)| self.lists[*l].server == *server && self.lists[*l].items[*i].item.label == *label));
+        let again = self.kept.as_ref().and_then(|(whose, label)| self.shown.iter().position(|(l, i)| self.lists[*l].whose == *whose && self.lists[*l].items[*i].item.label == *label));
         if again.is_none() {
             self.kept = None;
         }
@@ -163,7 +196,7 @@ impl Menu {
 
     fn choose(&mut self, index: usize) {
         self.selected = index;
-        self.kept = self.place().map(|(l, i)| (self.lists[l].server, self.lists[l].items[i].item.label.clone()));
+        self.kept = self.place().map(|(l, i)| (self.lists[l].whose, self.lists[l].items[i].item.label.clone()));
     }
 
     fn place(&self) -> Option<Place> {
@@ -190,21 +223,21 @@ impl Menu {
     pub fn chosen(&self) -> Option<Accepted> {
         let (l, i) = self.place()?;
         let (list, known) = (&self.lists[l], &self.lists[l].items[i]);
-        Some(Accepted { item: known.item.clone(), server: list.server, version: known.version, whole: known.whole })
+        Some(Accepted { item: known.item.clone(), server: list.whose.server(), version: known.version, whole: known.whole })
     }
 
     /// The selected item, if its server can say more of it and wasn't asked: the server, and
     /// which one of its items it is.
     pub fn unknown(&mut self) -> Option<(u64, usize, Item)> {
         let (l, i) = self.place().filter(|_| self.docs)?;
-        let server = self.lists[l].server?;
+        let server = self.lists[l].whose.server()?;
         let known = &mut self.lists[l].items[i];
         (!std::mem::replace(&mut known.asked, true)).then(|| (server, i, known.item.clone()))
     }
 
     /// All that `server` knows of its item `index`, with its places in the text of `version`.
     pub fn learn(&mut self, server: u64, index: usize, version: u64, item: Item) {
-        let Some(list) = self.lists.iter_mut().find(|l| l.server == Some(server)) else { return };
+        let Some(list) = self.lists.iter_mut().find(|l| l.whose == Whose::Server(server)) else { return };
         if let Some(known) = list.items.get_mut(index).filter(|k| k.item.label == item.label) {
             (known.item.docs, known.item.more) = (item.docs, item.more);
             (known.version, known.whole) = (version, true);
@@ -327,7 +360,7 @@ mod tests {
     fn the_menu_narrows_and_keeps_what_was_chosen() {
         let mut menu = Menu::new(ViewId(0), FileId(0), Pos::new(0, 2));
         menu.ask = Some((1, Instant::now()));
-        menu.add_words(vec!["fold".into(), "format".into(), "fob".into()]);
+        menu.add_words(vec![], vec!["fold".into(), "format".into(), "fob".into()]);
         menu.narrow("a fo", 4);
         assert_eq!(labels(&menu), ["fold", "format", "fob"]);
         menu.go(-1);
@@ -348,10 +381,26 @@ mod tests {
     }
 
     #[test]
+    fn snippets_are_after_what_fits_as_well() {
+        let mut menu = Menu::new(ViewId(0), FileId(0), Pos::new(0, 0));
+        let snippet = |name: &str, text: &str| {
+            let mut item = item(name, name, None);
+            (item.snippet, item.text) = (true, text.into());
+            item
+        };
+        menu.add(1, 7, &[7], 0, vec![item("former", "1", None), snippet("fob", "fob($1)")], false);
+        menu.add_words(vec![snippet("for", "for $1 {}"), snippet("fort", "x")], vec!["for".into(), "fob".into(), "fort".into()]);
+        menu.narrow("fo", 2);
+        assert_eq!(labels(&menu), ["former", "fob", "for", "fort", "fort"]);
+        menu.narrow("for", 3);
+        assert_eq!(labels(&menu), ["for", "former", "fort", "fort"]);
+    }
+
+    #[test]
     fn servers_keep_their_order() {
         for first in [8, 9] {
             let mut menu = Menu::new(ViewId(0), FileId(0), Pos::new(0, 0));
-            menu.add_words(vec!["foe".into()]);
+            menu.add_words(vec![], vec!["foe".into()]);
             for server in [first, 17 - first] {
                 menu.add(1, server, &[8, 9], 0, vec![item(&format!("fo{server}"), "", None)], false);
             }

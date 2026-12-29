@@ -102,7 +102,7 @@ impl Core {
     }
 
     /// Put the cursor at a byte of the text, with a selection's end.
-    fn put_cursor(&mut self, at: usize) {
+    pub(crate) fn put_cursor(&mut self, at: usize) {
         if matches!(self.view().state.mode(), Mode::Insert | Mode::Replace) {
             // (A key that moves ends what `.` repeats, and begins a new insertion.)
             self.do_one(Key::Left);

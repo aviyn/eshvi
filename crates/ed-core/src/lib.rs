@@ -12,6 +12,7 @@ mod cells;
 mod commands;
 mod cursors;
 mod ex;
+mod fields;
 mod file;
 mod folds;
 mod following;
@@ -31,6 +32,7 @@ mod registers;
 mod screen;
 mod scripts;
 mod search;
+mod snippet;
 mod splits;
 mod substitute;
 mod surround;
@@ -98,6 +100,8 @@ pub enum Out {
     Leave(Side),
     /// `:macro`, for what isn't only playing one.
     Macro(Macro),
+    /// `:Snippets`
+    Snippets,
     /// `:ConfigReload`
     ConfigReload,
     /// The file isn't open any more. `path` is what it had, and `pos` where the cursor was in it.
@@ -182,6 +186,8 @@ pub struct Core {
     keys: keys::Typing,
     /// There are several cursors in the active split.
     cursors: Option<cursors::Cursors>,
+    /// The snippets that are being filled in, each in the one before.
+    fields: Vec<fields::Fields>,
     registers: Registers,
     options: Options,
     style: Style,
@@ -235,6 +241,7 @@ impl Core {
             session: vimlet::Session::new(),
             keys: keys::Typing::default(),
             cursors: None,
+            fields: Vec::new(),
             registers: Registers::new(clipboard),
             options,
             style: Style::default(),
@@ -421,6 +428,11 @@ impl Core {
         v.runs(top, v.closed.after(bottom, last).unwrap_or(bottom))
     }
 
+    /// Whether the language servers say what words are (`:set semantictokens`).
+    pub fn wants_tokens(&self) -> bool {
+        self.options.semantictokens
+    }
+
     /// Whether hints are to be shown (`:set inlayhints`).
     pub fn wants_hints(&self) -> bool {
         self.options.inlayhints
@@ -475,7 +487,12 @@ impl Core {
     /// past the line's end where its line break is selected too.
     pub fn selected_on(&self, lines: Range<usize>) -> Vec<(usize, Range<usize>)> {
         let others = self.cursors.iter().flat_map(|c| &c.others).filter_map(|o| o.selection);
-        self.view().selection.into_iter().chain(others).flat_map(|s| self.selection_on(s, lines.clone())).collect()
+        let field = self.field().map(|f| {
+            let last = f.end.line as usize;
+            let on = move |line: usize| if line == last { f.end.byte as usize } else { self.file().text.line(line).len() + 1 };
+            (lines.start.max(f.start.line as usize)..lines.end.min(last + 1)).map(move |line| (line, if line == f.start.line as usize { f.start.byte as usize } else { 0 }..on(line)))
+        });
+        self.view().selection.into_iter().chain(others).flat_map(|s| self.selection_on(s, lines.clone())).chain(field.into_iter().flatten()).collect()
     }
 
     fn selection_on(&self, selection: vimlet::Selection, lines: Range<usize>) -> Vec<(usize, Range<usize>)> {

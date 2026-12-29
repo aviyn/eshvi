@@ -15,6 +15,7 @@ use ed_proto::{keys, FileId, Pos};
 use crate::disk::{self, Now, Stamp};
 use crate::files::{self, Did};
 use crate::recovery::Store;
+use crate::snippets;
 
 /// How long the macros that one key plays may take. (A long file and a large count do.)
 const MACROS: Duration = Duration::from_secs(10);
@@ -370,6 +371,10 @@ impl Scripts for Lua {
         self.until.set(Some(until));
         let read = self.macro_of(name, until)?;
         read.play(&mut OnCore { core, lua: self }, times, until)
+    }
+
+    fn variable(&self, core: &Core, file: FileId, name: &str) -> Option<String> {
+        snippets::variable(name, core.path(file), &self.folder.borrow(), self.languages.borrow().get(&file))
     }
 
     fn command(&self, name: &str) -> Option<Lines> {

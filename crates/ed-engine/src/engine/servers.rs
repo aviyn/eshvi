@@ -13,6 +13,7 @@ use super::State;
 use crate::completion::Menu;
 use crate::disk;
 use crate::headings::headings;
+use crate::tokens::Tokens;
 
 /// The names in a file are asked for this long after its last change.
 const QUIET: Duration = Duration::from_millis(400);
@@ -21,6 +22,9 @@ const NAMES: &str = "documentSymbolProvider";
 /// And for hints. Those are asked for so many lines above and below what is shown too.
 const HINTS: &str = "inlayHintProvider";
 const AROUND: u32 = 100;
+/// And for what the words are, which is asked for at once if a file has no more lines than this.
+const TOKENS: &str = "semanticTokensProvider";
+const FEW: usize = 5000;
 
 /// By file.
 type AllProblems = Vec<(PathBuf, Vec<Problem>)>;
@@ -35,7 +39,10 @@ pub struct Help {
     pub signatures: Option<Signatures>,
     popup: Option<Popup>,
     outlines: HashMap<FileId, Outline>,
-    hinted: HashMap<FileId, Hinted>,
+    hinted: HashMap<FileId, Said>,
+    pub tokens: Tokens,
+    /// What was asked for of them.
+    worded: HashMap<FileId, Said>,
     /// How many outlines there were.
     outlined: u64,
     /// The file that a picker for the project's names was opened from.
@@ -96,8 +103,8 @@ struct Outline {
     moved: bool,
 }
 
-/// What the hints were asked for that a file has.
-struct Hinted {
+/// What the hints were asked for that a file has, or what is known of its words.
+struct Said {
     version: u64,
     /// The servers, as `Outline::of`.
     of: Vec<(u64, u64)>,
@@ -138,6 +145,7 @@ pub enum Wants {
     /// What the chosen one is.
     Action(Box<Action>),
     Hints(Vec<Hint>),
+    Tokens,
     /// The command that was the rest of it. Only a failure is of interest.
     Command,
     /// For the GUI, with this number.
@@ -155,6 +163,8 @@ impl Help {
             popup: None,
             outlines: HashMap::new(),
             hinted: HashMap::new(),
+            tokens: Tokens::default(),
+            worded: HashMap::new(),
             outlined: 0,
             picking: None,
             offered: None,
@@ -165,6 +175,7 @@ impl Help {
 
     pub fn edited(&mut self, file: FileId, version: u64, edits: &[Edit]) {
         self.servers.edited(file, version, edits);
+        self.tokens.edited(file, edits);
         let outline = self.outlines.entry(file).or_default();
         outline.changed = Some(Instant::now());
         outline.moved = true;
@@ -181,6 +192,8 @@ impl Help {
         self.servers.close(file);
         self.outlines.remove(&file);
         self.hinted.remove(&file);
+        self.worded.remove(&file);
+        self.tokens.forget(file);
         self.waiting.retain(|w| w.file != file || matches!(w.wants, Wants::Other(_)));
     }
 
@@ -247,11 +260,23 @@ impl Help {
 
     /// The same for the hints in these lines of it.
     fn hints_due(&self, file: FileId, version: u64, lines: &Range<u32>) -> Option<Instant> {
-        let able = self.servers.able(file, HINTS);
-        if able.is_empty() || self.is_waiting(|w| w.file == file && matches!(w.wants, Wants::Hints(_))) {
+        let asked = self.is_waiting(|w| w.file == file && matches!(w.wants, Wants::Hints(_)));
+        if asked { None } else { self.due(HINTS, self.hinted.get(&file), file, version, lines) }
+    }
+
+    /// And for what its words are.
+    fn tokens_due(&self, file: FileId, version: u64, lines: &Range<u32>) -> Option<Instant> {
+        let asked = self.is_waiting(|w| w.file == file && matches!(w.wants, Wants::Tokens));
+        if asked { None } else { self.due(TOKENS, self.worded.get(&file), file, version, lines) }
+    }
+
+    /// `said`: what is known already of what `provider` says.
+    fn due(&self, provider: &str, said: Option<&Said>, file: FileId, version: u64, lines: &Range<u32>) -> Option<Instant> {
+        let able = self.servers.able(file, provider);
+        if able.is_empty() {
             return None;
         }
-        match self.hinted.get(&file) {
+        match said {
             Some(h) if h.version == version && h.of == able => {
                 let has = h.lines.start <= lines.start && lines.end <= h.lines.end;
                 (!has).then(Instant::now)
@@ -289,7 +314,7 @@ impl State {
         match self.help.servers.ask(file, question) {
             Ok(ask) => {
                 // (Only the last of these is answered.)
-                if matches!(wants, Wants::Signatures | Wants::Completion | Wants::Symbols { .. } | Wants::ProjectSymbols { .. } | Wants::Actions { .. } | Wants::Hints(_)) {
+                if matches!(wants, Wants::Signatures | Wants::Completion | Wants::Symbols { .. } | Wants::ProjectSymbols { .. } | Wants::Actions { .. } | Wants::Hints(_) | Wants::Tokens) {
                     let same = std::mem::discriminant(&wants);
                     self.help.waiting.retain(|w| w.file != file || std::mem::discriminant(&w.wants) != same);
                 }
@@ -407,8 +432,9 @@ impl State {
     /// When to do something without a command: ask for names, or show words.
     pub(super) fn next_help(&self) -> Option<Instant> {
         let names = self.visible().into_iter().filter_map(|f| self.help.names_due(f, self.core.version(f)));
-        let hints = self.lines_for_hints().into_iter().filter_map(|(f, lines)| self.help.hints_due(f, self.core.version(f), &lines));
-        names.chain(hints).chain(self.help.servers.next()).chain(self.help.menu.as_ref().and_then(Menu::next)).min()
+        let hints = self.lines_that_show(self.core.wants_hints()).into_iter().filter_map(|(f, lines)| self.help.hints_due(f, self.core.version(f), &lines));
+        let tokens = self.lines_that_show(self.core.wants_tokens()).into_iter().filter_map(|(f, lines)| self.help.tokens_due(f, self.core.version(f), &lines));
+        names.chain(hints).chain(tokens).chain(self.help.servers.next()).chain(self.help.menu.as_ref().and_then(Menu::next)).min()
     }
 
     /// The files that splits show, each once.
@@ -419,10 +445,10 @@ impl State {
         files
     }
 
-    /// The lines of each file that show, if hints are wanted.
-    fn lines_for_hints(&self) -> Vec<(FileId, Range<u32>)> {
+    /// The lines of each file that show, if something is `wanted` for them.
+    fn lines_that_show(&self, wanted: bool) -> Vec<(FileId, Range<u32>)> {
         let mut all: Vec<(FileId, Range<u32>)> = Vec::new();
-        let views = if self.core.wants_hints() { self.core.areas() } else { Vec::new() };
+        let views = if wanted { self.core.areas() } else { Vec::new() };
         for (view, _) in views {
             let shown = self.core.shown(view);
             let (Some(file), Some(first), Some(last)) = (self.core.file_of(view), shown.first(), shown.last()) else { continue };
@@ -438,7 +464,7 @@ impl State {
     /// Ask for the hints of what shows, where they aren't known, and take those away that nobody
     /// wants or says any more.
     fn look_for_hints(&mut self) {
-        let wanted = self.lines_for_hints();
+        let wanted = self.lines_that_show(self.core.wants_hints());
         let gone: Vec<FileId> = self.help.hinted.keys().copied().filter(|f| !self.core.wants_hints() || !self.help.servers.can(*f, HINTS)).collect();
         for file in gone {
             self.help.hinted.remove(&file);
@@ -449,13 +475,41 @@ impl State {
             if self.help.hints_due(file, version, &lines).is_none_or(|t| t > Instant::now()) {
                 continue;
             }
-            let count = self.core.line_count(file) as u32;
-            let lines = lines.start.saturating_sub(AROUND)..(lines.end + AROUND).min(count);
-            let last = lines.end.saturating_sub(1);
-            let end = Pos::new(last, self.core.text_of_line(file, last as usize).len() as u32);
+            let (lines, part) = self.around(file, lines);
             let of = self.help.servers.able(file, HINTS);
-            self.help.hinted.insert(file, Hinted { version, of, lines: lines.clone() });
-            self.question(&Question::Hints(Pos::new(lines.start, 0)..end), Wants::Hints(Vec::new()), self.core.active(), file, Pos::default(), true);
+            self.help.hinted.insert(file, Said { version, of, lines });
+            self.question(&Question::Hints(part), Wants::Hints(Vec::new()), self.core.active(), file, Pos::default(), true);
+        }
+    }
+
+    /// These lines and some around them, and the text in those.
+    fn around(&self, file: FileId, lines: Range<u32>) -> (Range<u32>, Range<Pos>) {
+        let count = self.core.line_count(file) as u32;
+        let lines = lines.start.saturating_sub(AROUND)..(lines.end + AROUND).min(count);
+        let last = lines.end.saturating_sub(1);
+        let end = Pos::new(last, self.core.text_of_line(file, last as usize).len() as u32);
+        (lines.clone(), Pos::new(lines.start, 0)..end)
+    }
+
+    /// The same for what the words are.
+    fn look_for_tokens(&mut self) {
+        let wanted = self.lines_that_show(self.core.wants_tokens());
+        let gone: Vec<FileId> = self.help.worded.keys().copied().filter(|f| !self.core.wants_tokens() || !self.help.servers.can(*f, TOKENS)).collect();
+        for file in gone {
+            self.help.worded.remove(&file);
+            self.help.tokens.forget(file);
+        }
+        for (file, lines) in wanted {
+            let version = self.core.version(file);
+            if self.help.tokens_due(file, version, &lines).is_none_or(|t| t > Instant::now()) {
+                continue;
+            }
+            let of = self.help.servers.able(file, TOKENS);
+            self.help.tokens.only(file, &of);
+            let count = self.core.line_count(file);
+            let (lines, part) = if count <= FEW { (0..count as u32, None) } else { let (lines, part) = self.around(file, lines); (lines, Some(part)) };
+            self.help.worded.insert(file, Said { version, of, lines });
+            self.question(&Question::Tokens(part), Wants::Tokens, self.core.active(), file, Pos::default(), true);
         }
     }
 
@@ -491,6 +545,7 @@ impl State {
                 News::Show(place) => self.open(&place.path, None, Some(place.start)),
                 News::Change { by, changes } => self.change_for(&by, changes),
                 News::Hints => self.help.hinted.values_mut().for_each(|h| h.of.clear()),
+                News::Tokens => self.help.worded.values_mut().for_each(|w| w.of.clear()),
                 News::Said { server, method, params } => self.events.push(Event::ServerSaid { server, method, params }),
                 News::Progress => {
                     let running = self.help.servers.running();
@@ -525,6 +580,7 @@ impl State {
             }
         }
         self.look_for_hints();
+        self.look_for_tokens();
         self.carry_out();
     }
 
@@ -599,6 +655,15 @@ impl State {
             (Wants::Hints(found), Answer::Hints(mut hints)) => {
                 found.append(&mut hints);
                 found.sort_by_key(|h| h.at);
+            }
+            (Wants::Tokens, Answer::Tokens { server, lines, words, since }) => {
+                let file = waiting.file;
+                // (If they aren't wanted any more, this is too late.)
+                if self.help.worded.contains_key(&file) {
+                    self.help.tokens.say(file, server, lines, words, &since);
+                    let of = self.help.servers.able(file, TOKENS);
+                    self.help.tokens.only(file, &of);
+                }
             }
             (Wants::Actions { found, .. }, Answer::Actions(mut actions)) => found.append(&mut actions),
             (Wants::Action(action), Answer::Action { changes, command }) => {
