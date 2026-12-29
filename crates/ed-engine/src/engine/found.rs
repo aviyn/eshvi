@@ -2,10 +2,11 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use ed_proto::{Edit, Event, FileId, Found, FoundPlace, Jump, Pane, Panel, Pos, Severity};
-use guard::program::{self, Stop};
+use ed_proto::{Build, Edit, Event, FileId, Found, FoundPlace, Jump, Pane, Panel, Pos, Severity};
+use guard::program::{self, Hear, Stop};
 
 use super::State;
 use crate::make;
@@ -16,6 +17,31 @@ pub struct Making {
     /// As it was typed.
     what: String,
     stop: Stop,
+    since: Instant,
+    /// What it said that the window wasn't told yet.
+    said: Arc<Mutex<Vec<u8>>>,
+}
+
+/// Of what it said at once, so much is shown (its end). A window can't show it any faster.
+const AT_ONCE: usize = 1 << 20;
+
+/// The last `most` bytes of it, from the start of a line, with a word about the rest.
+fn end_of(said: Vec<u8>, most: usize) -> Vec<u8> {
+    if said.len() <= most {
+        return said;
+    }
+    let from = said.len() - most;
+    let from = said[from..].iter().position(|b| *b == b'\n').map_or(from, |n| from + n + 1);
+    [format!("\n… {} KB are left out …\n", from.div_ceil(1024)).as_bytes(), &said[from..]].concat()
+}
+
+/// How long it took, if that is worth a word.
+fn after(took: Duration) -> String {
+    match took.as_secs() {
+        0 => String::new(),
+        s @ 1..60 => format!(" after {s} s"),
+        s => format!(" after {} min {} s", s / 60, s % 60),
+    }
 }
 
 impl Drop for Making {
@@ -37,6 +63,14 @@ pub struct Places {
     new: bool,
     making: Option<Making>,
     builds: u64,
+}
+
+#[cfg(test)]
+#[test]
+fn the_end_of_much() {
+    assert_eq!(end_of(b"a\nb\n".to_vec(), 4), b"a\nb\n");
+    assert_eq!(String::from_utf8(end_of(b"aaaa\nbb\ncc\n".to_vec(), 7)).unwrap(), "\n… 1 KB are left out …\nbb\ncc\n");
+    assert!(end_of(vec![b'x'; 9], 4).ends_with(b"\xa6\nxxxx"));
 }
 
 impl Places {
@@ -162,8 +196,18 @@ impl State {
         self.found.builds += 1;
         let (number, stop, tell) = (self.found.builds, Stop::default(), self.itself.clone());
         let stops = stop.clone();
+        let said: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let (all, hears) = (said.clone(), tell.clone());
+        // (Told once until it is taken, however fast it comes.)
+        let hear: Hear = Arc::new(move |part: &[u8]| {
+            let mut all = all.lock().unwrap_or_else(|e| e.into_inner());
+            all.extend_from_slice(part);
+            if all.len() == part.len() {
+                drop(hears.send(crate::In::Building));
+            }
+        });
         let work = move || {
-            let run = guard::job("a build", || program::output(&mut command, None, &stops, None));
+            let run = guard::job("a build", || program::heard(&mut command, None, &stops, None, &hear));
             let output = run.unwrap_or_else(|| Err(std::io::Error::other("something went wrong in Eshvi itself")));
             drop(tell.send(crate::In::Made(Made { number, output })));
         };
@@ -173,7 +217,8 @@ impl State {
         let unsaved = self.core.files().into_iter().filter(|f| self.core.modified(*f)).count();
         let without = count(unsaved, "file").map_or(String::new(), |n| format!(", without what isn't saved in {n}"));
         self.say(format!("{what} runs{without}"));
-        self.found.making = Some(Making { number, what, stop });
+        self.events.push(Event::Build(Build::Began { what: what.clone(), folder: self.folder().to_owned() }));
+        self.found.making = Some(Making { number, what, stop, since: Instant::now(), said });
     }
 
     pub(super) fn stop_make(&mut self) {
@@ -184,9 +229,28 @@ impl State {
         }
     }
 
+    /// Hand on what the build said meanwhile.
+    pub(super) fn build_says(&mut self) {
+        let Some(making) = &self.found.making else { return };
+        let said = std::mem::take(&mut *making.said.lock().unwrap_or_else(|e| e.into_inner()));
+        if !said.is_empty() {
+            self.events.push(Event::Build(Build::Said(end_of(said, AT_ONCE))));
+        }
+    }
+
     pub(super) fn made(&mut self, made: Made) {
+        if self.found.making.as_ref().is_some_and(|m| m.number == made.number) {
+            self.build_says();
+        }
         let Some(making) = self.found.making.take_if(|m| m.number == made.number) else { return };
         let what = making.what.clone();
+        let ok = made.output.as_ref().is_ok_and(|o| o.status.success());
+        let how = match &made.output {
+            Ok(_) if making.stop.is_stopped() => "stopped".into(),
+            Ok(o) => o.status.code().map_or_else(|| "ended by a signal".into(), |code| format!("exit {code}")),
+            Err(why) => why.to_string(),
+        };
+        self.events.push(Event::Build(Build::Ended { ok, how: how + &after(making.since.elapsed()) }));
         let output = match made.output {
             Ok(_) if making.stop.is_stopped() => return self.say(format!("{what} was stopped")),
             Ok(output) => output,
@@ -200,9 +264,9 @@ impl State {
             if output.status.success() {
                 return self.say(format!("{what}: nothing is wrong"));
             }
-            let lines: Vec<&str> = said.lines().filter(|l| !l.trim().is_empty()).collect();
-            let end = lines[lines.len().saturating_sub(8)..].join("\n");
-            return self.complain(format!("{what} failed\n{end}").trim_end().to_owned());
+            // (There is nothing to go to: what it said is all there is.)
+            self.events.push(Event::Panel(Panel::BuildOutput(Pane::Show)));
+            return self.complain(format!("{what} failed (:BuildOutput shows what it said)"));
         }
         let of = |severity| places.iter().filter(|p| p.severity == Some(severity)).count();
         let (errors, warnings) = (of(Severity::Error), of(Severity::Warning));

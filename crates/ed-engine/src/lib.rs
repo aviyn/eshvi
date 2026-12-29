@@ -75,6 +75,8 @@ enum In {
     Program(scripts::Ended),
     /// `:make` has ended.
     Made(engine::Made),
+    /// The build says something.
+    Building,
     /// Nobody sends commands any more.
     Gone,
 }

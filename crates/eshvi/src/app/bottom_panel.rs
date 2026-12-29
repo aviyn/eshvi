@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ed_proto::{Command, Diagnostic, Do, Found, Jump, Pane, Panel, Pos, Problem, Severity, Side, ViewId};
+use ed_proto::{Build, Command, Diagnostic, Do, Found, Jump, Pane, Panel, Pos, Problem, Severity, Side, ViewId};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Sense};
 use ui::bottom_panel::{self, clamp_height, BottomPanel, Hit, PanelLook, View};
 use ui::decorations::DecoColors;
@@ -148,7 +148,8 @@ impl Window {
             Panel::MaximizeAgent => return self.maximize_agents(ctx),
             Panel::SendToAgent(lines) => return self.send_active(lines),
             Panel::ProposedEdit => return self.show_proposals(ctx),
-            Panel::Found(what) if what != Pane::Toggle => return self.found_command(ctx, what),
+            Panel::Found(what) if what != Pane::Toggle => return self.pane_command(ctx, View::Found, what),
+            Panel::BuildOutput(what) if what != Pane::Toggle => return self.pane_command(ctx, View::Build, what),
             // (Behind the agent it isn't seen: it is wanted, not hidden.)
             _ if self.agent_maximized() => {
                 self.reveal_text();
@@ -160,6 +161,7 @@ impl Window {
             Panel::Bottom | Panel::Terminal => View::Terminals,
             Panel::Problems => View::Problems,
             Panel::Found(_) => View::Found,
+            Panel::BuildOutput(_) => View::Build,
             Panel::GitOutput => View::Git,
         };
         let shows = self.bottom.panel.shown && self.bottom.panel.view == view;
@@ -180,6 +182,7 @@ impl Window {
             }
             View::Terminals => drop(self.bottom.panel.show_terminals()),
             View::Git => drop(self.bottom.panel.git_output(ctx, self.config.terminal.scrollback, true)),
+            View::Build => drop(self.bottom.panel.build_output(ctx, self.config.terminal.scrollback, true)),
             View::Problems => {}
             // (Also with nothing in it yet it has its button.)
             View::Found => drop(self.bottom.panel.found_title.get_or_insert_default()),
@@ -189,16 +192,17 @@ impl Window {
         self.set_focus(self.bottom.panel.focus());
     }
 
-    fn found_command(&mut self, ctx: &egui::Context, what: Pane) {
+    /// Of what comes up by itself: a list, or what a build said.
+    fn pane_command(&mut self, ctx: &egui::Context, view: View, what: Pane) {
         let panel = &mut self.bottom.panel;
-        let shows = panel.shown && panel.view == View::Found;
+        let shows = panel.shown && panel.view == view;
         match what {
             Pane::Hide if shows => self.hide_panel(),
             // (A build has ended, say, and something is typed in a terminal: the list has its
             // button there.)
-            Pane::Show if !self.focus.in_panel() => (panel.shown, panel.view) = (true, View::Found),
-            Pane::Focus if shows && self.focus == Focus::Problems => self.set_focus(Focus::Editor),
-            Pane::Focus => self.show_in_panel(ctx, View::Found),
+            Pane::Show if !self.focus.in_panel() => (panel.shown, panel.view) = (true, view),
+            Pane::Focus if shows && self.focus.in_panel() => self.set_focus(Focus::Editor),
+            Pane::Focus => self.show_in_panel(ctx, view),
             _ => {}
         }
     }
@@ -322,7 +326,7 @@ impl Window {
         match (self.focus, act) {
             (Focus::Problems, Act::Do(Do::Find)) => panel.focus_filter = true,
             (Focus::Problems, Act::Do(Do::FindNext | Do::FindPrevious)) => {}
-            // (The Git output has no tab, as Problems hasn't.)
+            // (The outputs have no tab, as Problems hasn't.)
             (Focus::Terminal(id), Act::Close) if panel.tabs.get(id).is_some() => self.close_terminal(id),
             (Focus::Terminal(_) | Focus::Problems, Act::Close) => self.hide_panel(),
             // (What it is at goes on: its tab's "×" ends it.)
@@ -454,6 +458,16 @@ impl Window {
         }
     }
 
+    /// `:make` runs, says something, or has ended.
+    pub(super) fn follow_build(&mut self, ctx: &egui::Context, news: Build) {
+        let (panel, scrollback) = (&mut self.bottom.panel, self.config.terminal.scrollback);
+        match news {
+            Build::Began { what, folder } => panel.build_began(ctx, scrollback, &what, &folder),
+            Build::Said(said) => panel.build_said(ctx, scrollback, &said),
+            Build::Ended { ok, how } => panel.build_ended(ctx, scrollback, ok, &how),
+        }
+    }
+
     /// The problems are only listed while that is of use. The lists know the file and the folders.
     fn follow_problems(&mut self) {
         let shows = self.bottom.panel.shown && self.bottom.panel.view == View::Problems;
@@ -537,6 +551,10 @@ impl Window {
             }
             Some(Hit::Found) => {
                 let view = if panel.view == View::Found { View::Terminals } else { View::Found };
+                self.show_in_panel(ctx, view);
+            }
+            Some(Hit::Build) => {
+                let view = if panel.view == View::Build { View::Terminals } else { View::Build };
                 self.show_in_panel(ctx, view);
             }
             Some(Hit::Git) => {

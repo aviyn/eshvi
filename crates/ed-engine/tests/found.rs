@@ -86,6 +86,20 @@ fn the_lines_of_a_pattern() {
     assert_eq!(at(&app), ("a.txt".into(), 2, 5));
 }
 
+/// The builds, with what each said, and how those that did ended.
+fn output(app: &App) -> (Vec<(String, String)>, Vec<(bool, String)>) {
+    let (mut builds, mut ends) = (Vec::<(String, String)>::new(), Vec::new());
+    for event in &app.news {
+        match event {
+            Event::Build(Build::Began { what, .. }) => builds.push((what.clone(), String::new())),
+            Event::Build(Build::Said(said)) => builds.last_mut().unwrap().1 += std::str::from_utf8(said).unwrap(),
+            Event::Build(Build::Ended { ok, how }) => ends.push((*ok, how.clone())),
+            _ => {}
+        }
+    }
+    (builds, ends)
+}
+
 #[test]
 fn a_build() {
     let folder = Folder::new();
@@ -109,7 +123,20 @@ fn a_build() {
     ends(&mut app, "echo all: nothing is wrong");
     assert_eq!(list(&app).1, [""; 0]);
     app.keys(":set makeprg=sh\\ -c<CR>:make 'echo why; exit 2'<CR>");
-    ends(&mut app, "sh -c 'echo why; exit 2' failed\nwhy");
+    ends(&mut app, "sh -c 'echo why; exit 2' failed (:BuildOutput shows what it said)");
+    assert!(app.news.contains(&Event::Panel(Panel::BuildOutput(Pane::Show))));
+    let (began, how) = output(&app);
+    assert_eq!(began.last().unwrap(), &("sh -c 'echo why; exit 2'".to_owned(), "why\n".to_owned()));
+    assert_eq!((how.as_slice(), began.len()), ([(false, "exit 1".to_owned()), (true, "exit 0".to_owned()), (false, "exit 2".to_owned())].as_slice(), 3));
+    // It is heard while it runs, and however much it is.
+    app.keys(":make 'echo first; sleep 60'<CR>");
+    app.until("it says something", |a| output(a).0.last().unwrap().1 == "first\n");
+    app.keys(":MakeStop<CR>");
+    ends(&mut app, "sh -c 'echo first; sleep 60' was stopped");
+    app.until("its end is told", |a| output(a).1.last().unwrap().1.starts_with("stopped"));
+    app.keys(":make 'seq 1 400000; printf end'<CR>");
+    app.until("all is said", |a| output(a).1.len() == 5);
+    assert!(output(&app).0.last().unwrap().1.ends_with("\n399999\n400000\nend"));
     app.keys(":make 'sleep 60'<CR>:make<CR>");
     ends(&mut app, "sh -c 'sleep 60' still runs (:MakeStop stops it)");
     app.keys(":MakeStop<CR>");

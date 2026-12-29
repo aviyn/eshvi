@@ -30,6 +30,14 @@ impl Stop {
 /// Run `cmd` with `input`, until it ends, `stop` says so, or it took `longest`. (The error is
 /// `TimedOut` then; one that was stopped has ended by a signal.)
 pub fn output(cmd: &mut Command, input: Option<Vec<u8>>, stop: &Stop, longest: Option<Duration>) -> std::io::Result<Output> {
+    heard(cmd, input, stop, longest, &(Arc::new(|_: &[u8]| {}) as Hear))
+}
+
+/// Is given what a program says, as it says it, on a thread of its own.
+pub type Hear = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
+/// As `output`, with what it says also told to `hear` at once.
+pub fn heard(cmd: &mut Command, input: Option<Vec<u8>>, stop: &Stop, longest: Option<Duration>, hear: &Hear) -> std::io::Result<Output> {
     if input.is_some() {
         cmd.stdin(Stdio::piped());
     }
@@ -42,7 +50,7 @@ pub fn output(cmd: &mut Command, input: Option<Vec<u8>>, stop: &Stop, longest: O
         std::thread::spawn(move || drop(stdin.write_all(&input)));
     }
     let (ended, ends) = mpsc::channel();
-    let said = [reader(child.stdout.take(), &ended), reader(child.stderr.take(), &ended)];
+    let said = [reader(child.stdout.take(), &ended, hear), reader(child.stderr.take(), &ended, hear)];
     drop(ended);
     // How many of the two may still say something, and since when it has ended itself.
     let (mut open, mut status, mut since) = (2, None, Instant::now());
@@ -79,9 +87,9 @@ pub fn output(cmd: &mut Command, input: Option<Vec<u8>>, stop: &Stop, longest: O
 }
 
 /// Collect what comes `from` it, and say when that has ended.
-fn reader(from: Option<impl Read + Send + 'static>, ended: &mpsc::Sender<()>) -> Arc<Mutex<Vec<u8>>> {
+fn reader(from: Option<impl Read + Send + 'static>, ended: &mpsc::Sender<()>, hear: &Hear) -> Arc<Mutex<Vec<u8>>> {
     let said = Arc::new(Mutex::new(Vec::new()));
-    let (to, ended) = (said.clone(), ended.clone());
+    let (to, ended, hear) = (said.clone(), ended.clone(), hear.clone());
     std::thread::spawn(move || {
         let mut part = vec![0; 64 * 1024];
         if let Some(mut from) = from {
@@ -89,6 +97,7 @@ fn reader(from: Option<impl Read + Send + 'static>, ended: &mpsc::Sender<()>) ->
                 match from.read(&mut part) {
                     Ok(0) => break,
                     Ok(n) => {
+                        hear(&part[..n]);
                         let mut to = to.lock().unwrap_or_else(|e| e.into_inner());
                         to.extend_from_slice(&part[..n]);
                         if to.len() > MOST {
@@ -160,6 +169,19 @@ mod tests {
         let input = vec![b'x'; 3_000_000];
         let out = run("cat; echo no >&2; exit 3", Some(input.clone()), &Stop::default(), None).unwrap();
         assert_eq!((out.stdout == input, &out.stderr[..], out.status.code()), (true, &b"no\n"[..], Some(3)));
+    }
+
+    #[test]
+    fn what_it_says_is_heard_while_it_runs() {
+        let (tell, told) = mpsc::channel();
+        let hear: Hear = Arc::new(move |said: &[u8]| drop(tell.send(said.to_vec())));
+        let stop = Stop::default();
+        let stops = stop.clone();
+        let runs = std::thread::spawn(move || heard(&mut sh("echo first; sleep 60"), None, &stops, None, &hear));
+        assert_eq!(told.recv_timeout(Duration::from_secs(20)).unwrap(), b"first\n");
+        assert!(!runs.is_finished());
+        stop.stop();
+        assert_eq!(runs.join().unwrap().unwrap().stdout, b"first\n");
     }
 
     #[test]

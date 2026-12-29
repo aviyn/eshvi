@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 use serde_json::Value;
 
-use crate::{Area, Arrangement, Choices, Completion, Cursor, Divider, FileId, Found, FoundPlace, Hint, Jump, List, Mode, Names, Offer, Picker, PickerItem, Popup, Pos, Problem, Problems, Progress, Running, Scope, Server, Severity, Side, Signatures, Swap, ViewId};
+use crate::{Area, Arrangement, Build, Choices, Completion, Cursor, Divider, FileId, Found, FoundPlace, Hint, Jump, List, Mode, Names, Offer, Picker, PickerItem, Popup, Pos, Problem, Problems, Progress, Running, Scope, Server, Severity, Side, Signatures, Swap, ViewId};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
@@ -241,6 +241,8 @@ pub enum Event {
     Grep(Grep),
     /// The list that `]q` goes through, when it is another one, or at another place.
     Found(Found),
+    /// `:make`, while it runs. (Unlike the others these are parts: each one matters.)
+    Build(Build),
     /// `:Replace/old/new/`: look for the files that have it (`PlanReplace`).
     Replace { old: String, new: String },
     /// The answer: what there is to look at before it is done. `places`: how many are replaced.
@@ -342,6 +344,8 @@ pub enum Panel {
     Problems,
     /// The places that were found.
     Found(Pane),
+    /// What `:make` said.
+    BuildOutput(Pane),
     GitOutput,
     /// Claude Code or another coding agent, at the right.
     Agent,

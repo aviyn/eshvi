@@ -26,6 +26,15 @@ pub struct FoundPlace {
     pub severity: Option<Severity>,
 }
 
+/// What `:make` runs, and what that says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Build {
+    Began { what: String, folder: PathBuf },
+    /// The next of its output, as it came.
+    Said(Vec<u8>),
+    Ended { ok: bool, how: String },
+}
+
 /// Which place of the list to go to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Jump {

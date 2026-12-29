@@ -87,6 +87,7 @@ pub const NAMES: &[(&str, &str, Takes, &str, Does)] = &[
     ("Replace", "Replace", Something, "Replace in all files, after a look at the changes: Replace/old/new/", Own),
     ("make", "mak", Maybe, "Run the build (:set makeprg=make), and list what is wrong", Own),
     ("MakeStop", "MakeStop", Nothing, "Stop the build", Tell(Out::StopMake)),
+    ("BuildOutput", "BuildOutput", Nothing, "Show what the build said, or hide it", Tell(Out::Panel(Panel::BuildOutput(Pane::Toggle)))),
     ("Found", "Found", Nothing, "Show the places found, or hide them", Tell(Out::Panel(Panel::Found(Pane::Toggle)))),
     ("copen", "cope", Nothing, "Show the places found", Tell(Out::Panel(Panel::Found(Pane::Focus)))),
     ("cclose", "ccl", Nothing, "Hide the places found", Tell(Out::Panel(Panel::Found(Pane::Hide)))),

@@ -296,7 +296,8 @@ impl Window {
                 shown: panel.shown,
                 height: panel.rect.map_or_else(|| panel.height.unwrap_or(0.0), |r| r.height()).round(),
                 view: match panel.view {
-                    View::Terminals => Below::Terminals,
+                    // (Nor is what a build said.)
+                    View::Terminals | View::Build => Below::Terminals,
                     View::Git => Below::Git,
                     // (What was found isn't kept.)
                     View::Problems | View::Found => Below::Problems,

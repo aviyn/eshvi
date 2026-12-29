@@ -220,6 +220,7 @@ impl State {
                             In::Command(command) => self.guarded(|s| s.command(command)),
                             In::Heard(times) => self.away = self.away.saturating_sub(times),
                             In::Program(ended) => self.guarded(|s| s.lua.clone().ended(&mut s.core, ended)),
+                            In::Building => self.guarded(State::build_says),
                             In::Made(made) => self.guarded(|s| s.made(made)),
                             In::Colors | In::Servers | In::Changes => {}
                             // The window is gone, and nobody said what to do with what isn't saved.

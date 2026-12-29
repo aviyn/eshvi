@@ -209,6 +209,8 @@ pub enum Icon {
     Unified,
     /// Lines, each with a dot before it: places to go to.
     List,
+    /// A wrench and a screwdriver (what a build said).
+    Build,
     /// Two columns: the diff view's side by side layout.
     Split,
     /// A keyboard (what can be typed).
@@ -332,6 +334,24 @@ pub fn paint_icon(p: &Painter, icon: Icon, c: Pos2, s: f32, color: Color32) {
                 }
             }
             line(vec![at(-0.18, 0.17), at(0.18, 0.17)]);
+        }
+        Icon::Build => {
+            // A wrench and a screwdriver. Half the width of the wrench's
+            // handle and of its mouth, and how far round its head goes.
+            let arc = |x: f32, y: f32, r: f32, from: f32, to: f32| (0..=12).map(move |i| at(x, y) + Vec2::angled(from + (to - from) * i as f32 / 12.0) * r * s);
+            let (x, y, r, half) = (-0.22, -0.24, 0.23, 0.08_f32);
+            let open = (half / r).asin();
+            let mut wrench: Vec<Pos2> = arc(x, y, r, -PI / 2.0 + open, PI / 2.0 - open).collect();
+            wrench.extend(arc(x, 0.38, half, 0.0, PI));
+            wrench.extend(arc(x, y, r, PI / 2.0 + open, 1.5 * PI - open));
+            wrench.extend(arc(x, y - 0.02, half, PI, 0.0));
+            p.add(egui::Shape::closed_line(wrench, stroke));
+            let x = 0.27;
+            line(vec![at(x, -0.46), at(x, 0.04)]);
+            line(vec![at(x - 0.09, -0.46), at(x + 0.09, -0.46)]);
+            let mut handle = vec![at(x - 0.13, 0.04), at(x + 0.13, 0.04)];
+            handle.extend(arc(x, 0.33, 0.13, 0.0, PI));
+            p.add(egui::Shape::closed_line(handle, stroke));
         }
         Icon::Check => line(vec![at(-0.34, 0.02), at(-0.1, 0.26), at(0.36, -0.26)]),
         Icon::ChevronDown => line(vec![at(-0.3, -0.12), at(0.0, 0.18), at(0.3, -0.12)]),

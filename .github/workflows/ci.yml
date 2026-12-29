@@ -74,9 +74,6 @@ jobs:
         if: runner.os == 'macOS'
         run: scripts/build-slang.sh
 
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
       # (The whole workspace: eshvi, eshvi-n and svtrace.)
       - name: Build
         run: cargo build --release --locked
@@ -124,6 +121,10 @@ jobs:
           path: dist/eshvi-n-${{ matrix.artifact }}.*
           archive: false
           if-no-files-found: error
+
+      # (Last: a new Rust can have new lints, and those needn't stop the rest.)
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   dependencies:
     name: Dependencies

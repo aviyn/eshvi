@@ -735,7 +735,7 @@ impl VimApp {
                 let focus = match (self.bottom.view, in_strip) {
                     (View::Terminals, false) => self.bottom.terminal_at(pos).map_or_else(|| self.bottom.focus(), Focus::Terminal),
                     (View::Terminals, true) => self.bottom.focus(),
-                    (View::Git, _) => self.bottom.focus(),
+                    (View::Git | View::Build, _) => self.bottom.focus(),
                     (View::Problems | View::Found, _) => Focus::Problems,
                 };
                 self.set_focus(focus);
@@ -877,7 +877,7 @@ impl VimApp {
             view: match self.bottom.view {
                 View::Problems | View::Found => "problems",
                 View::Git => "git",
-                View::Terminals => "terminal",
+                View::Terminals | View::Build => "terminal",
             }
             .into(),
             terminals,

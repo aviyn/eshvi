@@ -4,7 +4,7 @@
 //! (`crates/term`, drawn by `terminal_view`). What keys, clicks and commands do is each app's.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,8 @@ pub enum View {
     Found,
     /// The Git output.
     Git,
+    /// What the build said.
+    Build,
     #[default]
     Terminals,
 }
@@ -247,6 +249,27 @@ impl Listing {
     }
 }
 
+/// A view for the output of programs that aren't typed to, made if there isn't one: a terminal
+/// with no process and no cursor.
+fn output_view<'a>(slot: &mut Option<u64>, views: &'a mut HashMap<u64, TerminalView>, ctx: &Context, scrollback: usize, hint: Option<&str>) -> &'a mut TerminalView {
+    let id = *slot.get_or_insert_with(|| {
+        let ctx = ctx.clone();
+        let wake: term::Wake = Arc::new(move || ctx.request_repaint());
+        let size = term::Size { cols: 80, rows: 24, cell_w: 8, cell_h: 16 };
+        let t = term::Terminal::output(size, term::Palette::default(), scrollback, Some(wake));
+        // (Hide the cursor: there is nothing to type.)
+        t.feed(b"\x1b[?25l");
+        if let Some(hint) = hint {
+            t.feed(format!("\x1b[2m{hint}\x1b[0m\r\n\r\n").as_bytes());
+        }
+        let view = TerminalView::new(t);
+        let id = view.id();
+        views.insert(id, view);
+        id
+    });
+    views.get_mut(&id).expect("an output stays")
+}
+
 /// Everything the bottom panel holds.
 pub struct BottomPanel {
     pub shown: bool,
@@ -259,6 +282,10 @@ pub struct BottomPanel {
     pub views: HashMap<u64, TerminalView>,
     /// The Git output's view in `views`, made when first wanted.
     pub git: Option<u64>,
+    /// The build output's; without it there is no button for it.
+    pub build: Option<u64>,
+    /// What the build said last has no end of line yet.
+    build_midline: bool,
     pub problems: Listing,
     pub found: Listing,
     /// What the places found are of; without it there is no button for them.
@@ -291,6 +318,8 @@ impl BottomPanel {
             tabs: TabSet::default(),
             views: HashMap::new(),
             git: None,
+            build: None,
+            build_midline: false,
             problems: Listing::new(false),
             found: Listing::new(true),
             found_title: None,
@@ -309,6 +338,7 @@ impl BottomPanel {
         match self.view {
             View::Terminals => [self.tabs.current, self.tabs.split].into_iter().flatten().collect(),
             View::Git => self.git.into_iter().collect(),
+            View::Build => self.build.into_iter().collect(),
             View::Problems | View::Found => Vec::new(),
         }
     }
@@ -324,12 +354,14 @@ impl BottomPanel {
 
     /// What has the keyboard when the panel gets it.
     pub fn focus(&self) -> Focus {
-        match (self.view, self.tabs.current, self.git) {
-            (View::Terminals, Some(id), _) => Focus::Terminal(id),
-            // (The Git output is a terminal to the keyboard: its keys are the terminal's, for selecting and searching.)
-            (View::Git, _, Some(id)) => Focus::Terminal(id),
-            _ => Focus::Problems,
-        }
+        // (What git or a build said is a terminal to the keyboard: its keys are the terminal's, for selecting and searching.)
+        let id = match self.view {
+            View::Terminals => self.tabs.current,
+            View::Git => self.git,
+            View::Build => self.build,
+            View::Problems | View::Found => None,
+        };
+        id.map_or(Focus::Problems, Focus::Terminal)
     }
 
     /// The shown terminal under `pos`.
@@ -353,22 +385,44 @@ impl BottomPanel {
     /// The Git output's view, made if there isn't one: a terminal with no process, no cursor,
     /// that the panel's keys and mouse treat as any terminal's. `hint` says in it what it is for.
     pub fn git_output(&mut self, ctx: &Context, scrollback: usize, hint: bool) -> &mut TerminalView {
-        let id = *self.git.get_or_insert_with(|| {
-            let ctx = ctx.clone();
-            let wake: term::Wake = Arc::new(move || ctx.request_repaint());
-            let size = term::Size { cols: 80, rows: 24, cell_w: 8, cell_h: 16 };
-            let t = term::Terminal::output(size, term::Palette::default(), scrollback, Some(wake));
-            // (Hide the cursor: there is nothing to type.)
-            t.feed(b"\x1b[?25l");
-            if hint {
-                t.feed(b"\x1b[2mWhat git says to Source Control is shown here.\x1b[0m\r\n\r\n");
+        let hint = hint.then_some("What git says to Source Control is shown here.");
+        output_view(&mut self.git, &mut self.views, ctx, scrollback, hint)
+    }
+
+    /// The build output's view, as the Git output's.
+    pub fn build_output(&mut self, ctx: &Context, scrollback: usize, hint: bool) -> &mut TerminalView {
+        let hint = hint.then_some("What :make runs is shown here, and what that says.");
+        output_view(&mut self.build, &mut self.views, ctx, scrollback, hint)
+    }
+
+    /// A build in `folder` begins.
+    pub fn build_began(&mut self, ctx: &Context, scrollback: usize, what: &str, folder: &Path) {
+        let view = self.build_output(ctx, scrollback, false);
+        view.folder = Some(folder.to_owned());
+        let time = chrono::Local::now().format("%H:%M:%S");
+        view.terminal().feed(format!("\x1b[2m[{time}]\x1b[0m \x1b[1m{what}\x1b[0m\r\n").as_bytes());
+    }
+
+    /// The next of what it says, at the end of what it said.
+    pub fn build_said(&mut self, ctx: &Context, scrollback: usize, said: &[u8]) {
+        // (A program ends its lines with "\n": a terminal wants "\r\n".)
+        let mut text = Vec::with_capacity(said.len() + said.len() / 32);
+        for byte in said {
+            if *byte == b'\n' {
+                text.push(b'\r');
             }
-            let view = TerminalView::new(t);
-            let id = view.id();
-            self.views.insert(id, view);
-            id
-        });
-        self.views.get_mut(&id).expect("the Git output stays")
+            text.push(*byte);
+        }
+        self.build_midline = said.last().map_or(self.build_midline, |b| *b != b'\n');
+        self.build_output(ctx, scrollback, false).terminal().feed(&text);
+    }
+
+    pub fn build_ended(&mut self, ctx: &Context, scrollback: usize, ok: bool, how: &str) {
+        let color = if ok { 2 } else { 31 };
+        // (On a line of its own, whatever the output ended with.)
+        let line = if std::mem::take(&mut self.build_midline) { "\r\n" } else { "" };
+        let end = format!("\x1b[0m{line}\x1b[{color}m{how}\x1b[0m\r\n\r\n");
+        self.build_output(ctx, scrollback, false).terminal().feed(end.as_bytes());
     }
 
     /// What git commands said: written at the end of the Git output.
@@ -489,6 +543,8 @@ impl BottomPanel {
             found: self.found_title.as_deref(),
             plain: problems.plain,
             git_current: self.view == View::Git,
+            build_current: self.view == View::Build,
+            build: self.build.is_some(),
             focused: look.focus.in_panel(),
             content_bg: chrome.panel,
             badge: look.badge,
@@ -512,7 +568,7 @@ impl BottomPanel {
                 let list = tree_view::Look { colors: &colors, font, font_size, row_h };
                 out.actions = list_of.tree.show(&mut content_ui, &list, look.focus == Focus::Problems, content.height());
             }
-            View::Git | View::Terminals => self.show_views(&mut content_ui, content, look, &mut out),
+            View::Git | View::Build | View::Terminals => self.show_views(&mut content_ui, content, look, &mut out),
         }
         // The filter field over its spot in the strip, taking the keyboard when asked.
         if let Some(r) = self.hits.filter.filter(|_| self.lists()) {
@@ -713,6 +769,9 @@ pub struct Strip<'a> {
     pub plain: bool,
     /// The Git output is the view shown.
     pub git_current: bool,
+    /// What the build said is the view shown, and whether there is any.
+    pub build_current: bool,
+    pub build: bool,
     /// The panel has the keyboard.
     pub focused: bool,
     /// The color of the panel's content, which the current tab joins.
@@ -735,6 +794,7 @@ pub enum Hit {
     Problems,
     Found,
     Git,
+    Build,
     Tab(u64),
     CloseTab(u64),
     New,
@@ -756,6 +816,7 @@ pub struct StripHits {
     pub problems: Option<Rect>,
     pub found: Option<Rect>,
     pub git: Option<Rect>,
+    pub build: Option<Rect>,
     pub new: Option<Rect>,
     pub split: Option<Rect>,
     pub close: Option<Rect>,
@@ -785,6 +846,8 @@ impl StripHits {
             Some(Hit::Found)
         } else if on(&self.git) {
             Some(Hit::Git)
+        } else if on(&self.build) {
+            Some(Hit::Build)
         } else if on(&self.new) {
             Some(Hit::New)
         } else {
@@ -798,7 +861,7 @@ impl StripHits {
 /// Problems button (with the error and warning counts), the Git output's and "×", and,
 /// with Problems shown, its controls left of them: the current-file switch, the
 /// severity toggles and room for the filter field. What was found has a button left of
-/// Problems', and the same controls.
+/// Problems', and the same controls; the build output's is left of that.
 pub fn paint_strip(
     painter: &egui::Painter,
     strip: Rect,
@@ -841,7 +904,8 @@ pub fn paint_strip(
     let git_button = button_at(close.min.x - 2.0, git_w);
     let problems_button = button_at(git_button.min.x - 2.0, problems_w);
     let found_button = model.found.map(|_| button_at(problems_button.min.x - 2.0, git_w));
-    let first_button = found_button.unwrap_or(problems_button).min.x;
+    let build_button = model.build.then(|| button_at(found_button.unwrap_or(problems_button).min.x - 2.0, git_w));
+    let first_button = build_button.or(found_button).unwrap_or(problems_button).min.x;
     // (Room for a "×" shown while hovered.)
     let close_w = style::button_size(strip.height());
     let fixed = glyph_w + style::GAP + 4.0 + close_w + 1.5 * pad;
@@ -915,15 +979,18 @@ pub fn paint_strip(
             tab_strip::show_strip_tooltip(painter.ctx(), rect, tip);
         }
     }
-    if let (Some(rect), Some(title)) = (found_button, model.found) {
+    let found_tip = format!("Found: {}", model.found.unwrap_or_default());
+    for (rect, on, icon, tip) in [(found_button, model.found_current, style::Icon::List, &*found_tip), (build_button, model.build_current, style::Icon::Build, "Build Output")] {
+        let Some(rect) = rect else { continue };
         let hovered = style::hovered(&painter, rect);
-        style::paint_button_fill(&painter, rect, chrome, panel, hovered, model.found_current);
-        style::paint_icon(&painter, style::Icon::List, rect.center(), style::icon_size(h), chrome.text(model.found_current || hovered));
+        style::paint_button_fill(&painter, rect, chrome, panel, hovered, on);
+        style::paint_icon(&painter, icon, rect.center(), style::icon_size(h), chrome.text(on || hovered));
         if hovered {
-            tab_strip::show_strip_tooltip(painter.ctx(), rect, &format!("Found: {title}"));
+            tab_strip::show_strip_tooltip(painter.ctx(), rect, tip);
         }
     }
     hits.found = found_button;
+    hits.build = build_button;
     hits.problems = Some(problems_button);
     hits.git = Some(git_button);
 
@@ -1265,6 +1332,8 @@ mod tests {
             found: None,
             plain: false,
             git_current: false,
+            build_current: false,
+            build: false,
             focused: true,
             content_bg: Color32::TRANSPARENT,
             badge: (2, 1),
@@ -1296,6 +1365,7 @@ mod tests {
                 ("git", 840.0, false, false),
                 ("terminals", 840.0, false, false),
                 ("narrow", 420.0, true, false),
+                ("build", 840.0, false, false),
             ] {
                 // (Kept between frames: the icons are loaded on the first and drawn on the next.)
                 let mut icons = IconTextures::default();
@@ -1304,9 +1374,12 @@ mod tests {
                     ui.painter().rect_filled(screen, 0.0, chrome.bg);
                     let mut tabs = some_tabs();
                     // (The Git output is shown with no terminal tab current.)
-                    tabs.iter_mut().for_each(|t| t.current &= name != "git");
+                    tabs.iter_mut().for_each(|t| t.current &= name != "git" && name != "build");
                     let mut m = model(&tabs, problems_current, file_scope);
                     m.git_current = name == "git";
+                    if name == "build" {
+                        (m.build, m.build_current, m.found) = (true, true, Some("make"));
+                    }
                     paint_strip(ui.painter(), screen, &m, &chrome, &FontId::proportional(12.0), &mut icons);
                 });
                 harness.run();

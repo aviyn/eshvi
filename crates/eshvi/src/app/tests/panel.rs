@@ -23,7 +23,11 @@ fn ctrl(more: Modifiers) -> Modifiers {
 /// What the terminal that shows says.
 fn says(w: &Window) -> String {
     let panel = &w.bottom.panel;
-    let id = if panel.view == View::Git { panel.git } else { panel.tabs.current };
+    let id = match panel.view {
+        View::Git => panel.git,
+        View::Build => panel.build,
+        _ => panel.tabs.current,
+    };
     let Some(view) = id.and_then(|id| panel.views.get(&id)) else { return String::new() };
     let size = view.terminal().size();
     view.terminal().text_between((0, 0), (size.rows as usize - 1, size.cols as usize - 1))
@@ -297,6 +301,35 @@ fn what_a_search_found_is_gone_through() {
     w.h.snapshot("found");
     w.line(":cclose");
     w.until("it is gone", |w| !w.bottom.panel.shown);
+}
+
+#[test]
+fn all_that_a_build_says_can_be_read() {
+    let make = "all:\n\t@echo linking a.txt:3\n\t@printf 'ld: symbol not found: _main'; exit 3\n";
+    let home = Home::new(&[("work/a.txt", "one\ntwo\nthree\n"), ("work/Makefile", make), (".config/eshvi/config.toml", SHELL)]);
+    let mut w = home.open(&["a.txt"]);
+    assert_eq!(w.w().bottom.panel.build, None);
+    // (It has no place to go to: what it says comes up, and the keyboard stays.)
+    w.line(":make -s");
+    w.until("it has ended", |w| says(w).contains("exit 2"));
+    w.settle();
+    assert_eq!((w.panel_view(), w.w().focus), (Some(View::Build), Focus::Editor));
+    let said = says(w.w());
+    let lines: Vec<&str> = said.lines().map(str::trim_end).collect();
+    assert!(lines[0].ends_with("] make -s") && lines[1] == "linking a.txt:3" && lines[2].starts_with("ld: symbol not found: _main"), "{said}");
+    assert!(w.message().contains("make -s failed (:BuildOutput shows what it said)"), "{}", w.message());
+    let id = w.w().bottom.panel.build.unwrap();
+    assert_eq!(w.w().bottom.panel.views[&id].link_dir().unwrap(), home.0.join("work"));
+    // Its button goes to the terminals and back, and `:BuildOutput` hides it.
+    w.click_on(|h| h.build);
+    w.until("a terminal", |w| w.focus.in_terminal() && w.bottom.panel.view == View::Terminals);
+    w.click_on(|h| h.build);
+    assert_eq!((w.panel_view(), w.w().focus), (Some(View::Build), Focus::Terminal(id)));
+    w.act(Act::Panel(Panel::BuildOutput(Pane::Toggle)));
+    assert_eq!((w.panel_view(), w.w().focus), (None, Focus::Editor));
+    // The next one is below it.
+    w.line(":make -s again=1");
+    w.until("it is there again", |w| w.bottom.panel.shown && says(w).matches("exit 2").count() == 2);
 }
 
 #[test]

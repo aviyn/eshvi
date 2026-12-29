@@ -140,6 +140,7 @@ pub const MENUS: [(&str, &[Item]); 6] = [
             Of("Panel", "⌘J", Act::Panel(Panel::Bottom)),
             Of("Problems", "⇧⌘M", Act::Panel(Panel::Problems)),
             Of("Places Found", "", Act::Panel(Panel::Found(Pane::Toggle))),
+            Of("Build Output", "", Act::Panel(Panel::BuildOutput(Pane::Toggle))),
             Of("Git Output", "⇧⌘U", Act::Panel(Panel::GitOutput)),
             Of("Terminal", "⌃`", Act::Panel(Panel::Terminal)),
             Line,
@@ -244,7 +245,7 @@ pub struct ItemState {
 
 /// The panels' items, which have a mark while it is shown.
 pub fn is_toggle(act: Act) -> bool {
-    matches!(act, Act::SideBar | Act::Explorer | Act::SourceControl | Act::Panel(Panel::Outline(Pane::Toggle)) | Act::Panel(Panel::Preview { beside: false }) | Act::Do(Do::Hints) | Act::Panel(Panel::Bottom) | Act::Panel(Panel::Problems) | Act::Panel(Panel::Found(Pane::Toggle)) | Act::Panel(Panel::GitOutput) | Act::Panel(Panel::Terminal) | Act::Panel(Panel::Agent) | Act::Panel(Panel::MaximizeAgent))
+    matches!(act, Act::SideBar | Act::Explorer | Act::SourceControl | Act::Panel(Panel::Outline(Pane::Toggle)) | Act::Panel(Panel::Preview { beside: false }) | Act::Do(Do::Hints) | Act::Panel(Panel::Bottom) | Act::Panel(Panel::Problems) | Act::Panel(Panel::Found(Pane::Toggle)) | Act::Panel(Panel::BuildOutput(Pane::Toggle)) | Act::Panel(Panel::GitOutput) | Act::Panel(Panel::Terminal) | Act::Panel(Panel::Agent) | Act::Panel(Panel::MaximizeAgent))
 }
 
 #[cfg(target_os = "macos")]

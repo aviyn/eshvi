@@ -374,6 +374,8 @@ pub struct TerminalView {
     /// A scroll bar is being dragged: its press and drag are not the terminal's
     /// (nor a program's that takes the mouse).
     pub bar_drag: bool,
+    /// Where what it shows was said, if it has no program that knows that.
+    pub folder: Option<std::path::PathBuf>,
     /// What the app draws over the view (its popups, as of the last frame): the pointer
     /// there is theirs.
     pub covered: Vec<Rect>,
@@ -403,6 +405,7 @@ impl TerminalView {
             grid: (80, 24),
             rect: Rect::ZERO,
             bar_drag: false,
+            folder: None,
             covered: Vec::new(),
             hold_size: false,
             gate: ResizeGate::new(RESIZE_EVERY),
@@ -970,14 +973,14 @@ impl TerminalView {
             return Some(link);
         }
         let grid = text_grid(snap);
-        let (cwd, home) = (self.term.current_dir(), links::home());
+        let (cwd, home) = (self.link_dir(), links::home());
         let exists = |p: &str| links::resolve(p, cwd.as_deref(), home.as_deref()).is_some_and(|p| p.is_file());
         links::link_at(&grid, row, col, &exists)
     }
 
     /// The folder relative paths of its links are in.
     pub fn link_dir(&self) -> Option<std::path::PathBuf> {
-        self.term.current_dir()
+        self.folder.clone().or_else(|| self.term.current_dir())
     }
 
     // The find bar.
@@ -1331,6 +1334,23 @@ mod tests {
         assert_eq!((osc8.target, osc8.spans), (Target::Url("https://osc8.example/a".into()), vec![(1, 0, 3)]));
         assert_eq!(at(1, 6), None, "text after the hyperlink is plain");
         let _ = std::fs::remove_file(dir.join("eshvi-term-link.txt"));
+    }
+
+    #[test]
+    fn links_of_an_output_are_in_the_folder_it_was_said_in() {
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("eshvi-output-link-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.c"), "x").unwrap();
+        let t = Terminal::output(term::Size { cols: 60, rows: 4, cell_w: 8, cell_h: 16 }, Palette::default(), 100, None);
+        t.feed(b"src/a.c:5:12: error: no such name\r\n");
+        let mut view = TerminalView::new(t);
+        view.metrics = CellMetrics { width: 8.0, height: 16.0 };
+        let snap = view.term.snapshot();
+        let at = |view: &TerminalView| view.link_at(&snap, view.origin + Vec2::new(17.0, 1.0)).map(|l| l.target);
+        assert_eq!(at(&view), None, "nobody knows where that is");
+        view.folder = Some(dir.clone());
+        assert_eq!(at(&view), Some(Target::File { path: "src/a.c".into(), line: Some(5), col: Some(12) }));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A terminal whose screen shows `lines` (each printed on a row of its own),
